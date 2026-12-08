@@ -52,20 +52,63 @@ downloadDataset <- function(file_from, useCache = TRUE) {
         return(FALSE)  # Exit function if the file does not exist remotely
     }
 
-    ## Download requested file
-    downloadFile(file_from, file_to)
-    if (!file.exists(file_to)) {
+    ## Download requested file to a PID+random-suffixed archive so concurrent workers
+    ## downloading the same dataset never overwrite or unlink each other's tarball.
+    rand_suffix <- sample.int(1e5, 1)
+    archive_tmp <- paste0(file_to, ".pid", Sys.getpid(), ".", rand_suffix)
+    stage_dir <- paste0(file_to, ".extract.pid", Sys.getpid(), ".", rand_suffix)
+    on.exit({
+        if (file.exists(archive_tmp)) invisible(unlink(archive_tmp))
+        if (dir.exists(stage_dir)) invisible(unlink(stage_dir, recursive = TRUE))
+    }, add = TRUE)
+
+    downloadFile(file_from, archive_tmp)
+    if (!file.exists(archive_tmp)) {
         Sys.sleep(1)
     }
 
-    if (!file.exists(file_to)) {
-        cat(paste0("===> ERROR: Cannot locate downloaded gzipped file: ", file_to, " \r\n"))
+    if (!file.exists(archive_tmp)) {
+        cat(paste0("===> ERROR: Cannot locate downloaded gzipped file: ", archive_tmp, " \r\n"))
         return(FALSE)
     }
 
-    ## Extract the file
-    utils::untar(tarfile = file_to, exdir = temp_directory, verbose = TRUE, tar = which_cmd("tar"))
-    invisible(file.remove(file_to))  # Remove the tar file after extraction
+    ## If another worker completed extraction while we were downloading, reuse it safely
+    if (useCache) {
+        if (file.exists(file_path_local)) {
+            return(file_path_local)
+        }
+        if (file.exists(file_path_local_dup)) {
+            return(file_path_local_dup)
+        }
+    }
+
+    ## Extract into a worker-unique staging directory and atomically rename into place
+    dir.create(stage_dir, recursive = TRUE, showWarnings = FALSE)
+    utils::untar(tarfile = archive_tmp, exdir = stage_dir, verbose = TRUE, tar = which_cmd("tar"))
+    if (file.exists(archive_tmp)) {
+        invisible(file.remove(archive_tmp))  # Remove the tar file after extraction
+    }
+
+    extracted_entries <- list.files(stage_dir, all.files = TRUE, no.. = TRUE, full.names = FALSE)
+    for (entry in extracted_entries) {
+        src_path <- file.path(stage_dir, entry)
+        dst_path <- file.path(temp_directory, entry)
+        if (isTRUE(useCache) && file.exists(dst_path)) {
+            next
+        }
+        if (dir.exists(src_path) && dir.exists(dst_path)) {
+            sub_files <- list.files(src_path, all.files = TRUE, no.. = TRUE, recursive = TRUE)
+            for (sf in sub_files) {
+                sf_src <- file.path(src_path, sf)
+                sf_dst <- file.path(dst_path, sf)
+                if (isTRUE(useCache) && file.exists(sf_dst)) next
+                dir.create(dirname(sf_dst), recursive = TRUE, showWarnings = FALSE)
+                invisible(file.rename(sf_src, sf_dst))
+            }
+        } else {
+            invisible(file.rename(src_path, dst_path))
+        }
+    }
 
     ## Check for extracted files existence
     if (file.exists(file_path_local)) {

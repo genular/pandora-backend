@@ -76,14 +76,20 @@ pandora$handle$plots$heatmap$renderPlot <- expression(
 
         plotUniqueHash <-  digest::digest(plotUniqueHash, algo="md5", serialize=F)
 
-        tmp_dir <- tempdir(check = TRUE)
+        tmp_dir <- get_plots_cache_dir()
         cachedFiles <- list.files(tmp_dir, full.names = TRUE, pattern = paste0("^", plotUniqueHash, ".*\\.svg$"))
-        ## Check if some files were found in tmpdir that match our unique hash
-        if (length(cachedFiles) > 0L && file.exists(cachedFiles[1])) {
-            cachedFile <- cachedFiles[1]
-            results$status <- TRUE
-            results$image <- as.character(RCurl::base64Encode(readBin(cachedFile, "raw", n = file.info(cachedFile)$size), "txt"))
-            return(list(status = results$status, image = results$image))
+        cachedFiles <- cachedFiles[!grepl("\\.tmp\\.", basename(cachedFiles))]
+        ## Check if some files were found in cache dir that match our unique hash
+        if (length(cachedFiles) > 0L) {
+            best_idx <- if (length(cachedFiles) > 1L) which.max(as.numeric(file.info(cachedFiles)$mtime)) else 1L
+            if (length(best_idx) == 0L || is.na(best_idx)) best_idx <- 1L
+            cachedFile <- cachedFiles[best_idx]
+            fsize <- if (file.exists(cachedFile)) file.info(cachedFile)$size else NA_real_
+            if (!is.na(fsize) && fsize > 0) {
+                results$status <- TRUE
+                results$image <- as.character(RCurl::base64Encode(readBin(cachedFile, "raw", n = fsize), "txt"))
+                return(list(status = results$status, image = results$image))
+            }
         }
 
         ## 1st - Get JOB and his Info from database
@@ -189,7 +195,7 @@ pandora$handle$plots$heatmap$renderPlot <- expression(
             svg_width <- min(16, max(8, raw_w_cm / 2.54))
             svg_height <- min(16, max(6, svg_width * raw_ratio))
 
-            tmp_path <- tempfile(pattern = plotUniqueHash, tmpdir = tempdir(), fileext = ".svg")
+            tmp_path <- tempfile(pattern = plotUniqueHash, tmpdir = get_plots_cache_dir(), fileext = ".svg")
             svg(tmp_path, width = svg_width, height = svg_height, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
             on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
             grid::grid.newpage()

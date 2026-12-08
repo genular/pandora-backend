@@ -13,8 +13,142 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             tsne_cluster_heatmap_plot = NULL, tsne_cluster_heatmap_plot_png = NULL, 
 
             cluster_features_means = NULL, cluster_features_means_png = NULL, 
-            cluster_features_means_separated = NULL, cluster_features_means_separated_png = NULL
+            cluster_features_means_separated = NULL, cluster_features_means_separated_png = NULL,
+
+            interactiveData = NULL
         )
+
+        cache_dir <- if (exists("get_plots_cache_dir", mode = "function")) {
+            get_plots_cache_dir()
+        } else if (exists("PLOTS_CACHE_DIR")) {
+            PLOTS_CACHE_DIR
+        } else {
+            tempdir(check = TRUE)
+        }
+        if (!dir.exists(cache_dir)) {
+            dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE, mode = "0777")
+        }
+
+        safe_atomic_save_rds <- function(obj, path) {
+            if (exists("atomicSaveRDS", mode = "function")) {
+                return(atomicSaveRDS(obj, path))
+            }
+            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0777")
+            tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
+            on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
+            saveRDS(obj, tmp_f)
+            tryCatch(Sys.chmod(tmp_f, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            if (!file.rename(tmp_f, path)) {
+                file.copy(tmp_f, path, overwrite = TRUE)
+                unlink(tmp_f)
+            }
+            tryCatch(Sys.chmod(path, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            invisible(path)
+        }
+
+        safe_atomic_save_rdata <- function(data, path) {
+            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0777")
+            tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
+            on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
+            save(data, file = tmp_f)
+            tryCatch(Sys.chmod(tmp_f, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            if (!file.rename(tmp_f, path)) {
+                file.copy(tmp_f, path, overwrite = TRUE)
+                unlink(tmp_f)
+            }
+            tryCatch(Sys.chmod(path, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            invisible(path)
+        }
+
+        safe_atomic_write_csv <- function(df, path) {
+            if (exists("atomicWriteCSV", mode = "function")) {
+                return(atomicWriteCSV(df, path))
+            }
+            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0777")
+            tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
+            on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
+            utils::write.csv(df, file = tmp_f, row.names = FALSE, na = "")
+            tryCatch(Sys.chmod(tmp_f, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            if (!file.rename(tmp_f, path)) {
+                file.copy(tmp_f, path, overwrite = TRUE)
+                unlink(tmp_f)
+            }
+            tryCatch(Sys.chmod(path, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            invisible(path)
+        }
+
+        build_sample_labels <- function(raw_df, header_df, row_idx) {
+            row_idx <- as.integer(row_idx)
+            if (is.null(raw_df) || !is.data.frame(raw_df) || nrow(raw_df) == 0L || length(row_idx) == 0L) {
+                return(character(0))
+            }
+            n_tot <- nrow(raw_df)
+            col_names <- names(raw_df)
+            orig_names <- col_names
+            if (!is.null(header_df) && is.data.frame(header_df) && all(c("remapped", "original") %in% names(header_df))) {
+                mi <- match(col_names, as.character(header_df$remapped))
+                ok_m <- !is.na(mi) & nzchar(trimws(as.character(header_df$original[mi])))
+                orig_names[ok_m] <- as.character(header_df$original[mi[ok_m]])
+            }
+            id_regex <- "^(id|sample[_ .-]?id|patient[_ .-]?id|subject[_ .-]?id|name|label|barcode|case)"
+            regex_hits <- which(grepl(id_regex, trimws(orig_names), ignore.case = TRUE))
+            is_char_like <- vapply(raw_df, function(col) !is.numeric(col) && !is.logical(col), logical(1))
+
+            chosen_col <- NULL
+            for (ci in regex_hits[is_char_like[regex_hits]]) {
+                v <- trimws(as.character(raw_df[[ci]]))
+                if (!any(is.na(v) | !nzchar(v)) && length(unique(v)) == n_tot) {
+                    chosen_col <- col_names[ci]
+                    break
+                }
+            }
+            if (is.null(chosen_col)) {
+                for (ci in regex_hits[is_char_like[regex_hits]]) {
+                    v <- trimws(as.character(raw_df[[ci]]))
+                    v_ok <- v[!is.na(v) & nzchar(v)]
+                    if (length(v_ok) > 0L && length(unique(v_ok)) >= max(1L, ceiling(0.5 * n_tot))) {
+                        chosen_col <- col_names[ci]
+                        break
+                    }
+                }
+            }
+            if (is.null(chosen_col)) {
+                for (ci in which(is_char_like)) {
+                    v <- trimws(as.character(raw_df[[ci]]))
+                    if (!any(is.na(v) | !nzchar(v)) && length(unique(v)) == n_tot) {
+                        max_nc <- suppressWarnings(max(nchar(v, type = "chars", allowNA = TRUE), na.rm = TRUE))
+                        if (is.finite(max_nc) && max_nc <= 64L) {
+                            chosen_col <- col_names[ci]
+                            break
+                        }
+                    }
+                }
+            }
+            if (is.null(chosen_col)) {
+                for (ci in regex_hits[!is_char_like[regex_hits]]) {
+                    col_v <- raw_df[[ci]]
+                    if (is.numeric(col_v) && !any(is.na(col_v)) && all(is.finite(col_v) & col_v == floor(col_v)) && length(unique(col_v)) == n_tot) {
+                        chosen_col <- col_names[ci]
+                        break
+                    }
+                }
+            }
+
+            if (is.null(chosen_col)) {
+                return(paste0("Row ", row_idx))
+            }
+            lbl <- trimws(as.character(raw_df[[chosen_col]][row_idx]))
+            missing_lbl <- is.na(lbl) | !nzchar(lbl)
+            if (any(missing_lbl)) {
+                lbl[missing_lbl] <- paste0("Row ", row_idx[missing_lbl])
+            }
+            too_long <- nchar(lbl, type = "chars", allowNA = TRUE) > 64L
+            too_long[is.na(too_long)] <- FALSE
+            if (any(too_long)) {
+                lbl[too_long] <- paste0(substr(lbl[too_long], 1L, 61L), "...")
+            }
+            as.character(lbl)
+        }
 
         selectedFileID <- 0
         if("selectedFileID" %in% names(args)){
@@ -271,7 +405,7 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             }
         }
 
-        resp_cache_path <- file.path(tempdir(check = TRUE), paste0("tsne_resp_", digest::digest(cache_key_base, algo = "md5", serialize = FALSE), ".rds"))
+        resp_cache_path <- file.path(cache_dir, paste0("tsne_resp_v2_", digest::digest(cache_key_base, algo = "md5", serialize = FALSE), ".rds"))
         if (isTRUE(force_refresh)) {
             if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
         } else if (file.exists(resp_cache_path)) {
@@ -712,12 +846,79 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         }
         message("==> Completed Step 27: Separated cluster feature means plot generation in ", Sys.time() - separated_means_time)
 
+        # Build compact interactive scatter payload for client-side lasso/cohort selection (2.4)
+        res.data$interactiveData <- tryCatch({
+            if (!is.null(tsne_calc) && !is.null(tsne_calc$tsne.norm) && !is.null(tsne_calc$tsne.norm$Y) &&
+                nrow(tsne_calc$tsne.norm$Y) == length(kept_rows) &&
+                ncol(tsne_calc$tsne.norm$Y) >= 2L &&
+                length(kept_rows) > 0L && length(kept_rows) <= 25000L) {
+                sample_labels <- build_sample_labels(dataset, fileHeader, kept_rows)
+
+                # tsne_clust$info.norm retains all kept_rows (remove_outliers is only applied to copies)
+                cl_vec <- NULL
+                if (!is.null(tsne_clust) && !is.null(tsne_clust$info.norm) &&
+                    "pandora_cluster" %in% names(tsne_clust$info.norm) &&
+                    nrow(tsne_clust$info.norm) == length(kept_rows)) {
+                    raw_cl <- as.character(tsne_clust$info.norm$pandora_cluster)
+                    cl_labels <- ifelse(is.na(raw_cl) | raw_cl == "100", "Outlier (100)", paste0("Cluster ", raw_cl))
+                    cl_vec <- I(as.character(cl_labels))
+                }
+
+                groups_map <- stats::setNames(list(), character(0))
+                if (!is.null(settings$groupingVariables) && length(settings$groupingVariables) > 0L) {
+                    for (remapped_grp in settings$groupingVariables) {
+                        if (!(remapped_grp %in% names(dataset))) next
+                        mi <- match(remapped_grp, fileHeader$remapped)
+                        orig_grp <- if (!is.na(mi) && nzchar(fileHeader$original[mi])) as.character(fileHeader$original[mi]) else as.character(remapped_grp)
+                        groups_map[[orig_grp]] <- I(as.character(dataset[kept_rows, remapped_grp, drop = TRUE]))
+                    }
+                }
+
+                color_map <- stats::setNames(list(), character(0))
+                if (!is.null(settings$colorVariables) && length(settings$colorVariables) > 0L) {
+                    for (remapped_col in settings$colorVariables) {
+                        if (!(remapped_col %in% names(dataset))) next
+                        mi <- match(remapped_col, fileHeader$remapped)
+                        orig_col <- if (!is.na(mi) && nzchar(fileHeader$original[mi])) as.character(fileHeader$original[mi]) else as.character(remapped_col)
+                        num_vals <- round(suppressWarnings(as.numeric(dataset[kept_rows, remapped_col, drop = TRUE])), 4)
+                        num_vals[!is.finite(num_vals)] <- NA_real_
+                        color_map[[orig_col]] <- I(num_vals)
+                    }
+                }
+
+                x_coords <- round(as.numeric(tsne_calc$tsne.norm$Y[, 1]), 5)
+                y_coords <- round(as.numeric(tsne_calc$tsne.norm$Y[, 2]), 5)
+                x_coords[!is.finite(x_coords)] <- NA_real_
+                y_coords[!is.finite(y_coords)] <- NA_real_
+
+                list(
+                    mode = "tsne",
+                    title = "t-SNE Embedding",
+                    xLabel = "t-SNE 1",
+                    yLabel = "t-SNE 2",
+                    rowIndices = I(as.integer(kept_rows)),
+                    sampleLabels = I(as.character(sample_labels)),
+                    x = I(x_coords),
+                    y = I(y_coords),
+                    clusters = cl_vec,
+                    groups = groups_map,
+                    colorVars = color_map,
+                    topLoadings = list()
+                )
+            } else {
+                NULL
+            }
+        }, error = function(e) {
+            warning(paste0("==> WARNING: Failed to build t-SNE interactiveData: ", conditionMessage(e)))
+            NULL
+        })
+
         # Check if dataset size is greater than 500MB
         dataset_size <- object.size(dataset) / (1024^2) # Convert size to MB
         message("Dataset size: ", round(dataset_size, 2), " MB")
 
         ## save data for latter use
-        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = tempdir(), fileext = ".Rdata")
+        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = cache_dir, fileext = ".Rdata")
 
         # Prepare data for saving
         processingData <- list(
@@ -741,15 +942,15 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             message("Dataset exceeds 500MB, excluding raw_dataset and filtered_dataset from processingData.")
         }
 
-        saveCachedList(tmp_path, processingData)
+        safe_atomic_save_rdata(processingData, tmp_path)
         res.data$saveObjectHash = substr(basename(tmp_path), 1, nchar(basename(tmp_path))-6)
 
-        tmp_path <- tempfile(pattern = plot_unique_hash[["saveDatasetHash"]], tmpdir = tempdir(), fileext = ".csv")
-        saveCachedList(tmp_path, dataset_with_clusters, type = "csv")
+        tmp_path <- tempfile(pattern = plot_unique_hash[["saveDatasetHash"]], tmpdir = cache_dir, fileext = ".csv")
+        safe_atomic_write_csv(dataset_with_clusters, tmp_path)
         res.data$saveDatasetHash = substr(basename(tmp_path), 1, nchar(basename(tmp_path))-4)
 
         final_response <- list(success = TRUE, message = res.data)
-        tryCatch(saveRDS(final_response, resp_cache_path), error = function(e) NULL)
+        tryCatch(safe_atomic_save_rds(final_response, resp_cache_path), error = function(e) NULL)
 
         return(final_response)
     }

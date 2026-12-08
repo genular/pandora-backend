@@ -26,8 +26,146 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
             
             plot_ind_contrib_correlation = NULL, plot_ind_contrib_correlation_png = NULL,
             plot_ind_contrib_corrplot = NULL, plot_ind_contrib_corrplot_png = NULL,
-            plot_ind_contrib_bar_plot = NULL, plot_ind_contrib_bar_plot_png = NULL
+            plot_ind_contrib_bar_plot = NULL, plot_ind_contrib_bar_plot_png = NULL,
+
+            interactiveData = NULL
         )
+
+        cache_dir <- if (exists("get_plots_cache_dir", mode = "function")) {
+            get_plots_cache_dir()
+        } else if (exists("PLOTS_CACHE_DIR")) {
+            PLOTS_CACHE_DIR
+        } else {
+            tempdir(check = TRUE)
+        }
+        if (!dir.exists(cache_dir)) {
+            dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE, mode = "0777")
+        }
+
+        safe_atomic_save_rds <- function(obj, path) {
+            if (exists("atomicSaveRDS", mode = "function")) {
+                return(atomicSaveRDS(obj, path))
+            }
+            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0777")
+            tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
+            on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
+            saveRDS(obj, tmp_f)
+            tryCatch(Sys.chmod(tmp_f, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            if (!file.rename(tmp_f, path)) {
+                file.copy(tmp_f, path, overwrite = TRUE)
+                unlink(tmp_f)
+            }
+            tryCatch(Sys.chmod(path, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            invisible(path)
+        }
+
+        safe_atomic_save_rdata <- function(data, path) {
+            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0777")
+            tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
+            on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
+            save(data, file = tmp_f)
+            tryCatch(Sys.chmod(tmp_f, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            if (!file.rename(tmp_f, path)) {
+                file.copy(tmp_f, path, overwrite = TRUE)
+                unlink(tmp_f)
+            }
+            tryCatch(Sys.chmod(path, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            invisible(path)
+        }
+
+        safe_atomic_write_csv <- function(df, path) {
+            if (exists("atomicWriteCSV", mode = "function")) {
+                return(atomicWriteCSV(df, path))
+            }
+            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0777")
+            tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
+            on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
+            utils::write.csv(df, file = tmp_f, row.names = FALSE, na = "")
+            tryCatch(Sys.chmod(tmp_f, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            if (!file.rename(tmp_f, path)) {
+                file.copy(tmp_f, path, overwrite = TRUE)
+                unlink(tmp_f)
+            }
+            tryCatch(Sys.chmod(path, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            invisible(path)
+        }
+
+        build_sample_labels <- function(raw_df, header_df, row_idx) {
+            row_idx <- as.integer(row_idx)
+            if (is.null(raw_df) || !is.data.frame(raw_df) || nrow(raw_df) == 0L || length(row_idx) == 0L) {
+                return(character(0))
+            }
+            n_tot <- nrow(raw_df)
+            col_names <- names(raw_df)
+            orig_names <- col_names
+            if (!is.null(header_df) && is.data.frame(header_df) && all(c("remapped", "original") %in% names(header_df))) {
+                mi <- match(col_names, as.character(header_df$remapped))
+                ok_m <- !is.na(mi) & nzchar(trimws(as.character(header_df$original[mi])))
+                orig_names[ok_m] <- as.character(header_df$original[mi[ok_m]])
+            }
+            id_regex <- "^(id|sample[_ .-]?id|patient[_ .-]?id|subject[_ .-]?id|name|label|barcode|case)"
+            regex_hits <- which(grepl(id_regex, trimws(orig_names), ignore.case = TRUE))
+            is_char_like <- vapply(raw_df, function(col) !is.numeric(col) && !is.logical(col), logical(1))
+
+            chosen_col <- NULL
+            # 1a) ID-named non-numeric column with 100% unique non-empty values
+            for (ci in regex_hits[is_char_like[regex_hits]]) {
+                v <- trimws(as.character(raw_df[[ci]]))
+                if (!any(is.na(v) | !nzchar(v)) && length(unique(v)) == n_tot) {
+                    chosen_col <- col_names[ci]
+                    break
+                }
+            }
+            # 1b) ID-named non-numeric column with predominantly unique values
+            if (is.null(chosen_col)) {
+                for (ci in regex_hits[is_char_like[regex_hits]]) {
+                    v <- trimws(as.character(raw_df[[ci]]))
+                    v_ok <- v[!is.na(v) & nzchar(v)]
+                    if (length(v_ok) > 0L && length(unique(v_ok)) >= max(1L, ceiling(0.5 * n_tot))) {
+                        chosen_col <- col_names[ci]
+                        break
+                    }
+                }
+            }
+            # 2) First non-numeric column with unique count == nrow(dataset) and max nchar <= 64
+            if (is.null(chosen_col)) {
+                for (ci in which(is_char_like)) {
+                    v <- trimws(as.character(raw_df[[ci]]))
+                    if (!any(is.na(v) | !nzchar(v)) && length(unique(v)) == n_tot) {
+                        max_nc <- suppressWarnings(max(nchar(v, type = "chars", allowNA = TRUE), na.rm = TRUE))
+                        if (is.finite(max_nc) && max_nc <= 64L) {
+                            chosen_col <- col_names[ci]
+                            break
+                        }
+                    }
+                }
+            }
+            # 3) Fallback: ID-named integer column with 100% unique values (e.g. retyped numeric patient_id)
+            if (is.null(chosen_col)) {
+                for (ci in regex_hits[!is_char_like[regex_hits]]) {
+                    col_v <- raw_df[[ci]]
+                    if (is.numeric(col_v) && !any(is.na(col_v)) && all(is.finite(col_v) & col_v == floor(col_v)) && length(unique(col_v)) == n_tot) {
+                        chosen_col <- col_names[ci]
+                        break
+                    }
+                }
+            }
+
+            if (is.null(chosen_col)) {
+                return(paste0("Row ", row_idx))
+            }
+            lbl <- trimws(as.character(raw_df[[chosen_col]][row_idx]))
+            missing_lbl <- is.na(lbl) | !nzchar(lbl)
+            if (any(missing_lbl)) {
+                lbl[missing_lbl] <- paste0("Row ", row_idx[missing_lbl])
+            }
+            too_long <- nchar(lbl, type = "chars", allowNA = TRUE) > 64L
+            too_long[is.na(too_long)] <- FALSE
+            if (any(too_long)) {
+                lbl[too_long] <- paste0(substr(lbl[too_long], 1L, 61L), "...")
+            }
+            as.character(lbl)
+        }
 
         res.info <- list(
             input_dataset_example = NULL,
@@ -219,7 +357,7 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
             }
         }
 
-        resp_cache_path <- file.path(tempdir(check = TRUE), paste0("pca_resp_", digest::digest(cache_key_base, algo = "md5", serialize = FALSE), ".rds"))
+        resp_cache_path <- file.path(cache_dir, paste0("pca_resp_v2_", digest::digest(cache_key_base, algo = "md5", serialize = FALSE), ".rds"))
         if (isTRUE(force_refresh)) {
             if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
         } else if (file.exists(resp_cache_path)) {
@@ -291,6 +429,7 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         dataset <- loadDataFromFileSystem(selectedFilePath)
         ## Drop all columns except selected and grouping ones
         dataset_filtered <- dataset[, names(dataset) %in% c(settings$selectedColumns, settings$groupingVariables), drop = FALSE]
+        kept_rows <- seq_len(nrow(dataset))
 
         info_msg <- paste0("=====> Total selected columns + grouping variables before filtering: ",ncol(dataset_filtered))
         print(info_msg)
@@ -351,7 +490,9 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         print(paste("==> Selected Columns 5: ", length(settings$selectedColumns), " Dataset columns: ",ncol(dataset_filtered), " Dataset rows: ", nrow(dataset_filtered)))
         if(isTRUE(settings$removeNA)){
             print(paste0("=====> Removing NA Values"))
-            dataset_filtered <- na.omit(dataset_filtered)
+            cc_mask <- stats::complete.cases(dataset_filtered)
+            kept_rows <- kept_rows[cc_mask]
+            dataset_filtered <- dataset_filtered[cc_mask, , drop = FALSE]
         }
         print(paste("==> Selected Columns 6: ", length(settings$selectedColumns), " Dataset columns: ",ncol(dataset_filtered), " Dataset rows: ", nrow(dataset_filtered)))
 
@@ -640,7 +781,115 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         res.data$plot_ind_contrib_bar_plot = optimizeSVGFile(tmp_path)
         res.data$plot_ind_contrib_bar_plot_png = convertSVGtoPNG(tmp_path)
 
-        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = tempdir(), fileext = ".Rdata")
+        # Build compact interactive scatter payload for client-side lasso/cohort selection (2.4)
+        res.data$interactiveData <- tryCatch({
+            if (!is.null(ind) && !is.null(ind$coord) &&
+                nrow(ind$coord) == length(kept_rows) &&
+                length(kept_rows) > 0L && length(kept_rows) <= 25000L &&
+                ncol(ind$coord) >= max(pc_x, pc_y)) {
+                method_label <- if (!is.null(settings$analysis_method) && nzchar(as.character(settings$analysis_method)[1])) {
+                    as.character(settings$analysis_method)[1]
+                } else if (!is.null(settings$analysisType) && nzchar(as.character(settings$analysisType)[1])) {
+                    as.character(settings$analysisType)[1]
+                } else {
+                    "PCA"
+                }
+
+                var_pct_x <- if (!is.null(eig.val) && nrow(eig.val) >= pc_x && "variance.percent" %in% colnames(eig.val)) {
+                    suppressWarnings(as.numeric(eig.val[pc_x, "variance.percent"]))
+                } else NA_real_
+                var_pct_y <- if (!is.null(eig.val) && nrow(eig.val) >= pc_y && "variance.percent" %in% colnames(eig.val)) {
+                    suppressWarnings(as.numeric(eig.val[pc_y, "variance.percent"]))
+                } else NA_real_
+
+                x_label <- if (is.finite(var_pct_x)) paste0("Dim ", pc_x, " (", round(var_pct_x, 1), "%)") else paste0("Dim ", pc_x)
+                y_label <- if (is.finite(var_pct_y)) paste0("Dim ", pc_y, " (", round(var_pct_y, 1), "%)") else paste0("Dim ", pc_y)
+
+                sample_labels <- build_sample_labels(dataset, fileHeader, kept_rows)
+
+                groups_map <- stats::setNames(list(), character(0))
+                if (!is.null(settings$groupingVariables) && length(settings$groupingVariables) > 0L) {
+                    for (remapped_grp in settings$groupingVariables) {
+                        if (!(remapped_grp %in% names(dataset))) next
+                        mi <- match(remapped_grp, fileHeader$remapped)
+                        orig_grp <- if (!is.na(mi) && nzchar(fileHeader$original[mi])) as.character(fileHeader$original[mi]) else as.character(remapped_grp)
+                        groups_map[[orig_grp]] <- I(as.character(dataset[kept_rows, remapped_grp, drop = TRUE]))
+                    }
+                }
+
+                axes_u <- unique(c(pc_x, pc_y))
+                cos2_vals <- if (!is.null(ind$cos2) && ncol(ind$cos2) >= max(axes_u)) {
+                    v <- round(as.numeric(rowSums(ind$cos2[, axes_u, drop = FALSE], na.rm = TRUE)), 4)
+                    v[!is.finite(v)] <- NA_real_
+                    v
+                } else {
+                    rep(NA_real_, length(kept_rows))
+                }
+                contrib_vals <- if (!is.null(ind$contrib) && ncol(ind$contrib) >= max(axes_u)) {
+                    v <- round(as.numeric(rowSums(ind$contrib[, axes_u, drop = FALSE], na.rm = TRUE)), 4)
+                    v[!is.finite(v)] <- NA_real_
+                    v
+                } else {
+                    rep(NA_real_, length(kept_rows))
+                }
+
+                top_loadings <- list()
+                if (identical(method_label, "PCA") &&
+                    !is.null(var) && !is.null(var$coord) && !is.null(var$contrib) &&
+                    nrow(var$coord) > 0L &&
+                    ncol(var$coord) >= max(pc_x, pc_y) &&
+                    ncol(var$contrib) >= max(axes_u)) {
+                    comb_contrib <- as.numeric(rowSums(var$contrib[, axes_u, drop = FALSE], na.rm = TRUE))
+                    ord <- order(comb_contrib, decreasing = TRUE, na.last = TRUE)
+                    k_top <- min(15L, length(ord))
+                    feat_names <- rownames(var$coord)
+                    if (is.null(feat_names)) feat_names <- paste0("Var", seq_len(nrow(var$coord)))
+                    for (ii in seq_len(k_top)) {
+                        idx <- ord[ii]
+                        cx <- as.numeric(var$coord[idx, pc_x])
+                        cy <- as.numeric(var$coord[idx, pc_y])
+                        cc <- comb_contrib[idx]
+                        if (!is.finite(cx) || !is.finite(cy)) next
+                        top_loadings[[length(top_loadings) + 1L]] <- list(
+                            name = as.character(feat_names[idx]),
+                            x = round(cx, 4),
+                            y = round(cy, 4),
+                            contrib = if (is.finite(cc)) round(cc, 2) else 0
+                        )
+                    }
+                }
+
+                x_coords <- round(as.numeric(ind$coord[, pc_x]), 5)
+                y_coords <- round(as.numeric(ind$coord[, pc_y]), 5)
+                x_coords[!is.finite(x_coords)] <- NA_real_
+                y_coords[!is.finite(y_coords)] <- NA_real_
+
+                list(
+                    mode = "pca",
+                    title = paste0(method_label, " Individuals"),
+                    xLabel = x_label,
+                    yLabel = y_label,
+                    rowIndices = I(as.integer(kept_rows)),
+                    sampleLabels = I(as.character(sample_labels)),
+                    x = I(x_coords),
+                    y = I(y_coords),
+                    clusters = NULL,
+                    groups = groups_map,
+                    colorVars = list(
+                        cos2 = I(cos2_vals),
+                        contrib = I(contrib_vals)
+                    ),
+                    topLoadings = top_loadings
+                )
+            } else {
+                NULL
+            }
+        }, error = function(e) {
+            warning(paste0("==> WARNING: Failed to build PCA interactiveData: ", conditionMessage(e)))
+            NULL
+        })
+
+        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = cache_dir, fileext = ".Rdata")
         processingData <- list(
             res.info = res.info, 
             res.pca = analysis_results, 
@@ -651,12 +900,12 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
             res.km = res.km,
             res.data = res.data
         )
-        saveCachedList(tmp_path, processingData)
+        safe_atomic_save_rdata(processingData, tmp_path)
         res.data$saveObjectHash = substr(basename(tmp_path), 1, nchar(basename(tmp_path))-6)
 
 
-        tmp_path <- tempfile(pattern = plot_unique_hash[["saveDatasetHash"]], tmpdir = tempdir(), fileext = ".csv")
-        saveCachedList(tmp_path, input_data, type = "csv")
+        tmp_path <- tempfile(pattern = plot_unique_hash[["saveDatasetHash"]], tmpdir = cache_dir, fileext = ".csv")
+        safe_atomic_write_csv(input_data, tmp_path)
         res.data$saveDatasetHash = substr(basename(tmp_path), 1, nchar(basename(tmp_path))-4)
 
         # Omit large unused var/ind raw matrices from JSON response (retained inside exported .Rdata)
@@ -665,7 +914,7 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         res.info.response$ind <- NULL
 
         final_response <- list(success = TRUE, message = res.data, details = res.info.response)
-        tryCatch(saveRDS(final_response, resp_cache_path), error = function(e) NULL)
+        tryCatch(safe_atomic_save_rds(final_response, resp_cache_path), error = function(e) NULL)
 
         return(final_response)
     }

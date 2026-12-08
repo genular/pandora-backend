@@ -26,13 +26,23 @@ pandora$handle$plots$distribution$renderPlot <- expression(
             boxplot = digest::digest(paste0(resampleID, "_", remoteDataset, "_boxplot_distribution"), algo="md5", serialize=F)
         )
 
-        tmp_dir <- tempdir(check = TRUE)
+        tmp_dir <- get_plots_cache_dir()
         tmp_check_count <- 0L
         for (name in names(plot_unique_hash)) {
             cachedFiles <- list.files(tmp_dir, full.names = TRUE, pattern = paste0("^", plot_unique_hash[[name]], ".*\\.(svg|png)$"))
+            cachedFiles <- cachedFiles[!grepl("\\.tmp\\.", basename(cachedFiles))]
+            if (length(cachedFiles) == 0L) next
+            exts <- tolower(tools::file_ext(cachedFiles))
 
-            for(cachedFile in cachedFiles){
-                cachedFileExtension <- tolower(tools::file_ext(cachedFile))
+            for (cachedFileExtension in unique(exts)) {
+                ext_files <- cachedFiles[exts == cachedFileExtension]
+                if (length(ext_files) > 1L) {
+                    best_idx <- which.max(as.numeric(file.info(ext_files)$mtime))
+                    if (length(best_idx) == 0L || is.na(best_idx)) best_idx <- 1L
+                    cachedFile <- ext_files[best_idx]
+                } else {
+                    cachedFile <- ext_files[1L]
+                }
 
                 if(file.exists(cachedFile)){
                     fsize <- file.info(cachedFile)$size
@@ -134,7 +144,7 @@ pandora$handle$plots$distribution$renderPlot <- expression(
         )
 
         ## 1.1 Overlaid histograms (data-adaptive bins = 30 instead of fixed binwidth = 0.5, free scales)
-        tmp_path <- tempfile(pattern = plot_unique_hash[["histogram"]], tmpdir = tempdir(), fileext = ".svg")
+        tmp_path <- tempfile(pattern = plot_unique_hash[["histogram"]], tmpdir = get_plots_cache_dir(), fileext = ".svg")
         svg(tmp_path, width = 12, height = 12, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
         tryCatch({
             p_hist <- ggplot(data_plot, aes(x = value, fill = .data[[outcome_col]])) +
@@ -152,7 +162,7 @@ pandora$handle$plots$distribution$renderPlot <- expression(
         response_data$histogram_png <- convertSVGtoPNG(tmp_path)
 
         ## 1.2 Density plots
-        tmp_path <- tempfile(pattern = plot_unique_hash[["density"]], tmpdir = tempdir(), fileext = ".svg")
+        tmp_path <- tempfile(pattern = plot_unique_hash[["density"]], tmpdir = get_plots_cache_dir(), fileext = ".svg")
         svg(tmp_path, width = 12, height = 12, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
         tryCatch({
             p_dens <- ggplot(data_plot, aes(x = value, colour = .data[[outcome_col]])) + 
@@ -170,7 +180,7 @@ pandora$handle$plots$distribution$renderPlot <- expression(
         response_data$density_png <- convertSVGtoPNG(tmp_path)
 
         ## 1.3 Boxplot
-        tmp_path <- tempfile(pattern = plot_unique_hash[["boxplot"]], tmpdir = tempdir(), fileext = ".svg")
+        tmp_path <- tempfile(pattern = plot_unique_hash[["boxplot"]], tmpdir = get_plots_cache_dir(), fileext = ".svg")
         svg(tmp_path, width = 12, height = 12, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
         tryCatch({
             p_box <- ggplot(data_plot, aes(x = .data[[outcome_col]], y = value, fill = .data[[outcome_col]])) + 

@@ -23,6 +23,8 @@ source(paste0("server/", SERVER_NAME, "/distribution/main.R"))
 # Load modules for data editing and general utilities
 source(paste0("server/", SERVER_NAME, "/editing/main.R"))
 source(paste0("server/", SERVER_NAME, "/general/main.R"))
+source(paste0("server/", SERVER_NAME, "/editing/cohort/main.R"))
+source(paste0("server/", SERVER_NAME, "/predict/main.R"))
 
 # Pin core dplyr verbs in .GlobalEnv so dynamically attached packages (e.g. MASS::select,
 # stats::filter, plyr::summarise) cannot mask tidyverse calls in long-running Plumber sessions.
@@ -82,30 +84,38 @@ deployAPI <- function(pandora, options = list(host = "127.0.0.1", port = 8181)) 
 
     router$handle("GET", "/plots/editing/heatmap/render-plot", pandora$handle$plots$editing$heatmap$renderPlot, serializer = serializer_unboxed_json())
 
-    router$handle("GET", "/plots/editing/pcaAnalysis/render-plot", pandora$handle$plots$editing$pcaAnalysis$renderPlot, serializer = serializer_unboxed_json())
+    router$handle("GET", "/plots/editing/pcaAnalysis/render-plot", pandora$handle$plots$editing$pcaAnalysis$renderPlot, serializer = serializer_unboxed_json(null = "null", na = "null"))
 
-    router$handle("GET", "/plots/editing/overview/getAvaliableColumns", pandora$handle$plots$editing$overview$getAvaliableColumns, serializer = serializer_unboxed_json())
+    router$handle("GET", "/plots/editing/overview/getAvaliableColumns", pandora$handle$plots$editing$overview$getAvaliableColumns, serializer = serializer_unboxed_json(null = "null", na = "null"))
     router$handle("GET", "/plots/editing/overview/render-plot", pandora$handle$plots$editing$overview$renderPlot, serializer = serializer_unboxed_json())
 
-    router$handle("GET", "/plots/editing/tsne/render-plot", pandora$handle$plots$editing$tsne$renderPlot, serializer = serializer_unboxed_json())
+    router$handle("GET", "/plots/editing/tsne/render-plot", pandora$handle$plots$editing$tsne$renderPlot, serializer = serializer_unboxed_json(null = "null", na = "null"))
 
     router$handle("GET", "/plots/general/download-saved-object", pandora$handle$plots$general$downloadSavedObject, serializer = serializer_content_type("application/octet-stream"))
     router$handle("GET", "/plots/general/get-temp-file-path", pandora$handle$plots$general$getObjectFilePath, serializer = serializer_unboxed_json())
 
-    router$handle("GET", "/plots/editing/umap/render-plot", pandora$handle$plots$editing$umap$renderPlot, serializer = serializer_unboxed_json())
+    router$handle("GET", "/plots/editing/umap/render-plot", pandora$handle$plots$editing$umap$renderPlot, serializer = serializer_unboxed_json(null = "null", na = "null"))
+
+    # Interactive scatter lasso cohort CSV export (Feature 2.4) & multi-model cohort inference (Feature 1.1)
+    router$handle("POST", "/plots/editing/cohort/export-csv", pandora$handle$plots$editing$cohort$exportCsv, serializer = serializer_unboxed_json(null = "null", na = "null"))
+    router$handle("POST", "/plots/exploration/predict-cohort", pandora$handle$plots$exploration$predictCohort, serializer = serializer_unboxed_json(null = "null", na = "null"))
 
     # Start the router with the specified options
     router$run(host = options$proxy_host, port = as.numeric(options$proxy_port), debug = options$debug)
 }
 
-# Remove the uptime PID file if it exists to signify a fresh start
-if (file.exists(UPTIME_PID)) {
-    invisible(file.remove(UPTIME_PID))
-}
-
-# Record the start time of the Pandora service
+# Record the start time of the Pandora service atomically (safe under 4-worker simultaneous startup)
 pandora_started_at <- Sys.time()
-write(as.POSIXct(format(pandora_started_at), tz = "GMT"), UPTIME_PID)
+try({
+    pid_tmp <- paste0(UPTIME_PID, ".tmp.", Sys.getpid())
+    write(as.POSIXct(format(pandora_started_at), tz = "GMT"), pid_tmp)
+    file.rename(pid_tmp, UPTIME_PID)
+}, silent = TRUE)
 
-# Deploy the API using the configuration specified for the current server
-deployAPI(pandora, pandoraConfig[[SERVER_NAME]]$server)
+# Deploy the API using the configuration specified for the current server (PANDORA_PORT override supported)
+server_opts <- pandoraConfig[[SERVER_NAME]]$server
+port_override <- suppressWarnings(as.integer(Sys.getenv("PANDORA_PORT", unset = "")))
+if (!is.na(port_override) && port_override >= 1L && port_override <= 65535L) {
+    server_opts$proxy_port <- port_override
+}
+deployAPI(pandora, server_opts)

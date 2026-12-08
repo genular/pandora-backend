@@ -345,27 +345,103 @@ checkCachedList <- function(cachePath){
     return(data)
 }
 
+#' @title atomicSaveRDS
+#' @description Atomically saves an R object with saveRDS via a PID-unique temp file and rename
+#' @param obj R object to serialize
+#' @param target_path destination file path
+#' @return invisible(TRUE)
+atomicSaveRDS <- function(obj, target_path) {
+    target_dir <- dirname(target_path)
+    if (!dir.exists(target_dir)) {
+        dir.create(target_dir, recursive = TRUE, showWarnings = FALSE)
+    }
+    tmp <- paste0(target_path, ".tmp.", Sys.getpid(), ".", sample.int(1e6, 1))
+    ok <- FALSE
+    on.exit({
+        if (!ok && file.exists(tmp)) {
+            invisible(unlink(tmp))
+        }
+    }, add = TRUE)
+
+    saveRDS(obj, file = tmp)
+    if (!isTRUE(file.rename(tmp, target_path))) {
+        stop(paste0("atomicSaveRDS: failed to rename temp file to ", target_path))
+    }
+    ok <- TRUE
+    invisible(try(Sys.chmod(target_path, mode = "777"), silent = TRUE))
+    invisible(TRUE)
+}
+
+#' @title atomicWriteCSV
+#' @description Atomically writes a data.frame to CSV via a PID-unique temp file and rename
+#' @param df data.frame or matrix to write
+#' @param target_path destination CSV path
+#' @param row.names logical; whether to write row names (default FALSE)
+#' @param ... additional arguments passed to data.table::fwrite or utils::write.csv
+#' @return invisible(TRUE)
+atomicWriteCSV <- function(df, target_path, row.names = FALSE, ...) {
+    target_dir <- dirname(target_path)
+    if (!dir.exists(target_dir)) {
+        dir.create(target_dir, recursive = TRUE, showWarnings = FALSE)
+    }
+    tmp <- paste0(target_path, ".tmp.", Sys.getpid(), ".", sample.int(1e6, 1))
+    ok <- FALSE
+    on.exit({
+        if (!ok && file.exists(tmp)) {
+            invisible(unlink(tmp))
+        }
+    }, add = TRUE)
+
+    dots <- list(...)
+    dot_names <- names(dots)
+    use_fwrite <- requireNamespace("data.table", quietly = TRUE) &&
+        is.data.frame(df) &&
+        (length(dots) == 0L || (!is.null(dot_names) && all(nzchar(dot_names)) && all(dot_names %in% names(formals(data.table::fwrite)))))
+    if (use_fwrite) {
+        data.table::fwrite(df, file = tmp, row.names = row.names, ...)
+    } else {
+        utils::write.csv(df, file = tmp, row.names = row.names, ...)
+    }
+    if (!isTRUE(file.rename(tmp, target_path))) {
+        stop(paste0("atomicWriteCSV: failed to rename temp file to ", target_path))
+    }
+    ok <- TRUE
+    invisible(try(Sys.chmod(target_path, mode = "777"), silent = TRUE))
+    invisible(TRUE)
+}
+
 #' @title saveCachedList
-#' @description Saves object using R "save" function 
+#' @description Saves object atomically using R "save" (or CSV writer) via a PID-unique temp file and rename
 #' @param cachePath path to the cached data
-#' @param data path to the cached data
-#' @return boolean
+#' @param data object to save
+#' @param type "Rdata" (default) or "csv"
+#' @return invisible(TRUE)
 saveCachedList <- function(cachePath, data, type = "Rdata"){
-    if (file.exists(cachePath)) {
-        # Delete file if it exists
-        file.remove(cachePath)
+    target_dir <- dirname(cachePath)
+    if (!dir.exists(target_dir)) {
+        dir.create(target_dir, recursive = TRUE, showWarnings = FALSE)
     }
-    
-    if(type == "Rdata"){
-        save(data, file = cachePath)
-    }else if(type == "csv"){
-        write.csv(data, file = cachePath, row.names = FALSE)
-    }else{
-        save(data, file = cachePath)
+
+    if (identical(type, "csv")) {
+        atomicWriteCSV(data, cachePath, row.names = FALSE)
+    } else {
+        tmp <- paste0(cachePath, ".tmp.", Sys.getpid(), ".", sample.int(1e6, 1))
+        ok <- FALSE
+        on.exit({
+            if (!ok && file.exists(tmp)) {
+                invisible(unlink(tmp))
+            }
+        }, add = TRUE)
+        save(data, file = tmp)
+        if (!isTRUE(file.rename(tmp, cachePath))) {
+            stop(paste0("saveCachedList: failed to rename temp file to ", cachePath))
+        }
+        ok <- TRUE
+        invisible(try(Sys.chmod(cachePath, mode = "777"), silent = TRUE))
     }
-    # Set global permissions 
-    Sys.chmod(tempdir(), mode = "777")
-    Sys.chmod(cachePath, mode = "777")
+    # Set global permissions on cache directory when permitted
+    invisible(try(Sys.chmod(target_dir, mode = "777"), silent = TRUE))
+    invisible(TRUE)
 }
 
 
@@ -459,36 +535,74 @@ is_var_empty <- function(variable, variable_name = NULL){
 
 
 getPreviouslySavedResponse <- function(plot_unique_hash, response_data, check_count){
-    tmp_dir <- tempdir(check = TRUE)
-    tmp_check_count <- 0
+    tmp_dir <- get_plots_cache_dir()
+    tmp_check_count <- 0L
     for (name in names(plot_unique_hash)) {
-        cachedFiles <- list.files(tmp_dir, full.names = TRUE, pattern=paste0(plot_unique_hash[[name]], ".*")) 
-        for(cachedFile in cachedFiles){
-            cachedFileExtension <- tools::file_ext(cachedFile)
-            ## Check if some files where found in tmpdir that match our unique hash
-            if(identical(cachedFile, character(0)) == FALSE){
-                if(file.exists(cachedFile) == TRUE){
-                    if(cachedFileExtension == "svg"){
-                        raw_file <- readBin(cachedFile, "raw", n = file.info(cachedFile)$size)
-                        encoded_file <- RCurl::base64Encode(raw_file, "txt")
-                        response_data[[name]] = as.character(encoded_file) 
-                    }else if(cachedFileExtension == "png"){
-                        raw_file <- readBin(cachedFile, "raw", n = file.info(cachedFile)$size)
-                        encoded_file <- RCurl::base64Encode(raw_file, "txt")
-                        response_data[[paste0(name, "_png")]] = as.character(encoded_file)
-                    }else if(cachedFileExtension == "Rdata"){
-                        response_data[[name]] = substr(basename(cachedFile), 1, nchar(basename(cachedFile))-6)
-                    }else if(cachedFileExtension == "RDS"){
-                        response_data[[name]] = loadRObject(cachedFile)
-                    }
-                    tmp_check_count <- tmp_check_count + 1
+        hash_val <- plot_unique_hash[[name]]
+        if (is.null(hash_val) || !is.character(hash_val) || length(hash_val) != 1L || is.na(hash_val) || !nzchar(hash_val)) {
+            next
+        }
+        cachedFiles <- list.files(tmp_dir, full.names = TRUE, pattern = paste0("^", hash_val, ".*"))
+        # Ignore in-flight atomic write temp files (*.tmp.*)
+        cachedFiles <- cachedFiles[!grepl("\\.tmp\\.", basename(cachedFiles))]
+        cachedFiles <- cachedFiles[file.exists(cachedFiles)]
+        if (length(cachedFiles) == 0L) {
+            next
+        }
+        # Deduplicate matches by lowercase file extension, picking the newest file per extension
+        # so concurrent workers caching the same hash never cause tmp_check_count > check_count.
+        exts <- tolower(tools::file_ext(cachedFiles))
+        valid_mask <- exts %in% c("svg", "png", "rdata", "rds")
+        cachedFiles <- cachedFiles[valid_mask]
+        exts <- exts[valid_mask]
+        if (length(cachedFiles) == 0L) {
+            next
+        }
+        for (ext in unique(exts)) {
+            ext_files <- cachedFiles[exts == ext]
+            if (length(ext_files) > 1L) {
+                mtimes <- file.info(ext_files)$mtime
+                best_idx <- which.max(as.numeric(mtimes))
+                if (length(best_idx) == 0L || is.na(best_idx)) {
+                    best_idx <- 1L
                 }
+                cachedFile <- ext_files[best_idx]
+            } else {
+                cachedFile <- ext_files[1L]
+            }
+            if (!file.exists(cachedFile)) {
+                next
+            }
+            fsize <- file.info(cachedFile)$size
+            if (is.na(fsize) || fsize <= 0) {
+                next
+            }
+            if (ext == "svg") {
+                raw_file <- readBin(cachedFile, "raw", n = fsize)
+                encoded_file <- RCurl::base64Encode(raw_file, "txt")
+                response_data[[name]] <- as.character(encoded_file)
+                tmp_check_count <- tmp_check_count + 1L
+            } else if (ext == "png") {
+                raw_file <- readBin(cachedFile, "raw", n = fsize)
+                encoded_file <- RCurl::base64Encode(raw_file, "txt")
+                response_data[[paste0(name, "_png")]] <- as.character(encoded_file)
+                tmp_check_count <- tmp_check_count + 1L
+            } else if (ext == "rdata") {
+                response_data[[name]] <- sub("\\.Rdata$", "", basename(cachedFile), ignore.case = TRUE)
+                tmp_check_count <- tmp_check_count + 1L
+            } else if (ext == "rds") {
+                loaded_obj <- suppressWarnings(loadRObject(cachedFile))
+                if (is.null(loaded_obj)) {
+                    loaded_obj <- tryCatch(readRDS(cachedFile), error = function(e) NULL)
+                }
+                response_data[[name]] <- loaded_obj
+                tmp_check_count <- tmp_check_count + 1L
             }
         }
     }
-    if(tmp_check_count == check_count){
-        return (list(success = TRUE, message = response_data))
-    }else{
+    if (tmp_check_count == check_count) {
+        return(list(success = TRUE, message = response_data))
+    } else {
         return(FALSE)
     }
 }
@@ -554,23 +668,33 @@ convertSVGtoPNG <- function(tmp_path, dpi = 150) {
     if (length(dpi_val) != 1L || is.na(dpi_val) || dpi_val < 36L || dpi_val > 600L) {
         dpi_val <- 150L
     }
+    tmp_path_png_stage <- paste0(tmp_path_png, ".tmp.", Sys.getpid(), ".", sample.int(1e6, 1))
+    on.exit({
+        if (file.exists(tmp_path_png_stage)) {
+            invisible(unlink(tmp_path_png_stage))
+        }
+    }, add = TRUE)
     command <- paste(
         shQuote(unname(rsvg_bin)),
         shQuote(tmp_path),
         sprintf("-f png --dpi-x %d --dpi-y %d -o", dpi_val, dpi_val),
-        shQuote(tmp_path_png)
+        shQuote(tmp_path_png_stage)
     )
 
     png_data <- tryCatch({
         cmd_out <- executeSystemCommand(command, 1000)
 
-        if (isFALSE(cmd_out) || !file.exists(tmp_path_png)) {
+        if (isFALSE(cmd_out) || !file.exists(tmp_path_png_stage)) {
             stop("SVG conversion command failed.")
         }
 
-        png_size <- file.info(tmp_path_png)$size
+        png_size <- file.info(tmp_path_png_stage)$size
         if (is.na(png_size) || png_size <= 0) {
             stop("Generated PNG file is empty.")
+        }
+
+        if (!isTRUE(file.rename(tmp_path_png_stage, tmp_path_png))) {
+            stop("Failed to rename generated PNG into place.")
         }
 
         png_encoded <- as.character(RCurl::base64Encode(readBin(tmp_path_png, "raw", n = png_size), "txt"))

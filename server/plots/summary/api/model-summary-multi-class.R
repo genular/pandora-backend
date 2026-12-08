@@ -370,7 +370,7 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
             res.data$testing$comparison_png[["comparison"]] <- FALSE
         }
 
-        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = tempdir(), fileext = ".Rdata")
+        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = get_plots_cache_dir(), fileext = ".Rdata")
         processingData <- list(
             res.data = res.data, 
             modelData = last_modelData

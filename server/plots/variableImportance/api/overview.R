@@ -51,21 +51,28 @@ pandora$handle$plots$variableImportance$renderOverviewPlot <- expression(
 
         plotUniqueHash <-  digest::digest(plotUniqueHash, algo="md5", serialize=F)
 
-        tmp_dir <- tempdir(check = TRUE)
-        cachedFile <- list.files(tmp_dir, full.names = TRUE, pattern=paste0(plotUniqueHash, ".*\\.svg"))
-        if(length(cachedFile) > 1){
-            cachedFile <- cachedFile[1]
+        tmp_dir <- get_plots_cache_dir()
+        cachedFile <- list.files(tmp_dir, full.names = TRUE, pattern = paste0("^", plotUniqueHash, ".*\\.svg$"))
+        cachedFile <- cachedFile[!grepl("\\.tmp\\.", basename(cachedFile))]
+        if (length(cachedFile) > 1L) {
+            best_idx <- which.max(as.numeric(file.info(cachedFile)$mtime))
+            if (length(best_idx) == 0L || is.na(best_idx)) best_idx <- 1L
+            cachedFile <- cachedFile[best_idx]
         }
-        ## Check if some files where found in tmpdir that match our unique hash
-        if(identical(cachedFile, character(0)) == FALSE){
-            if(file.exists(cachedFile) == TRUE){
-                raw_file <- readBin(cachedFile, "raw", n = file.info(cachedFile)$size)
+        ## Check if some files where found in cache dir that match our unique hash
+        if (length(cachedFile) == 1L && file.exists(cachedFile)) {
+            fsize <- file.info(cachedFile)$size
+            if (!is.na(fsize) && fsize > 0) {
+                raw_file <- readBin(cachedFile, "raw", n = fsize)
                 encoded_file <- RCurl::base64Encode(raw_file, "txt")
                 results$image = as.character(encoded_file)
 
-                cachedFile_png <- stringr::str_replace(cachedFile, ".svg", ".png")
-                if(file.exists(cachedFile_png) == TRUE){
-                    results$image_png = as.character(RCurl::base64Encode(readBin(cachedFile_png, "raw", n = file.info(cachedFile_png)$size), "txt"))
+                cachedFile_png <- sub("\\.svg$", ".png", cachedFile, ignore.case = TRUE)
+                if (file.exists(cachedFile_png)) {
+                    png_size <- file.info(cachedFile_png)$size
+                    if (!is.na(png_size) && png_size > 0) {
+                        results$image_png = as.character(RCurl::base64Encode(readBin(cachedFile_png, "raw", n = png_size), "txt"))
+                    }
                 }
 
                 return(list(status = results$status, image = results$image, image_png = results$image_png))
@@ -165,7 +172,7 @@ pandora$handle$plots$variableImportance$renderOverviewPlot <- expression(
         }
         eff_font <- min(28, max(10, round(base_font * (svg_width / 9.5)^0.3, 1)))
 
-        tmp_path <- tempfile(pattern = plotUniqueHash, tmpdir = tempdir(), fileext = ".svg")
+        tmp_path <- tempfile(pattern = plotUniqueHash, tmpdir = get_plots_cache_dir(), fileext = ".svg")
         svg(tmp_path, height = svg_height, width = svg_width, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
         on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
 

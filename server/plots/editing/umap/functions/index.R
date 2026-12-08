@@ -129,34 +129,54 @@ calculate_umap <- function(dataset, groupingVariable = NULL, settings, fileHeade
 }
 
 
-plot_umap <- function(umap_data, pca_result = NULL, umap_dataset, type = "train", groupingVariable = NULL, settings, fileHeader, tmp_hash, feature_cols = NULL){
+transform_umap_test <- function(umap_data, pca_result = NULL, umap_dataset, groupingVariable = NULL, fileHeader, feature_cols = NULL) {
+    ds <- umap_dataset
+    names(ds) <- plyr::mapvalues(names(ds), from = fileHeader$remapped, to = fileHeader$original, warn_missing = FALSE)
+
+    if (!is.null(feature_cols) && length(feature_cols) > 0L) {
+        missing_cols <- setdiff(feature_cols, names(ds))
+        if (length(missing_cols) > 0L) {
+            stop(paste0("Test dataset is missing required UMAP feature columns: ", paste(missing_cols, collapse = ", ")))
+        }
+        data_input_test <- ds[, feature_cols, drop = FALSE]
+    } else {
+        data_input_test <- ds %>% dplyr::select(where(is.numeric))
+        if (!is.null(groupingVariable)) {
+            data_input_test <- data_input_test %>% dplyr::select(-dplyr::any_of(groupingVariable))
+        }
+    }
+
+    if (!is.null(pca_result)) {
+        pca_test_result <- stats::predict(pca_result, newdata = data_input_test)
+        emb <- as.data.frame(uwot::umap_transform(pca_test_result, umap_data))
+    } else {
+        reduced_umap <- uwot::umap_transform(data_input_test, umap_data)
+        emb <- as.data.frame(reduced_umap)
+    }
+    colnames(emb)[1:2] <- c("V1", "V2")
+    return(emb)
+}
+
+
+plot_umap <- function(umap_data, pca_result = NULL, umap_dataset, type = "train", groupingVariable = NULL, settings, fileHeader, tmp_hash, feature_cols = NULL, precomputed_embedding = NULL){
     theme_set(safe_ggplot_theme(settings$theme))
 
     if(type == "train"){
-        inputData <- as.data.frame(umap_data$embedding)
+        inputData <- if (!is.null(precomputed_embedding)) as.data.frame(precomputed_embedding) else as.data.frame(umap_data$embedding)
     }else if(type == "test"){
-        names(umap_dataset) <- plyr::mapvalues(names(umap_dataset), from = fileHeader$remapped, to = fileHeader$original, warn_missing = FALSE)
-
-        if (!is.null(feature_cols) && length(feature_cols) > 0L) {
-            missing_cols <- setdiff(feature_cols, names(umap_dataset))
-            if (length(missing_cols) > 0L) {
-                stop(paste0("Test dataset is missing required UMAP feature columns: ", paste(missing_cols, collapse = ", ")))
-            }
-            data_input_test <- umap_dataset[, feature_cols, drop = FALSE]
+        if (!is.null(precomputed_embedding)) {
+            inputData <- as.data.frame(precomputed_embedding)
         } else {
-            data_input_test <- umap_dataset %>% select(where(is.numeric))
-            if(!is.null(groupingVariable)){
-                data_input_test <- data_input_test %>% select(-any_of(groupingVariable))
-            }
+            inputData <- transform_umap_test(
+                umap_data = umap_data,
+                pca_result = pca_result,
+                umap_dataset = umap_dataset,
+                groupingVariable = groupingVariable,
+                fileHeader = fileHeader,
+                feature_cols = feature_cols
+            )
         }
-
-        if(!is.null(pca_result)){
-            pca_test_result <- predict(pca_result, newdata = data_input_test)
-            inputData <- as.data.frame(uwot::umap_transform(pca_test_result, umap_data))
-        }else{
-            reduced_umap <- uwot::umap_transform(data_input_test, umap_data)
-            inputData <- as.data.frame(reduced_umap)
-        }
+        names(umap_dataset) <- plyr::mapvalues(names(umap_dataset), from = fileHeader$remapped, to = fileHeader$original, warn_missing = FALSE)
     }
 
     colnames(inputData)[1:2] <- c("V1", "V2")

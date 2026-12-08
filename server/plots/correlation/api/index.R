@@ -64,16 +64,21 @@ pandora$handle$plots$correlation$renderPlot <- expression(
 
         plotUniqueHash <-  digest::digest(plotUniqueHash, algo="md5", serialize=F)
 
-        tmp_dir <- tempdir(check = TRUE)
+        tmp_dir <- get_plots_cache_dir()
         cachedFiles <- list.files(tmp_dir, full.names = TRUE, pattern = paste0("^", plotUniqueHash, ".*\\.svg$"))
-        ## Check if some files were found in tmpdir that match our unique hash
-        if (length(cachedFiles) > 0L && file.exists(cachedFiles[1])) {
-            cachedFile <- cachedFiles[1]
-            results$status <- TRUE
-            results$image <- as.character(RCurl::base64Encode(readBin(cachedFile, "raw", n = file.info(cachedFile)$size), "txt"))
-            cachedFile_png <- sub("\\.svg$", ".png", cachedFile)
-            if (file.exists(cachedFile_png)) {
-                results$image_png <- as.character(RCurl::base64Encode(readBin(cachedFile_png, "raw", n = file.info(cachedFile_png)$size), "txt"))
+        cachedFiles <- cachedFiles[!grepl("\\.tmp\\.", basename(cachedFiles))]
+        ## Check if some files were found in cache dir that match our unique hash
+        if (length(cachedFiles) > 0L) {
+            best_idx <- if (length(cachedFiles) > 1L) which.max(as.numeric(file.info(cachedFiles)$mtime)) else 1L
+            if (length(best_idx) == 0L || is.na(best_idx)) best_idx <- 1L
+            cachedFile <- cachedFiles[best_idx]
+            fsize <- if (file.exists(cachedFile)) file.info(cachedFile)$size else NA_real_
+            cachedFile_png <- sub("\\.svg$", ".png", cachedFile, ignore.case = TRUE)
+            png_size <- if (file.exists(cachedFile_png)) file.info(cachedFile_png)$size else NA_real_
+            if (!is.na(fsize) && fsize > 0 && !is.na(png_size) && png_size > 0) {
+                results$status <- TRUE
+                results$image <- as.character(RCurl::base64Encode(readBin(cachedFile, "raw", n = fsize), "txt"))
+                results$image_png <- as.character(RCurl::base64Encode(readBin(cachedFile_png, "raw", n = png_size), "txt"))
                 return(list(status = results$status, image = results$image, image_png = results$image_png))
             }
         }
@@ -198,7 +203,7 @@ pandora$handle$plots$correlation$renderPlot <- expression(
             }
         }
 
-        tmp_path <- tempfile(pattern = plotUniqueHash, tmpdir = tempdir(), fileext = ".svg")
+        tmp_path <- tempfile(pattern = plotUniqueHash, tmpdir = get_plots_cache_dir(), fileext = ".svg")
         svg(tmp_path, width = 8, height = 8, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
         on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
 

@@ -41,24 +41,28 @@ pandora$handle$plots$general$downloadSavedObject <- expression(
         }
         
         if(is_safe_object_hash(objectHash)){
-            base_dir <- normalizePath(tempdir(check = FALSE), winslash = "/", mustWork = FALSE)
+            base_dir <- normalizePath(get_plots_cache_dir(), winslash = "/", mustWork = FALSE)
+            fallback_dir <- normalizePath(tempdir(check = FALSE), winslash = "/", mustWork = FALSE)
+            search_dirs <- unique(c(base_dir, fallback_dir))
 
-            ## .Rdata
-            tmp_path <- file.path(base_dir, paste0(objectHash, ".Rdata"))
-            print(paste0("Download data from temp path: ", tmp_path, "\r\n"))
+            for (cur_dir in search_dirs) {
+                ## .Rdata
+                tmp_path <- file.path(cur_dir, paste0(objectHash, ".Rdata"))
+                print(paste0("Download data from temp path: ", tmp_path, "\r\n"))
 
-            if(file.exists(tmp_path) && startsWith(normalizePath(tmp_path, winslash = "/", mustWork = FALSE), paste0(base_dir, "/"))){
-                res$setHeader("Content-Disposition", paste0("attachment; filename=\"", downloadFilename, ".Rdata\""))
-                return(readBin(tmp_path, "raw", n = file.info(tmp_path)$size))
-            }
+                if(file.exists(tmp_path) && startsWith(normalizePath(tmp_path, winslash = "/", mustWork = FALSE), paste0(cur_dir, "/"))){
+                    res$setHeader("Content-Disposition", paste0("attachment; filename=\"", downloadFilename, ".Rdata\""))
+                    return(readBin(tmp_path, "raw", n = file.info(tmp_path)$size))
+                }
 
-            ## .csv
-            tmp_path <- file.path(base_dir, paste0(objectHash, ".csv"))
-            print(paste0("Download data from temp path: ", tmp_path, "\r\n"))
+                ## .csv
+                tmp_path <- file.path(cur_dir, paste0(objectHash, ".csv"))
+                print(paste0("Download data from temp path: ", tmp_path, "\r\n"))
 
-            if(file.exists(tmp_path) && startsWith(normalizePath(tmp_path, winslash = "/", mustWork = FALSE), paste0(base_dir, "/"))){
-                res$setHeader("Content-Disposition", paste0("attachment; filename=\"", downloadFilename, ".csv\""))
-                return(readBin(tmp_path, "raw", n = file.info(tmp_path)$size))
+                if(file.exists(tmp_path) && startsWith(normalizePath(tmp_path, winslash = "/", mustWork = FALSE), paste0(cur_dir, "/"))){
+                    res$setHeader("Content-Disposition", paste0("attachment; filename=\"", downloadFilename, ".csv\""))
+                    return(readBin(tmp_path, "raw", n = file.info(tmp_path)$size))
+                }
             }
         } else if (!is.null(objectHash) && nzchar(objectHash[1])) {
             res$status <- 400L
@@ -85,14 +89,20 @@ pandora$handle$plots$general$getObjectFilePath <- expression(
         }
 
         if(is_safe_object_hash(objectHash)){
-            base_dir <- normalizePath(tempdir(check = FALSE), winslash = "/", mustWork = FALSE)
-            ## .csv
-            tmp_path <- file.path(base_dir, paste0(objectHash, ".csv"))
-            print(paste0("Download data from temp path: ", tmp_path, "\r\n"))
-            
-            if(file.exists(tmp_path) && startsWith(normalizePath(tmp_path, winslash = "/", mustWork = FALSE), paste0(base_dir, "/"))){
-                status <- TRUE
-                message <- tmp_path
+            base_dir <- normalizePath(get_plots_cache_dir(), winslash = "/", mustWork = FALSE)
+            fallback_dir <- normalizePath(tempdir(check = FALSE), winslash = "/", mustWork = FALSE)
+            search_dirs <- unique(c(base_dir, fallback_dir))
+
+            for (cur_dir in search_dirs) {
+                ## .csv
+                tmp_path <- file.path(cur_dir, paste0(objectHash, ".csv"))
+                print(paste0("Download data from temp path: ", tmp_path, "\r\n"))
+                
+                if(file.exists(tmp_path) && startsWith(normalizePath(tmp_path, winslash = "/", mustWork = FALSE), paste0(cur_dir, "/"))){
+                    status <- TRUE
+                    message <- tmp_path
+                    break
+                }
             }
         }
 

@@ -101,7 +101,7 @@ pandora$handle$plots$editing$correlation$renderPlot <- expression(
         )
 
         if (isTRUE(force_refresh)) {
-            tmp_dir_clean <- tempdir(check = TRUE)
+            tmp_dir_clean <- get_plots_cache_dir()
             for (h_val in unlist(plot_unique_hash)) {
                 old_files <- list.files(tmp_dir_clean, full.names = TRUE, pattern = paste0("^", h_val))
                 if (length(old_files) > 0L) invisible(unlink(old_files))
@@ -316,7 +316,7 @@ pandora$handle$plots$editing$correlation$renderPlot <- expression(
             }
 
             svg_dim <- min(15, max(9.5, 6.5 + n_vars * 0.22 + max_lbl_len * 0.06))
-            tmp_path <- tempfile(pattern = plot_unique_hash[["correlation_plot"]], tmpdir = tempdir(), fileext = ".svg")
+            tmp_path <- tempfile(pattern = plot_unique_hash[["correlation_plot"]], tmpdir = get_plots_cache_dir(), fileext = ".svg")
             svg(tmp_path, width = svg_dim, height = svg_dim, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
             on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
 
@@ -336,7 +336,7 @@ pandora$handle$plots$editing$correlation$renderPlot <- expression(
         }
 
         ## save data for latter use
-        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = tempdir(), fileext = ".Rdata")
+        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = get_plots_cache_dir(), fileext = ".Rdata")
 
         processingData = list(
             data = data,

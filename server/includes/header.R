@@ -23,8 +23,23 @@ if(!(SERVER_NAME %in% names(pandoraConfig))){
     }
 }
 
+# Allow PM2 multi-worker pool to bind per-worker ports via PANDORA_PORT env var
+env_port <- suppressWarnings(as.integer(Sys.getenv("PANDORA_PORT", unset = "")))
+if (length(env_port) == 1L && !is.na(env_port) && env_port >= 1L && env_port <= 65535L &&
+    SERVER_NAME %in% names(pandoraConfig) && !is.null(pandoraConfig[[SERVER_NAME]]$server)) {
+    pandoraConfig[[SERVER_NAME]]$server$proxy_port <- env_port
+}
+
 TEMP_DIR <- paste0("/tmp/", pandoraConfig$salt)
+PLOTS_CACHE_DIR <- paste0(TEMP_DIR, "/plots_cache")
 UPTIME_PID <- paste0(TEMP_DIR, "/uptime_",SERVER_NAME,".pid")
+
+get_plots_cache_dir <- function() {
+    if (!dir.exists(PLOTS_CACHE_DIR)) {
+        dir.create(PLOTS_CACHE_DIR, recursive = TRUE, showWarnings = FALSE)
+    }
+    PLOTS_CACHE_DIR
+}
 
 ## Load libraries that are commonly used
 p_load(DBI)
@@ -38,7 +53,7 @@ databasePool <- pool::dbPool(
         port = pandoraConfig$database$port,
         username = pandoraConfig$database$user,
         password = pandoraConfig$database$password,
-        maxSize = 600, 
+        maxSize = if (identical(SERVER_NAME, "plots")) 40L else 600L, 
         idleTimeout = 3600000
 )
 
@@ -59,6 +74,7 @@ source("server/includes/functions/helpers.R")
 source("server/includes/functions/database.R")
 
 create_directory(TEMP_DIR)
+create_directory(PLOTS_CACHE_DIR)
 
 ## local or remote
 WORKING_MODE <- get_working_mode(pandoraConfig)

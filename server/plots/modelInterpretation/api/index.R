@@ -652,7 +652,7 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
 
         print("===> INFO: Done processing all methods")
 
-        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = tempdir(), fileext = ".Rdata")
+        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = get_plots_cache_dir(), fileext = ".Rdata")
 
         res.data <- unbox_nested_scalars(res.data)
 
