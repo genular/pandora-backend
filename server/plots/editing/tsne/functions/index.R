@@ -10,36 +10,118 @@
 ## Data Validation: Implements several checks to ensure the input data is suitable for t-SNE, handling issues like 
 ## insufficient data, missing values, and non-numeric columns.
 
+tsne_build_palette <- function(n, palette_name = "RdPu") {
+    n <- as.integer(n)
+    if (is.na(n) || n <= 0L) {
+        return(character(0))
+    }
+    valid_pals <- rownames(RColorBrewer::brewer.pal.info)
+    if (is.null(palette_name) || length(palette_name) == 0L || !(palette_name %in% valid_pals)) {
+        palette_name <- "Set1"
+    }
+    max_col <- min(8L, as.integer(RColorBrewer::brewer.pal.info[palette_name, "maxcolors"]))
+    if (n <= max_col) {
+        return(RColorBrewer::brewer.pal(max(3L, n), palette_name)[seq_len(n)])
+    }
+    base_colors <- RColorBrewer::brewer.pal(max(3L, max_col), palette_name)
+    return(grDevices::colorRampPalette(base_colors)(n))
+}
+
+compute_dbi_index <- function(coords, cluster_labels) {
+    if (requireNamespace("clusterSim", quietly = TRUE)) {
+        return(as.numeric(clusterSim::index.DB(coords, cluster_labels)$DB))
+    }
+    # Exact base-R Davies-Bouldin Index fallback when clusterSim is not installed
+    X <- as.matrix(coords)
+    storage.mode(X) <- "double"
+    cl <- as.integer(as.factor(cluster_labels))
+    valid <- stats::complete.cases(X) & !is.na(cl)
+    X <- X[valid, , drop = FALSE]
+    cl <- cl[valid]
+    uniq_cl <- sort(unique(cl))
+    k <- length(uniq_cl)
+    if (k < 2L || nrow(X) < k) {
+        return(NA_real_)
+    }
+    centroids <- matrix(NA_real_, nrow = k, ncol = ncol(X))
+    scatters <- numeric(k)
+    for (idx in seq_len(k)) {
+        pts <- X[cl == uniq_cl[idx], , drop = FALSE]
+        mu <- colMeans(pts)
+        centroids[idx, ] <- mu
+        diffs <- sweep(pts, 2L, mu, "-")
+        scatters[idx] <- mean(sqrt(rowSums(diffs^2)))
+    }
+    max_ratios <- numeric(k)
+    for (i in seq_len(k)) {
+        ratios <- rep(-Inf, k)
+        for (j in seq_len(k)) {
+            if (i == j) next
+            d_ij <- sqrt(sum((centroids[i, ] - centroids[j, ])^2))
+            if (d_ij > 0) {
+                ratios[j] <- (scatters[i] + scatters[j]) / d_ij
+            } else if ((scatters[i] + scatters[j]) == 0) {
+                ratios[j] <- 0
+            } else {
+                ratios[j] <- Inf
+            }
+        }
+        max_ratios[i] <- max(ratios)
+    }
+    dbi <- mean(max_ratios)
+    if (!is.finite(dbi)) return(NA_real_)
+    return(as.numeric(dbi))
+}
+
 calculate_tsne <- function(dataset, settings, fileHeader, removeGroups = TRUE){
-    set.seed(1337)
+    seed_val <- if (!is.null(settings$seed) && is.numeric(settings$seed)) settings$seed else 1337
+    set.seed(seed_val)
 
-    # Check if GPU is available and RAPIDS cuML is accessible
-    gpu_available <- py_module_available("cuml") && py_module_available("cupy")
+    # Check if GPU is available and RAPIDS cuML is accessible (guard reticulate errors)
+    gpu_available <- tryCatch(
+        isTRUE(reticulate::py_module_available("cuml")) && isTRUE(reticulate::py_module_available("cupy")),
+        error = function(e) FALSE
+    )
 
-    # Detect CPU cores for parallel processing
-    cpu_cores <- parallel::detectCores(logical = FALSE)
-    message(paste("==> Detected CPU cores:", cpu_cores))
+    # Detect CPU cores for parallel processing while respecting PANDORA_MAX_CORES
+    detected_cores <- parallel::detectCores(logical = FALSE)
+    if (is.na(detected_cores) || detected_cores < 1L) detected_cores <- 1L
+    env_max_cores <- suppressWarnings(as.integer(Sys.getenv("PANDORA_MAX_CORES", unset = "")))
+    cpu_cores <- if (!is.na(env_max_cores) && env_max_cores >= 1L) min(detected_cores, env_max_cores) else detected_cores
+    message(paste("==> Using CPU cores:", cpu_cores))
     
     info.norm <- dataset
     # Remap column names
-    names(info.norm) <- plyr::mapvalues(names(info.norm), from = fileHeader$remapped, to = fileHeader$original)
+    names(info.norm) <- plyr::mapvalues(names(info.norm), from = fileHeader$remapped, to = fileHeader$original, warn_missing = FALSE)
 
-    if(!is.null(settings$groupingVariables) && removeGroups == TRUE){
-        print(paste0("====> Removing grouping variables: ", settings$groupingVariables))
-        dataset <- dataset %>% select(-any_of(settings$groupingVariables)) 
+    if(!is.null(settings$groupingVariables) && isTRUE(removeGroups)){
+        print(paste0("====> Removing grouping variables: ", paste(settings$groupingVariables, collapse = ", ")))
+        dataset <- dataset %>% select(-any_of(settings$groupingVariables))
+    }
+
+    # Exclude color-only variables that were not selected as t-SNE features
+    if (!is.null(settings$colorVariables) && !is.null(settings$selectedColumns)) {
+        extra_color_vars <- setdiff(settings$colorVariables, settings$selectedColumns)
+        if (length(extra_color_vars) > 0L) {
+            dataset <- dataset %>% select(-any_of(extra_color_vars))
+        }
     }
 
     # Remove non-numeric columns
     tsne_data <- dataset %>% select(where(is.numeric))
 
     # Check for sufficient numeric columns
-    if(ncol(tsne_data) < 1){
+    if(ncol(tsne_data) < 1L){
         stop("Not enough numeric columns to perform t-SNE.")
     }
 
-    # Remove columns with zero variance
-    tsne_data <- tsne_data %>% select(where(~ var(.) != 0))
-    if(ncol(tsne_data) < 1){
+    # Remove columns with zero or undefined variance
+    non_zv <- vapply(tsne_data, function(col) {
+        vx <- stats::var(col, na.rm = TRUE)
+        is.finite(vx) && vx > 0
+    }, logical(1))
+    tsne_data <- tsne_data[, non_zv, drop = FALSE]
+    if(ncol(tsne_data) < 1L){
         stop("Not enough variable numeric columns to perform t-SNE.")
     }
 
@@ -52,94 +134,98 @@ calculate_tsne <- function(dataset, settings, fileHeader, removeGroups = TRUE){
     num_features <- ncol(tsne_data)
 
     # Ensure sufficient samples
-    if(num_samples < 4){
+    if(num_samples < 4L){
         stop("Not enough data to perform t-SNE (minimum 4 samples required).")
     }
 
+    # Only skip scaling inside PCA/Rtsne when user actually scaled/range-normalized columns
+    pca.scale <- !(is.character(settings$preProcessDataset) && any(c("scale", "range") %in% settings$preProcessDataset))
+
     # Perform PCA to determine initial_dims
-    pca_result <- prcomp(tsne_data, scale. = TRUE)
+    pca_result <- stats::prcomp(tsne_data, center = TRUE, scale. = pca.scale)
     explained_variance <- cumsum(pca_result$sdev^2) / sum(pca_result$sdev^2)
 
     if(any(explained_variance <= 0.9)){
         initial_dims <- max(which(explained_variance <= 0.9))
     } else {
-        initial_dims <- 1
+        initial_dims <- 1L
     }
-    initial_dims <- min(initial_dims, ncol(tsne_data), 100)
-    initial_dims <- max(initial_dims, 1)
+    initial_dims <- min(initial_dims, ncol(tsne_data), num_samples - 1L, 100L)
+    initial_dims <- max(initial_dims, 1L)
 
-    # Adjust perplexity based on dataset size
-    if (!is.null(settings$perplexity) && settings$perplexity > 0){
+    # Adjust and clamp perplexity strictly to valid Rtsne range [1, floor((n - 1) / 3)]
+    max_perplexity <- floor((num_samples - 1) / 3)
+    if (max_perplexity < 1) {
+        stop("Not enough data to compute perplexity.")
+    }
+    if (!is.null(settings$perplexity) && is.numeric(settings$perplexity) && is.finite(settings$perplexity) && settings$perplexity > 0){
         print("Using provided perplexity")
-
-        perplexity <- settings$perplexity
-    }else{
-        print("Using dynamic perplexity")
-
-        settings$perplexity <- 30
-        max_perplexity <- floor((num_samples - 1) / 3)
-        if(max_perplexity < 1){
-            stop("Not enough data to compute perplexity.")
-        }
         perplexity <- min(settings$perplexity, max_perplexity)
         if (perplexity != settings$perplexity) {
+            message("====> Clamping provided perplexity from ", settings$perplexity, " to ", perplexity)
+        }
+    }else{
+        print("Using dynamic perplexity")
+        default_perplexity <- 30
+        perplexity <- min(default_perplexity, max_perplexity)
+        if (perplexity != default_perplexity) {
             message("====> Adjusting perplexity to: ", perplexity)
         }
     }
 
-
     header_mapped <- fileHeader %>% filter(remapped %in% names(tsne_data))
 
-    pca.scale <- TRUE
-    if(!is.null(settings$preProcessDataset) && length(settings$preProcessDataset) > 0){
-        pca.scale <- FALSE
-    }
-
-
-    # Set t-SNE parameters
-    # Check if settings are provided and not zero
-    if (!is.null(settings$max_iter) && settings$max_iter != 0 ||
-        !is.null(settings$eta) && settings$eta != 0) {
-        # Use the provided settings
-        max_iter <- settings$max_iter
-        eta <- settings$eta
-
-        theta <- settings$theta
+    # Default max_iter, eta, and theta independently based on dataset size (fast Barnes-Hut defaults)
+    if (num_samples < 150L) {
+        default_max_iter <- 1500
+        default_theta <- 0.2
+        default_eta <- 200
+    } else if (num_samples < 500L) {
+        default_max_iter <- 1500
+        default_theta <- 0.35
+        default_eta <- 200
     } else {
-        # Adjust max_iter and other parameters based on dataset size
-        if (num_samples < 500) {
-            max_iter <- 10000  # Increased iterations for small datasets
-            theta <- 0         # Use exact t-SNE
-            eta <- 500         # Higher learning rate
+        base_iter <- 1500
+        complexity_factor <- sqrt(num_samples * num_features) / 500
+        default_max_iter <- round(min(base_iter + (250 * complexity_factor), 3000), 0)
+        if (num_samples < 5000L) {
+            default_theta <- 0.4
+            default_eta <- 250
         } else {
-            # Adjust max_iter based on dataset complexity
-            base_iter <- 3000
-            complexity_factor <- sqrt(num_samples * num_features) / 500
-            max_iter <- base_iter + (500 * complexity_factor)
-            max_iter <- min(max_iter, 10000)
-            max_iter <- round(max_iter, 0)
-            
-            eta <- 150
-            # Dynamically adjust theta and eta based on dataset size
-            if (num_samples < 5000) {
-                theta <- 0.2
-                eta <- 250
-            } else {
-                theta <- 0.5
-                eta <- 250
-            }
+            default_theta <- 0.5
+            default_eta <- 250
         }
     }
 
+    auto_tune <- if (is.null(settings$autoTune) || length(settings$autoTune) == 0L) TRUE else isTRUE(settings$autoTune)
+
+    raw_max_iter <- suppressWarnings(as.numeric(settings$max_iter))
+    max_iter <- if (length(raw_max_iter) == 1L && !is.na(raw_max_iter) && is.finite(raw_max_iter) && raw_max_iter > 0) raw_max_iter else default_max_iter
+
+    raw_eta <- suppressWarnings(as.numeric(settings$eta))
+    eta <- if (length(raw_eta) == 1L && !is.na(raw_eta) && is.finite(raw_eta) && raw_eta > 0) raw_eta else default_eta
+
+    raw_theta <- suppressWarnings(as.numeric(settings$theta))
+    if (length(raw_theta) == 1L && !is.na(raw_theta) && is.finite(raw_theta) && raw_theta >= 0) {
+        # Treat theta == 0 as auto when autoTune is TRUE (default), avoiding accidental O(N^2) exact t-SNE;
+        # still allow explicit exact theta = 0 when autoTune is explicitly FALSE.
+        if (raw_theta == 0 && isTRUE(auto_tune)) {
+            theta <- default_theta
+        } else {
+            theta <- raw_theta
+        }
+    } else {
+        theta <- default_theta
+    }
+    theta <- min(1, max(0, as.numeric(theta)))
 
     # Set exaggeration_factor
-    if (!is.null(settings$exaggeration_factor) && settings$exaggeration_factor != 0) {
+    if (!is.null(settings$exaggeration_factor) && is.numeric(settings$exaggeration_factor) && is.finite(settings$exaggeration_factor) && settings$exaggeration_factor > 0) {
         exaggeration_factor <- settings$exaggeration_factor
     } else {
-        # Adjust exaggeration_factor based on dataset size
-        if (num_samples < 500) {
+        if (num_samples < 500L) {
             exaggeration_factor <- 4
-        } else if (num_samples < 2000) {
+        } else if (num_samples < 2000L) {
             exaggeration_factor <- 8
         } else {
             exaggeration_factor <- 12
@@ -156,22 +242,16 @@ calculate_tsne <- function(dataset, settings, fileHeader, removeGroups = TRUE){
     if (gpu_available) {
         print("GPU detected. Using cuML for t-SNE.")
         
-        # Load the cuML module
-        cuml <- import("cuml")
-        
-        # Convert data to a format compatible with cuML
-        tsne_data_py <- r_to_py(as.matrix(tsne_data))
+        cuml <- reticulate::import("cuml")
+        tsne_data_py <- reticulate::r_to_py(as.matrix(tsne_data))
 
-        # Run t-SNE using cuML
-        tsne_norm <- cuml$TSNE(n_components=2, perplexity=perplexity, n_iter=max_iter, learning_rate=eta)
-        tsne_result <- tsne_norm$fit_transform(tsne_data_py)
+        tsne_model <- cuml$TSNE(n_components = 2L, perplexity = perplexity, n_iter = as.integer(max_iter), learning_rate = eta)
+        tsne_result <- tsne_model$fit_transform(tsne_data_py)
 
-        # Convert the result back to R format
-        tsne_data_r <- as.data.frame(tsne_result)
+        tsne_data_r <- as.matrix(as.data.frame(tsne_result))
+        tsne.norm <- list(Y = tsne_data_r)
 
-        # Store results in info.norm
         info.norm <- info.norm %>% mutate(tsne1 = tsne_data_r[, 1], tsne2 = tsne_data_r[, 2])
-
     } else {
         print("No GPU detected or cuML not available. Falling back to Rtsne.")
 
@@ -181,7 +261,7 @@ calculate_tsne <- function(dataset, settings, fileHeader, removeGroups = TRUE){
             perplexity = perplexity,
             pca = TRUE,
             pca_center = TRUE,
-            pca_scale = TRUE,
+            pca_scale = pca.scale,
             check_duplicates = FALSE,
             initial_dims = initial_dims,
             max_iter = max_iter,
@@ -192,7 +272,7 @@ calculate_tsne <- function(dataset, settings, fileHeader, removeGroups = TRUE){
             num_threads = cpu_cores
         )
 
-        info.norm <- info.norm %>% mutate(tsne1 = tsne.norm$Y[, 1], tsne2 = tsne.norm$Y[,2])
+        info.norm <- info.norm %>% mutate(tsne1 = tsne.norm$Y[, 1], tsne2 = tsne.norm$Y[, 2])
     }
 
     return(list(
@@ -209,35 +289,39 @@ calculate_tsne <- function(dataset, settings, fileHeader, removeGroups = TRUE){
 }
 
 plot_tsne <- function(info.norm, groupingVariable = NULL, settings, tmp_hash){ 
-    theme_set(eval(parse(text=paste0(settings$theme, "()"))))
+    theme_set(safe_ggplot_theme(settings$theme))
     
-    # Check the number of levels in groupingVariable
     if (!is.null(groupingVariable)) {
         info.norm[[groupingVariable]] <- as.factor(info.norm[[groupingVariable]])
         num_groups <- length(unique(info.norm[[groupingVariable]]))
         
-        # Use a palette with enough colors
-        if (num_groups <= 8) {
-            plot_palette <- RColorBrewer::brewer.pal(max(3, num_groups), settings$colorPalette) # e.g., "Set1"
+        if (num_groups <= 8L) {
+            plot_palette <- tsne_build_palette(num_groups, settings$colorPalette)
         } else {
-            plot_palette <- viridis(num_groups, option = "D") # Adjust option as needed
+            plot_palette <- viridis(num_groups, option = "D")
         }
         
-        plotData <- ggplot(info.norm, aes_string(x = "tsne1", y = "tsne2", colour = groupingVariable)) +
+        plotData <- ggplot(info.norm, aes(x = tsne1, y = tsne2, colour = .data[[groupingVariable]])) +
+                    geom_point(size = settings$pointSize, alpha = 0.82) +
                     scale_color_manual(values = plot_palette)
     } else {
-        plotData <- ggplot(info.norm, aes_string(x = "tsne1", y = "tsne2"))
+        plotData <- ggplot(info.norm, aes(x = tsne1, y = tsne2)) +
+                    geom_point(size = settings$pointSize, color = "#2563eb", alpha = 0.78)
     }
 
     plotData <- plotData + 
-        geom_point(size = settings$pointSize) +
         labs(x = "t-SNE dimension 1", y = "t-SNE dimension 2") + 
-        theme(text = element_text(size = settings$fontSize), legend.position = settings$legendPosition)
+        theme(
+            text = element_text(size = settings$fontSize),
+            legend.position = settings$legendPosition,
+            plot.margin = margin(12, 18, 12, 12, "pt")
+        )
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
-    dev.off()  
+    grDevices::dev.off()
 
     return(tmp_path) 
 }
@@ -245,27 +329,38 @@ plot_tsne <- function(info.norm, groupingVariable = NULL, settings, tmp_hash){
 
 
 plot_tsne_color_by <- function(info.norm, groupingVariable = NULL, colorVariable, settings, tmp_hash){ 
-    theme_set(eval(parse(text=paste0(settings$theme, "()"))))
+    theme_set(safe_ggplot_theme(settings$theme))
 
-    if(!is.null(groupingVariable)){
-    	info.norm[[groupingVariable]] <- as.factor(info.norm[[groupingVariable]])
-    	plotData <- ggplot(info.norm, aes_string(x = "tsne1", y = "tsne2", colour = groupingVariable)) + 
-				    geom_point(size = settings$pointSize) +
-				    labs(x = "t-SNE dimension 1", y = "t-SNE dimension 2") + 
-			        theme(text=element_text(size=settings$fontSize), legend.position = settings$legendPosition)
-	}else{
-		plotData <- ggplot(info.norm, aes_string(x = "tsne1", y = "tsne2", colour = colorVariable))+ 
-				    geom_point(size = settings$pointSize) +
-            		scale_color_continuous(low = "gray", high = "red", guide = "colourbar", aesthetics = "colour") +
-				    labs(x = "t-SNE dimension 1", y = "t-SNE dimension 2") + 
-			        theme(text=element_text(size=settings$fontSize), legend.position = settings$legendPosition)
-	}
+    has_group <- !is.null(groupingVariable) && length(groupingVariable) == 1L && groupingVariable %in% names(info.norm)
+    if (has_group) {
+        info.norm[[groupingVariable]] <- as.factor(info.norm[[groupingVariable]])
+    }
 
+    if (is.numeric(info.norm[[colorVariable]])) {
+        plotData <- ggplot(info.norm, aes(x = tsne1, y = tsne2, colour = .data[[colorVariable]])) +
+            geom_point(size = settings$pointSize) +
+            scale_color_continuous(low = "gray", high = "red", guide = "colourbar", aesthetics = "colour")
+    } else {
+        info.norm[[colorVariable]] <- as.factor(info.norm[[colorVariable]])
+        n_col <- length(unique(info.norm[[colorVariable]]))
+        plotData <- ggplot(info.norm, aes(x = tsne1, y = tsne2, colour = .data[[colorVariable]])) +
+            geom_point(size = settings$pointSize) +
+            scale_color_manual(values = tsne_build_palette(n_col, settings$colorPalette))
+    }
 
-    tmp_path <- tempfile(pattern =  tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    if (has_group) {
+        plotData <- plotData + facet_wrap(stats::as.formula(paste0("~ `", gsub("`", "", groupingVariable), "`")))
+    }
+
+    plotData <- plotData +
+        labs(x = "t-SNE dimension 1", y = "t-SNE dimension 2") +
+        theme(text = element_text(size = settings$fontSize), legend.position = settings$legendPosition)
+
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-        print(plotData)
-    dev.off()  
+    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    print(plotData)
+    grDevices::dev.off()
 
     return(tmp_path) 
 }
@@ -316,15 +411,19 @@ plot_tsne_color_by <- function(info.norm, groupingVariable = NULL, colorVariable
 #' @keywords internal
 cluster_tsne_knn_louvain <- function(info.norm, tsne.norm, settings, resolution_increment = 0.1, min_modularity = 0.5){
 
-    # Adjust KNN clusters if needed
-    knn_clusters <- settings$knn_clusters
-    if (nrow(tsne.norm$Y) < knn_clusters) {
-        knn_clusters <- round(nrow(tsne.norm$Y) / 2)
-        message(paste0("===> INFO: Adjusted KNN clusters to half the number of samples: ", knn_clusters))
-    }
     # Determine the dimensionality of the dataset
     n_obs <- nrow(tsne.norm$Y)
     n_vars <- ncol(tsne.norm$Y)
+    if (n_obs < 2L) {
+        stop("Not enough observations for KNN-Louvain clustering.")
+    }
+
+    # Adjust KNN clusters strictly below n_obs (FNN::get.knn requires k <= n_obs - 1)
+    knn_clusters <- as.integer(settings$knn_clusters)
+    if (is.na(knn_clusters) || knn_clusters < 1L || n_obs <= knn_clusters) {
+        knn_clusters <- max(1L, min(as.integer(round(n_obs / 2)), n_obs - 1L))
+        message(paste0("===> INFO: Adjusted KNN clusters to: ", knn_clusters))
+    }
 
     # Choose the nearest neighbor algorithm based on dimensionality
     algorithm <- if (n_vars > n_obs * 0.15) {
@@ -335,15 +434,15 @@ cluster_tsne_knn_louvain <- function(info.norm, tsne.norm, settings, resolution_
         "brute"  # Default option for general cases
     }
 
-    knn.norm = FNN::get.knn(as.matrix(tsne.norm$Y), k = knn_clusters, algorithm = algorithm)
-    knn.norm = data.frame(
-                    from = rep(1:nrow(knn.norm$nn.index), knn_clusters), 
+    knn.norm <- FNN::get.knn(as.matrix(tsne.norm$Y), k = knn_clusters, algorithm = algorithm)
+    knn.norm <- data.frame(
+                    from = rep(seq_len(nrow(knn.norm$nn.index)), knn_clusters), 
                     to = as.vector(knn.norm$nn.index), 
-                    weight = 1/(1 + as.vector(knn.norm$nn.dist)))
+                    weight = 1 / (1 + as.vector(knn.norm$nn.dist)))
 
-    # Build graph from KNN results and simplify it
-    nw.norm = igraph::graph_from_data_frame(knn.norm, directed = FALSE)
-    nw.norm = igraph::simplify(nw.norm)
+    # Build graph with explicit vertex order 1..n_obs so membership aligns to row index
+    nw.norm <- igraph::graph_from_data_frame(knn.norm, directed = FALSE, vertices = data.frame(name = seq_len(n_obs)))
+    nw.norm <- igraph::simplify(nw.norm)
 
     # Find optimal resolution for Louvain clustering
     resolution <- find_optimal_resolution(nw.norm, 
@@ -369,56 +468,45 @@ cluster_tsne_knn_louvain <- function(info.norm, tsne.norm, settings, resolution_
         }else{
             lc.norm <- igraph::cluster_louvain(nw.norm, resolution = optimal_resolution)
         }
-        # Log cluster results
         num_clusters <- length(unique(igraph::membership(lc.norm)))
-        # Store the result
         cluster_results[[i]] <- lc.norm
         num_clusters_list[i] <- num_clusters
     }
     
     # Find the most frequent number of clusters
     most_frequent_clusters <- as.numeric(names(sort(table(num_clusters_list), decreasing = TRUE)[1]))
-    # Get the corresponding lc.norm where the number of clusters matches the most frequent one
     lc.norm <- cluster_results[[which(num_clusters_list == most_frequent_clusters)[1]]]
 
-    # Log cluster results
-    num_clusters <- length(unique(igraph::membership(lc.norm)))
+    mem_vec <- igraph::membership(lc.norm)
+    aligned_mem <- as.character(mem_vec[as.character(seq_len(n_obs))])
+    if (all(is.na(aligned_mem)) && length(mem_vec) == n_obs) {
+        aligned_mem <- as.character(mem_vec)
+    }
+    num_na <- sum(is.na(aligned_mem))
+    if (num_na > 0L) {
+        warning(paste0("===> INFO: Number of NA clusters in pandora_cluster: ", num_na))
+        aligned_mem[is.na(aligned_mem)] <- "100"
+        message(paste0("===> INFO: Replaced ", num_na, " NA cluster assignments with '100'"))
+    }
+
+    num_clusters <- length(unique(aligned_mem))
     message(paste0("===> INFO: Number of clusters found: ", num_clusters))
     modularity <- igraph::modularity(lc.norm)
     message(paste0("===> INFO: Modularity score: ", modularity))
 
-    # Assign clusters to the info.norm data frame
-    info.norm$pandora_cluster <- as.factor(igraph::membership(lc.norm))
+    info.norm$pandora_cluster <- factor(aligned_mem, levels = unique(aligned_mem))
 
-    # Debugging: Check for NA values in pandora_cluster
-    num_na_clusters <- sum(is.na(info.norm$pandora_cluster))
-    if(num_na_clusters > 0) {
-        warning(paste0("===> INFO: Number of NA clusters in pandora_cluster: ", num_na_clusters))    
-    }
-
-    # Handle NA clusters by assigning them to cluster "100"
-    na_indices <- is.na(info.norm$pandora_cluster)
-    num_na <- sum(na_indices)
-    if(num_na > 0){
-        # Add 100 to the levels of pandora_cluster
-        info.norm$pandora_cluster <- factor(info.norm$pandora_cluster, levels = c(levels(info.norm$pandora_cluster), "100"))
-        # Now assign 100 to NA indices
-        info.norm$pandora_cluster[na_indices] <- "100"
-        message(paste0("===> INFO: Replaced ", num_na, " NA cluster assignments with '100'"))
-    }
-
-    # Calculate the distance matrix for silhouette score computation
-    distance_matrix <- dist(tsne.norm$Y)    
-
-
-    # Calculate silhouette scores to evaluate cluster quality
-    silhouette_scores <- cluster::silhouette(as.integer(info.norm$pandora_cluster), distance_matrix)
-    if (is.matrix(silhouette_scores)) {
-        avg_silhouette_score <- mean(silhouette_scores[, "sil_width"], na.rm = TRUE)
-        message(paste0("===> INFO: Average silhouette score: ", avg_silhouette_score))
-    } else {
-        message("===> WARNING: Silhouette score calculation did not return a matrix.")
-        avg_silhouette_score <- NA
+    # Calculate silhouette scores only when >= 2 clusters exist
+    avg_silhouette_score <- NA_real_
+    if (num_clusters >= 2L && n_obs > num_clusters) {
+        distance_matrix <- stats::dist(tsne.norm$Y)
+        silhouette_scores <- cluster::silhouette(as.integer(info.norm$pandora_cluster), distance_matrix)
+        if (is.matrix(silhouette_scores)) {
+            avg_silhouette_score <- mean(silhouette_scores[, "sil_width"], na.rm = TRUE)
+            message(paste0("===> INFO: Average silhouette score: ", avg_silhouette_score))
+        } else {
+            message("===> WARNING: Silhouette score calculation did not return a matrix.")
+        }
     }
 
     # Compute cluster centers
@@ -426,25 +514,16 @@ cluster_tsne_knn_louvain <- function(info.norm, tsne.norm, settings, resolution_
         group_by(pandora_cluster) %>%
         summarise(across(c(tsne1, tsne2), ~ median(.x, na.rm = TRUE)), .groups = 'drop')
 
-
-    # Log number of cluster centers
     message(paste0("===> INFO: Cluster centers computed for ", nrow(lc.cent), " clusters"))
 
-    # Compute cluster sizes
     cluster_sizes <- info.norm %>%
       group_by(pandora_cluster) %>%
-      summarise(num_samples = n(), .groups = 'drop') # Calculate the number of samples in each cluster
+      summarise(num_samples = n(), .groups = 'drop')
 
-    # Add cluster size labels
     lc.cent <- lc.cent %>%
-      left_join(cluster_sizes, by = "pandora_cluster")
-
-    # Create the 'label' column that combines cluster ID and number of samples
-    lc.cent <- lc.cent %>%
-      mutate(label = paste(pandora_cluster, "-", num_samples))
-
-    # Drop the 'num_samples' column if you no longer need it
-    lc.cent <- select(lc.cent, -num_samples)
+      left_join(cluster_sizes, by = "pandora_cluster") %>%
+      mutate(label = paste(pandora_cluster, "-", num_samples)) %>%
+      select(-num_samples)
 
     return(list(info.norm = info.norm, cluster_data = lc.cent, 
         avg_silhouette_score = avg_silhouette_score, modularity = modularity, 
@@ -454,104 +533,80 @@ cluster_tsne_knn_louvain <- function(info.norm, tsne.norm, settings, resolution_
 
 # Hierarchical clustering
 cluster_tsne_hierarchical <- function(info.norm, tsne.norm, settings) {
-    set.seed(1337)
-    # Validate settings
+    set.seed(if (!is.null(settings$seed) && is.numeric(settings$seed)) settings$seed else 1337)
     if (!"clustLinkage" %in% names(settings) || !"clustGroups" %in% names(settings)) {
         stop("Settings must include 'clustLinkage' and 'clustGroups'.")
     }
 
-    avg_silhouette_score <- 0
+    avg_silhouette_score <- NA_real_
+    tsne_data <- as.matrix(tsne.norm$Y)
+    n_obs <- nrow(tsne_data)
 
-    # Prepare data for DBSCAN
-    tsne_data <- tsne.norm$Y
-
-    # Calculate minPts and eps dynamically based on settings
-    minPts_baseline <- dim(tsne_data)[2] * 2
-    minPts <- max(2, settings$minPtsAdjustmentFactor * minPts_baseline)
-    k_dist <- dbscan::kNNdist(tsne_data, k = minPts - 1)
+    # Calculate minPts and eps dynamically (clamped so k = minPts - 1 < n_obs)
+    minPts_baseline <- ncol(tsne_data) * 2L
+    minPts <- max(2L, min(as.integer(round(settings$minPtsAdjustmentFactor * minPts_baseline)), n_obs))
+    k_dist <- dbscan::kNNdist(tsne_data, k = minPts - 1L)
     eps_quantile <- settings$epsQuantile
     eps <- stats::quantile(k_dist, eps_quantile)
     dbscan_result <- dbscan::dbscan(tsne_data, eps = eps, minPts = minPts)
 
-    # Mark outliers as cluster "100"
-    dbscan_result$cluster[dbscan_result$cluster == 0] <- 100
-    # Update info.norm with DBSCAN results (cluster assignments, including marked outliers)
-    info.norm$pandora_cluster <- as.factor(dbscan_result$cluster)
-    non_noise_indices <- which(dbscan_result$cluster != 100) # Outliers are now marked as "100"
-    noise_indices <- which(dbscan_result$cluster == 100)
+    # Build cluster assignments in a character vector BEFORE converting to factor
+    # (prevents factor level mismatch from silently turning clusters 2..k into NA -> "100")
+    cluster_vec <- as.character(dbscan_result$cluster)
+    cluster_vec[cluster_vec == "0" | is.na(cluster_vec)] <- "100"
+    non_noise_indices <- which(cluster_vec != "100")
+    noise_indices <- which(cluster_vec == "100")
 
-    # Include or exclude outliers in the hierarchical clustering based on settings
-    data_for_clustering <- if (settings$excludeOutliers) tsne_data[non_noise_indices, ] else tsne_data
-    indices_for_clustering <- if (settings$excludeOutliers) non_noise_indices else seq_len(nrow(tsne_data))
+    exclude_outliers <- isTRUE(settings$excludeOutliers)
+    data_for_clustering <- if (exclude_outliers) tsne_data[non_noise_indices, , drop = FALSE] else tsne_data
+    indices_for_clustering <- if (exclude_outliers) non_noise_indices else seq_len(n_obs)
 
-    if (settings$excludeOutliers) {
+    if (exclude_outliers) {
         message("Excluding outliers from hierarchical clustering.")
     } else {
         message("Including outliers in hierarchical clustering.")
     }
-    if (length(indices_for_clustering) >= 2) {
-        dist_matrix <- dist(data_for_clustering, method = settings$distMethod)
-        hc.norm <- hclust(dist_matrix, method = settings$clustLinkage)
-        h_clusters <- cutree(hc.norm, settings$clustGroups)
 
-        if(length(indices_for_clustering) < nrow(tsne_data)){
-            info.norm$pandora_cluster[indices_for_clustering] <- as.factor(h_clusters)
-        }else{
-            info.norm$pandora_cluster <- as.factor(h_clusters)
-        }
+    if (length(indices_for_clustering) >= 2L) {
+        dist_matrix <- stats::dist(data_for_clustering, method = settings$distMethod)
+        hc.norm <- stats::hclust(dist_matrix, method = settings$clustLinkage)
+        k_groups <- max(1L, min(as.integer(settings$clustGroups), length(indices_for_clustering)))
+        h_clusters <- stats::cutree(hc.norm, k = k_groups)
 
-        # Replace NA values with 100 specifically
-        na_indices <- is.na(info.norm$pandora_cluster)
-        info.norm$pandora_cluster[na_indices] <- 100
+        cluster_vec[indices_for_clustering] <- as.character(h_clusters)
+        cluster_vec[is.na(cluster_vec)] <- "100"
 
-        # Calculate distances based on the exact data used for clustering
-        distance_matrix <- dist(data_for_clustering)
-        # Ensure cluster labels are integers and align with the distance matrix
-        cluster_labels <- as.integer(factor(info.norm$pandora_cluster[indices_for_clustering]))
-        # Calculate silhouette scores using the aligned data
-        silhouette_scores <- cluster::silhouette(cluster_labels, distance_matrix)
-
-        if(is.matrix(silhouette_scores)) {
-            # Extract the silhouette widths from the scores
-            silhouette_widths <- silhouette_scores[, "sil_width"]
-            avg_silhouette_score <- mean(silhouette_widths, na.rm = TRUE)
-        }
-
-        if(length(noise_indices) > 0){
-            print(paste("====> Noise indices: ", length(noise_indices)))
-            if(!"100" %in% levels(info.norm$pandora_cluster)) {
-                info.norm$pandora_cluster <- factor(info.norm$pandora_cluster, levels = c(levels(info.norm$pandora_cluster), "100"))
-                info.norm$pandora_cluster[noise_indices] <- "100"
+        if (length(unique(cluster_vec[indices_for_clustering])) >= 2L) {
+            distance_matrix <- stats::dist(data_for_clustering)
+            cluster_labels <- as.integer(factor(cluster_vec[indices_for_clustering]))
+            silhouette_scores <- cluster::silhouette(cluster_labels, distance_matrix)
+            if (is.matrix(silhouette_scores)) {
+                avg_silhouette_score <- mean(silhouette_scores[, "sil_width"], na.rm = TRUE)
             }
         }
 
-        print(paste("====> Noise indices done"))
-
+        if (exclude_outliers && length(noise_indices) > 0L) {
+            cluster_vec[noise_indices] <- "100"
+        }
     } else {
         warning("Not enough data points for hierarchical clustering.")
     }
 
-    # Ensure all cluster assignments, including outliers marked as "100", are recognized as valid levels
-    info.norm$pandora_cluster <- factor(info.norm$pandora_cluster, levels = unique(as.character(info.norm$pandora_cluster)))
+    info.norm$pandora_cluster <- factor(cluster_vec, levels = unique(cluster_vec))
 
     # Compute cluster centers based on final clustering results
     lc.cent <- info.norm %>%
       group_by(pandora_cluster) %>%
-      summarise(tsne1 = if(unique(pandora_cluster) == "100") min(tsne1, na.rm = TRUE) + settings$pointSize/2 else median(tsne1, na.rm = TRUE),
-                tsne2 = if(unique(pandora_cluster) == "100") min(tsne2, na.rm = TRUE) + settings$pointSize/2 else median(tsne2, na.rm = TRUE),
+      summarise(tsne1 = if (as.character(dplyr::first(pandora_cluster)) == "100") min(tsne1, na.rm = TRUE) + settings$pointSize / 2 else median(tsne1, na.rm = TRUE),
+                tsne2 = if (as.character(dplyr::first(pandora_cluster)) == "100") min(tsne2, na.rm = TRUE) + settings$pointSize / 2 else median(tsne2, na.rm = TRUE),
                 .groups = 'drop')
-    # Compute cluster sizes (number of samples per cluster)
     cluster_sizes <- info.norm %>%
       group_by(pandora_cluster) %>%
-      summarise(num_samples = n(), .groups = 'drop') # Calculate the number of samples in each cluster
-    # Join the cluster sizes back to the lc.cent dataframe to include the number of samples per cluster
+      summarise(num_samples = n(), .groups = 'drop')
     lc.cent <- lc.cent %>%
-      left_join(cluster_sizes, by = "pandora_cluster")
-    # Create the 'label' column that combines cluster ID and number of samples
-    lc.cent <- lc.cent %>%
-      mutate(label = paste(pandora_cluster, "-", num_samples))
-    # Drop the 'num_samples' column if you no longer need it
-    lc.cent <- select(lc.cent, -num_samples)
+      left_join(cluster_sizes, by = "pandora_cluster") %>%
+      mutate(label = paste(pandora_cluster, "-", num_samples)) %>%
+      select(-num_samples)
 
     return(list(info.norm = info.norm, cluster_data = lc.cent, avg_silhouette_score = avg_silhouette_score))
 }
@@ -560,103 +615,93 @@ cluster_tsne_hierarchical <- function(info.norm, tsne.norm, settings) {
 
 # Mclust clustering
 cluster_tsne_mclust <- function(info.norm, tsne.norm, settings) {
-    set.seed(1337)
+    set.seed(if (!is.null(settings$seed) && is.numeric(settings$seed)) settings$seed else 1337)
     print(paste("==> cluster_tsne_mclust clustGroups: ", settings$clustGroups))
 
-    avg_silhouette_score <- 0
+    avg_silhouette_score <- NA_real_
+    tsne_data <- as.matrix(tsne.norm$Y)
+    n_obs <- nrow(tsne_data)
 
-    # Prepare data for DBSCAN
-    tsne_data <- tsne.norm$Y
-
-    # Calculate minPts and eps dynamically based on settings
-    minPts_baseline <- dim(tsne_data)[2] * 2
-    minPts <- max(2, settings$minPtsAdjustmentFactor * minPts_baseline)
-    k_dist <- dbscan::kNNdist(tsne_data, k = minPts - 1)
+    # Calculate minPts and eps dynamically (clamped so k = minPts - 1 < n_obs)
+    minPts_baseline <- ncol(tsne_data) * 2L
+    minPts <- max(2L, min(as.integer(round(settings$minPtsAdjustmentFactor * minPts_baseline)), n_obs))
+    k_dist <- dbscan::kNNdist(tsne_data, k = minPts - 1L)
     eps_quantile <- settings$epsQuantile
     eps <- stats::quantile(k_dist, eps_quantile)
-    
     dbscan_result <- dbscan::dbscan(tsne_data, eps = eps, minPts = minPts)
 
-    # Mark outliers as cluster "100"
-    dbscan_result$cluster[dbscan_result$cluster == 0] <- 100
+    # Build cluster assignments in a character vector BEFORE converting to factor
+    cluster_vec <- as.character(dbscan_result$cluster)
+    cluster_vec[cluster_vec == "0" | is.na(cluster_vec)] <- "100"
+    non_noise_indices <- which(cluster_vec != "100")
+    noise_indices <- which(cluster_vec == "100")
 
-    # Update info.norm with DBSCAN results (cluster assignments, including marked outliers)
-    info.norm$pandora_cluster <- as.factor(dbscan_result$cluster)
-    non_noise_indices <- which(dbscan_result$cluster != 100) # Outliers are now marked as "100"
-    noise_indices <- which(dbscan_result$cluster == 100)
+    exclude_outliers <- isTRUE(settings$excludeOutliers)
+    data_for_clustering <- if (exclude_outliers) tsne_data[non_noise_indices, , drop = FALSE] else tsne_data
+    indices_for_clustering <- if (exclude_outliers) non_noise_indices else seq_len(n_obs)
 
-    # Include or exclude outliers in the Mclust clustering based on settings
-    data_for_clustering <- if (settings$excludeOutliers) tsne_data[non_noise_indices, ] else tsne_data
-    indices_for_clustering <- if (settings$excludeOutliers) non_noise_indices else seq_len(nrow(tsne_data))
-
-    if (settings$excludeOutliers) {
+    if (exclude_outliers) {
         message("Excluding outliers from Mclust clustering.")
     } else {
         message("Including outliers in Mclust clustering.")
     }
 
-
-    if (length(indices_for_clustering) >= 2) {
-        mc.norm <- mclust::Mclust(data_for_clustering, G = settings$clustGroups)
-
-        if(length(indices_for_clustering) < nrow(tsne_data)){
-            info.norm$pandora_cluster[indices_for_clustering] <- as.factor(mc.norm$classification)
-        }else{
-            info.norm$pandora_cluster <- as.factor(mc.norm$classification)
+    if (length(indices_for_clustering) >= 2L) {
+        # mclust::Mclust() looks up mclustBIC on the search path internally
+        suppressPackageStartupMessages(require("mclust", quietly = TRUE, character.only = TRUE))
+        g_target <- max(1L, min(as.integer(settings$clustGroups), length(indices_for_clustering)))
+        mc.norm <- tryCatch({
+            bic_obj <- mclust::mclustBIC(data_for_clustering, G = g_target, verbose = FALSE)
+            mclust::Mclust(data_for_clustering, x = bic_obj, verbose = FALSE)
+        }, error = function(e) {
+            warning(paste0("Mclust failed with G = ", g_target, ": ", conditionMessage(e)))
+            NULL
+        })
+        if (is.null(mc.norm) || is.null(mc.norm$classification)) {
+            mc.norm <- tryCatch({
+                bic_fallback <- mclust::mclustBIC(data_for_clustering, G = seq_len(g_target), verbose = FALSE)
+                mclust::Mclust(data_for_clustering, x = bic_fallback, verbose = FALSE)
+            }, error = function(e) NULL)
         }
 
-        # Replace NA values with 100 specifically
-        na_indices <- is.na(info.norm$pandora_cluster)
-        info.norm$pandora_cluster[na_indices] <- "100"
+        if (!is.null(mc.norm) && !is.null(mc.norm$classification)) {
+            cluster_vec[indices_for_clustering] <- as.character(mc.norm$classification)
+            cluster_vec[is.na(cluster_vec)] <- "100"
 
-        # Calculate distances based on the exact data used for clustering
-        distance_matrix <- dist(data_for_clustering)
-        # Ensure cluster labels are integers and align with the distance matrix
-        cluster_labels <- as.integer(factor(info.norm$pandora_cluster[indices_for_clustering]))
-        # Calculate silhouette scores using the aligned data
-        silhouette_scores <- cluster::silhouette(cluster_labels, distance_matrix)
-        if(is.matrix(silhouette_scores)) {
-            # Extract the silhouette widths from the scores
-            silhouette_widths <- silhouette_scores[, "sil_width"]
-            avg_silhouette_score <- mean(silhouette_widths, na.rm = TRUE)
-        }
-
-        if(length(noise_indices) > 0){
-            print(paste("====> Noise indices: ", length(noise_indices)))
-            if(!"100" %in% levels(info.norm$pandora_cluster)) {
-                info.norm$pandora_cluster <- factor(info.norm$pandora_cluster, levels = c(levels(info.norm$pandora_cluster), "100"))
-                info.norm$pandora_cluster[noise_indices] <- "100"
+            if (length(unique(cluster_vec[indices_for_clustering])) >= 2L) {
+                distance_matrix <- stats::dist(data_for_clustering)
+                cluster_labels <- as.integer(factor(cluster_vec[indices_for_clustering]))
+                silhouette_scores <- cluster::silhouette(cluster_labels, distance_matrix)
+                if (is.matrix(silhouette_scores)) {
+                    avg_silhouette_score <- mean(silhouette_scores[, "sil_width"], na.rm = TRUE)
+                }
             }
+        } else {
+            warning("Mclust returned NULL; retaining DBSCAN cluster assignments.")
         }
 
+        if (exclude_outliers && length(noise_indices) > 0L) {
+            cluster_vec[noise_indices] <- "100"
+        }
     } else {
-        warning("Not enough data points for hierarchical clustering.")
+        warning("Not enough data points for Mclust clustering.")
     }
 
-    # Ensure all cluster assignments, including outliers marked as "100", are recognized as valid levels
-    info.norm$pandora_cluster <- factor(info.norm$pandora_cluster, levels = unique(as.character(info.norm$pandora_cluster)))
-
-
-
+    info.norm$pandora_cluster <- factor(cluster_vec, levels = unique(cluster_vec))
 
     # Compute cluster centers based on final clustering results
     lc.cent <- info.norm %>%
       group_by(pandora_cluster) %>%
-      summarise(tsne1 = if(unique(pandora_cluster) == "100") min(tsne1, na.rm = TRUE) + settings$pointSize/2 else median(tsne1, na.rm = TRUE),
-                tsne2 = if(unique(pandora_cluster) == "100") min(tsne2, na.rm = TRUE) + settings$pointSize/2 else median(tsne2, na.rm = TRUE),
+      summarise(tsne1 = if (as.character(dplyr::first(pandora_cluster)) == "100") min(tsne1, na.rm = TRUE) + settings$pointSize / 2 else median(tsne1, na.rm = TRUE),
+                tsne2 = if (as.character(dplyr::first(pandora_cluster)) == "100") min(tsne2, na.rm = TRUE) + settings$pointSize / 2 else median(tsne2, na.rm = TRUE),
                 .groups = 'drop')
-    # Compute cluster sizes (number of samples per cluster)
     cluster_sizes <- info.norm %>%
       group_by(pandora_cluster) %>%
-      summarise(num_samples = n(), .groups = 'drop') # Calculate the number of samples in each cluster
-    # Join the cluster sizes back to the lc.cent dataframe to include the number of samples per cluster
+      summarise(num_samples = n(), .groups = 'drop')
     lc.cent <- lc.cent %>%
-      left_join(cluster_sizes, by = "pandora_cluster")
-    # Create the 'label' column that combines cluster ID and number of samples
-    lc.cent <- lc.cent %>%
-      mutate(label = paste(pandora_cluster, "-", num_samples))
-    # Drop the 'num_samples' column if you no longer need it
-    lc.cent <- select(lc.cent, -num_samples)
+      left_join(cluster_sizes, by = "pandora_cluster") %>%
+      mutate(label = paste(pandora_cluster, "-", num_samples)) %>%
+      select(-num_samples)
 
     return(list(info.norm = info.norm, cluster_data = lc.cent, avg_silhouette_score = avg_silhouette_score))
 }
@@ -664,221 +709,251 @@ cluster_tsne_mclust <- function(info.norm, tsne.norm, settings) {
 
 #Density-based clustering
 cluster_tsne_density <- function(info.norm, tsne.norm, settings){
-    set.seed(1337)
+    set.seed(if (!is.null(settings$seed) && is.numeric(settings$seed)) settings$seed else 1337)
 
-    # Prepare data for DBSCAN
-    tsne_data <- tsne.norm$Y
+    avg_silhouette_score <- NA_real_
+    tsne_data <- as.matrix(tsne.norm$Y)
+    n_obs <- nrow(tsne_data)
 
-    # Calculate minPts and eps dynamically based on settings
-    minPts_baseline <- dim(tsne_data)[2] * 2
-    minPts <- max(2, settings$minPtsAdjustmentFactor * minPts_baseline)
-    k_dist <- dbscan::kNNdist(tsne_data, k = minPts - 1)
+    # Calculate minPts and eps dynamically (clamped so k = minPts - 1 < n_obs)
+    minPts_baseline <- ncol(tsne_data) * 2L
+    minPts <- max(2L, min(as.integer(round(settings$minPtsAdjustmentFactor * minPts_baseline)), n_obs))
+    k_dist <- dbscan::kNNdist(tsne_data, k = minPts - 1L)
 
     eps_quantile <- settings$epsQuantile
     eps <- stats::quantile(k_dist, eps_quantile)
 
-	ds.norm = fpc::dbscan(tsne_data, eps = eps, MinPts = minPts)
-	info.norm$pandora_cluster = factor(ds.norm$cluster)
+    ds.norm <- fpc::dbscan(tsne_data, eps = eps, MinPts = minPts)
+    cluster_vec <- as.character(ds.norm$cluster)
+    cluster_vec[is.na(cluster_vec)] <- "100"
+    info.norm$pandora_cluster <- factor(cluster_vec, levels = unique(cluster_vec))
 
-    print(paste("====> Density-based clustering"))
+    print("====> Density-based clustering")
 
-    # Replace NA values with 100 specifically
-    na_indices <- is.na(info.norm$pandora_cluster)
-    info.norm$pandora_cluster[na_indices] <- 100
-
-    # Compute the distance matrix based on t-SNE results
-    distance_matrix <- dist(tsne_data)
-    silhouette_scores <- cluster::silhouette(as.integer(info.norm$pandora_cluster), distance_matrix)
-    if(is.matrix(silhouette_scores)) {
-        # Extract the silhouette widths from the scores
-        silhouette_widths <- silhouette_scores[, "sil_width"]
-        avg_silhouette_score <- mean(silhouette_widths, na.rm = TRUE)
+    # Compute silhouette score only when >= 2 distinct clusters exist
+    if (length(unique(cluster_vec)) >= 2L && n_obs > length(unique(cluster_vec))) {
+        distance_matrix <- stats::dist(tsne_data)
+        silhouette_scores <- cluster::silhouette(as.integer(info.norm$pandora_cluster), distance_matrix)
+        if (is.matrix(silhouette_scores)) {
+            avg_silhouette_score <- mean(silhouette_scores[, "sil_width"], na.rm = TRUE)
+        }
     }
 
-    # Compute cluster centers based on final clustering results
     lc.cent <- info.norm %>%
         group_by(pandora_cluster) %>%
-        summarize(across(c(tsne1, tsne2), median, na.rm = TRUE), .groups = 'drop')
+        summarize(across(c(tsne1, tsne2), ~ median(.x, na.rm = TRUE)), .groups = 'drop')
 
-
-    # Compute cluster sizes (number of samples per cluster)
     cluster_sizes <- info.norm %>%
       group_by(pandora_cluster) %>%
-      summarise(num_samples = n(), .groups = 'drop') # Calculate the number of samples in each cluster
-    # Join the cluster sizes back to the lc.cent dataframe to include the number of samples per cluster
+      summarise(num_samples = n(), .groups = 'drop')
     lc.cent <- lc.cent %>%
-      left_join(cluster_sizes, by = "pandora_cluster")
-    # Create the 'label' column that combines cluster ID and number of samples
-    lc.cent <- lc.cent %>%
-      mutate(label = paste(pandora_cluster, "-", num_samples))
-    # Drop the 'num_samples' column if you no longer need it
-    lc.cent <- select(lc.cent, -num_samples)
+      left_join(cluster_sizes, by = "pandora_cluster") %>%
+      mutate(label = paste(pandora_cluster, "-", num_samples)) %>%
+      select(-num_samples)
 
-
-	return(list(info.norm = info.norm, cluster_data = lc.cent, avg_silhouette_score = avg_silhouette_score))
+    return(list(info.norm = info.norm, cluster_data = lc.cent, avg_silhouette_score = avg_silhouette_score))
 }
 
 
 plot_clustered_tsne <- function(info.norm, cluster_data, settings, tmp_hash){
-    theme_set(eval(parse(text=paste0(settings$theme, "()"))))
+    theme_set(safe_ggplot_theme(settings$theme))
 
-    info.norm$pandora_cluster <- as.character(info.norm$pandora_cluster)
-    info.norm$pandora_cluster <- as.numeric(info.norm$pandora_cluster)
+    info.norm$pandora_cluster <- as.numeric(as.character(info.norm$pandora_cluster))
+    cluster_data$pandora_cluster <- as.numeric(as.character(cluster_data$pandora_cluster))
 
-    cluster_data$pandora_cluster <- as.character(cluster_data$pandora_cluster)
-    cluster_data$pandora_cluster <- as.numeric(cluster_data$pandora_cluster)
-
-    # Convert 'cluster' to a factor with consistent levels in both data frames
     unique_clusters <- sort(unique(c(info.norm$pandora_cluster, cluster_data$pandora_cluster)))
 
     info.norm$pandora_cluster <- factor(info.norm$pandora_cluster, levels = unique_clusters)
     cluster_data$pandora_cluster <- factor(cluster_data$pandora_cluster, levels = unique_clusters)
 
-    colorsTemp <- grDevices::colorRampPalette(
-        RColorBrewer::brewer.pal(min(8, length(unique_clusters)), settings$colorPalette)
-    )(length(unique_clusters))
+    colorsTemp <- tsne_build_palette(length(unique_clusters), settings$colorPalette)
 
-    # Create the plot with consistent color mapping
     plotData <- ggplot(info.norm, aes(x = tsne1, y = tsne2)) + 
-                    geom_point(aes(color = pandora_cluster), size = settings$pointSize, alpha = 0.7) +  # Color by cluster for points
-                    scale_color_manual(values = colorsTemp) +  # Use Brewer palette for consistent color scale
-                    labs(x = "t-SNE dimension 1", y = "t-SNE dimension 2", color = "Cluster") +  # Label axes and legend
-                    theme_classic(base_size = settings$fontSize) +  # Use a classic theme as base
-                    theme(legend.position = settings$legendPosition,  # Adjust legend position
-                          legend.background = element_rect(fill = "white", colour = "black"),  # Legend background
-                          legend.key.size = unit(0.5, "cm"),  # Size of legend keys
-                          legend.title = element_text(face = "bold"),  # Bold legend title
-                          plot.background = element_rect(fill = "white", colour = NA),  # White plot background
-                          axis.title.x = element_text(size = settings$fontSize * 1.2),  # Increase X axis label size
-                          axis.title.y = element_text(size = settings$fontSize * 1.2))  # Increase Y axis label size
+                    geom_point(aes(color = pandora_cluster), size = settings$pointSize, alpha = 0.78) +
+                    scale_color_manual(values = colorsTemp) +
+                    labs(x = "t-SNE dimension 1", y = "t-SNE dimension 2", color = "Cluster") +
+                    safe_ggplot_theme(settings$theme) +
+                    theme(text = element_text(size = settings$fontSize),
+                          legend.position = settings$legendPosition,
+                          legend.key.size = unit(0.5, "cm"),
+                          legend.title = element_text(face = "bold"),
+                          axis.title.x = element_text(size = settings$fontSize * 1.1),
+                          axis.title.y = element_text(size = settings$fontSize * 1.1),
+                          plot.margin = margin(12, 18, 12, 12, "pt"))
 
-    # Adding cluster center labels with the same color mapping
     plotData <- plotData +
                 geom_label(data = cluster_data, aes(x = tsne1, y = tsne2, label = as.character(label), color = pandora_cluster),
-                           fill = "white",  # Background color of the label; adjust as needed
-                           size = settings$fontSize / 2,  # Adjust text size within labels as needed
-                           fontface = "bold",  # Make text bold
-                           show.legend = FALSE)  # Do not show these labels in the legend
+                           fill = "white",
+                           size = settings$fontSize / 2,
+                           fontface = "bold",
+                           show.legend = FALSE)
 
-    # Specify the file path for the output plot
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-        print(plotData)
-    dev.off()
+    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    print(plotData)
+    grDevices::dev.off()
 
     return(tmp_path)
 }
 
 
-plot_cluster_features_means <- function(data, settings, tmp_hash){
+resolve_tsne_grouping_names <- function(grouping_vars, fileHeader = NULL) {
+    if (is.null(grouping_vars) || length(grouping_vars) == 0L) {
+        return(character(0))
+    }
+    gv <- as.character(grouping_vars)
+    if (!is.null(fileHeader) && is.data.frame(fileHeader) && all(c("remapped", "original") %in% names(fileHeader))) {
+        mapped_orig <- fileHeader$original[fileHeader$remapped %in% gv]
+        gv <- unique(c(gv, as.character(mapped_orig)))
+    }
+    gv
+}
 
-    if(!is.null(settings$groupingVariables)){
-        data <- data %>% select(-any_of(settings$groupingVariables))
+plot_cluster_features_means <- function(data, settings, tmp_hash, fileHeader = NULL){
+    theme_set(safe_ggplot_theme(settings$theme))
+
+    excl_groups <- resolve_tsne_grouping_names(settings$groupingVariables, fileHeader)
+    if(length(excl_groups) > 0L){
+        data <- data %>% select(-any_of(excl_groups))
     }
 
-    # Define the specific columns to always retain
     specific_cols <- c("tsne1", "tsne2", "pandora_cluster")
-    # Construct a logical vector to identify columns to keep
-    cols_to_keep <- sapply(data, is.numeric) | names(data) %in% specific_cols
-    # Use the vector to select columns from the dataframe
+    cols_to_keep <- vapply(data, is.numeric, logical(1)) | names(data) %in% specific_cols
     data_filtered <- select(data, which(cols_to_keep))
+    feat_cols <- setdiff(names(data_filtered), specific_cols)
+    if (length(feat_cols) == 0L || nrow(data_filtered) == 0L) {
+        return(FALSE)
+    }
 
-    # Calculate cluster means for each feature
     cluster_means <- data_filtered %>%
-        select(-c(tsne1, tsne2)) %>%
+        select(-any_of(c("tsne1", "tsne2"))) %>%
         group_by(pandora_cluster) %>%
-        summarise(across(everything(), mean)) %>%
-        ungroup()
+        summarise(across(everything(), ~ mean(.x, na.rm = TRUE)), .groups = "drop")
 
     cluster_feature_means <- tidyr::pivot_longer(cluster_means, -pandora_cluster, names_to = "feature", values_to = "mean_value")
 
-    unique_features <- unique(cluster_feature_means$feature) 
-    colorsTemp <- grDevices::colorRampPalette(
-        RColorBrewer::brewer.pal(min(8, length(unique_features)), settings$colorPalette)
-    )(length(unique_features))
-
-    # Plot the means of the top features for each cluster
-    plotData <- ggplot(cluster_feature_means, aes(x = factor(pandora_cluster), y = mean_value, fill = feature)) +
-        geom_bar(stat = "identity", position = "dodge") +
-        scale_color_manual(values = colorsTemp) +
-        theme_minimal() +
-        labs(x = "Cluster", y = "Mean Feature Value", fill = "Feature") +
-        theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
-        ggtitle("Mean Values of Features by Cluster")
-
-    # Specify the file path for the output plot
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-        print(plotData)
-    dev.off()
-
-    return(tmp_path)
-}
-
-plot_cluster_features_means_separated <- function(data, settings, tmp_hash){
-
-    if(!is.null(settings$groupingVariables)){
-        data <- data %>% select(-any_of(settings$groupingVariables))
+    unique_features <- unique(cluster_feature_means$feature)
+    n_feats <- length(unique_features)
+    colorsTemp <- tsne_build_palette(n_feats, settings$colorPalette)
+    hide_legend <- n_feats > 20L
+    subtitle_txt <- if (hide_legend) {
+        paste0("Showing ", n_feats, " features (legend hidden to prevent overflow; inspect exported CSV/RData)")
+    } else {
+        NULL
     }
 
-    # Define the specific columns to always retain
-    specific_cols <- c("tsne1", "tsne2", "pandora_cluster")
-    # Construct a logical vector to identify columns to keep
-    cols_to_keep <- sapply(data, is.numeric) | names(data) %in% specific_cols
-    # Use the vector to select columns from the dataframe
-    data_filtered <- select(data, which(cols_to_keep))
+    plotData <- ggplot(cluster_feature_means, aes(x = factor(pandora_cluster), y = mean_value, fill = feature)) +
+        geom_bar(stat = "identity", position = "dodge") +
+        scale_fill_manual(values = colorsTemp) +
+        labs(
+            title = "Mean Values of Features by Cluster",
+            subtitle = subtitle_txt,
+            x = "Cluster",
+            y = "Mean Feature Value",
+            fill = "Feature"
+        ) +
+        theme(
+            text = element_text(size = settings$fontSize),
+            axis.text.x = element_text(angle = 45, hjust = 1),
+            legend.position = if (hide_legend) "none" else if (n_feats > 10L) "bottom" else settings$legendPosition,
+            legend.key.size = unit(if (n_feats > 10L) 0.35 else 0.5, "cm"),
+            plot.margin = margin(12, 18, 12, 12, "pt")
+        )
+    if (!hide_legend && n_feats > 10L) {
+        plotData <- plotData + guides(fill = guide_legend(ncol = 4, byrow = TRUE))
+    }
 
-    # Calculate cluster means for each feature
-    cluster_means <- data_filtered %>%
-        dplyr::select(-c(tsne1, tsne2)) %>%
-        dplyr::group_by(pandora_cluster) %>%
-        dplyr::summarise(across(everything(), mean)) %>%
-        dplyr::ungroup()
-
-
-    overall_means <- base::colMeans(data_filtered %>% select(-c(tsne1, tsne2, pandora_cluster)))
-
-    # Calculate overall means for each feature
-    cluster_feature_means_separated <- cluster_means %>%
-        tidyr::pivot_longer(-pandora_cluster, names_to = "feature", values_to = "cluster_mean") %>%
-        mutate(overall_mean = purrr::map_dbl(feature, ~overall_means[.]),
-               fold_change = case_when(
-                   cluster_mean > overall_mean ~ cluster_mean / overall_mean,
-                   cluster_mean < overall_mean ~ -1 * overall_mean / cluster_mean,
-                   TRUE ~ 1.0
-               ))
-
-
-    # View the calculated fold changes
-    cluster_feature_means_separated %>%
-        arrange(pandora_cluster, desc(abs(fold_change))) %>%
-        select(pandora_cluster, feature, fold_change)
-
-    unique_features <- unique(cluster_feature_means_separated$feature) 
-    colorsTemp <- grDevices::colorRampPalette(
-        RColorBrewer::brewer.pal(min(8, length(unique_features)), settings$colorPalette)
-    )(length(unique_features))
-
-    plotData <- ggplot(cluster_feature_means_separated, aes(x = factor(pandora_cluster), y = fold_change, fill = feature)) +
-        geom_col() +
-        coord_flip() +
-        scale_color_manual(values = colorsTemp) +
-        theme_minimal() +
-        labs(x = "Cluster", y = "Fold Change", fill = "Feature") +
-        ggtitle("Fold Change of Features Across Clusters")
-
-    # Specify the file path for the output plot
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-        print(plotData)
-    dev.off()
+    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    suppressWarnings(print(plotData))
+    grDevices::dev.off()
+
+    return(tmp_path)
+}
+
+plot_cluster_features_means_separated <- function(data, settings, tmp_hash, fileHeader = NULL){
+    theme_set(safe_ggplot_theme(settings$theme))
+
+    excl_groups <- resolve_tsne_grouping_names(settings$groupingVariables, fileHeader)
+    if(length(excl_groups) > 0L){
+        data <- data %>% select(-any_of(excl_groups))
+    }
+
+    specific_cols <- c("tsne1", "tsne2", "pandora_cluster")
+    cols_to_keep <- vapply(data, is.numeric, logical(1)) | names(data) %in% specific_cols
+    data_filtered <- select(data, which(cols_to_keep))
+    feat_cols <- setdiff(names(data_filtered), specific_cols)
+    if (length(feat_cols) == 0L || nrow(data_filtered) == 0L) {
+        return(FALSE)
+    }
+
+    cluster_means <- data_filtered %>%
+        dplyr::select(-any_of(c("tsne1", "tsne2"))) %>%
+        dplyr::group_by(pandora_cluster) %>%
+        dplyr::summarise(across(everything(), ~ mean(.x, na.rm = TRUE)), .groups = "drop")
+
+    overall_means <- base::colMeans(data_filtered[, feat_cols, drop = FALSE], na.rm = TRUE)
+
+    # Guard against division by zero / opposite signs (e.g. centered/z-scored features with mean ~ 0)
+    eps <- 1e-8
+    cluster_feature_means_separated <- cluster_means %>%
+        tidyr::pivot_longer(-pandora_cluster, names_to = "feature", values_to = "cluster_mean") %>%
+        mutate(
+            overall_mean = unname(overall_means[feature]),
+            fold_change = dplyr::case_when(
+                !is.finite(cluster_mean) | !is.finite(overall_mean) ~ NA_real_,
+                abs(cluster_mean - overall_mean) < eps ~ 0.0,
+                abs(overall_mean) >= eps & abs(cluster_mean) >= eps & sign(cluster_mean) == sign(overall_mean) & cluster_mean > overall_mean ~ cluster_mean / overall_mean,
+                abs(overall_mean) >= eps & abs(cluster_mean) >= eps & sign(cluster_mean) == sign(overall_mean) & cluster_mean < overall_mean ~ -1 * overall_mean / cluster_mean,
+                TRUE ~ cluster_mean - overall_mean
+            )
+        )
+
+    unique_features <- unique(cluster_feature_means_separated$feature)
+    n_feats <- length(unique_features)
+    colorsTemp <- tsne_build_palette(n_feats, settings$colorPalette)
+    hide_legend <- n_feats > 20L
+    subtitle_txt <- if (hide_legend) {
+        paste0("Showing ", n_feats, " features (legend hidden to prevent overflow; inspect exported CSV/RData)")
+    } else {
+        NULL
+    }
+
+    plotData <- ggplot(cluster_feature_means_separated, aes(x = factor(pandora_cluster), y = fold_change, fill = feature)) +
+        geom_col(na.rm = TRUE) +
+        coord_flip() +
+        scale_fill_manual(values = colorsTemp) +
+        labs(
+            title = "Fold Change of Features Across Clusters",
+            subtitle = subtitle_txt,
+            x = "Cluster",
+            y = "Fold Change",
+            fill = "Feature"
+        ) +
+        theme(
+            text = element_text(size = settings$fontSize),
+            legend.position = if (hide_legend) "none" else if (n_feats > 10L) "bottom" else settings$legendPosition,
+            legend.key.size = unit(if (n_feats > 10L) 0.35 else 0.5, "cm"),
+            plot.margin = margin(12, 18, 12, 12, "pt")
+        )
+    if (!hide_legend && n_feats > 10L) {
+        plotData <- plotData + guides(fill = guide_legend(ncol = 4, byrow = TRUE))
+    }
+
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    suppressWarnings(print(plotData))
+    grDevices::dev.off()
 
     return(tmp_path)
 }
 
 
 
-cluster_heatmap <-function(cluster_data, settings, tmp_hash){
+cluster_heatmap <-function(cluster_data, settings, tmp_hash, fileHeader = NULL){
 
     cluster_data$pandora_cluster <- as.character(cluster_data$pandora_cluster) # First, convert factors to characters to preserve the actual labels
     cluster_data$pandora_cluster <- as.numeric(cluster_data$pandora_cluster) # Now convert characters to numeric
@@ -888,20 +963,44 @@ cluster_heatmap <-function(cluster_data, settings, tmp_hash){
         return(FALSE)
     }
 
+    excl_groups <- resolve_tsne_grouping_names(settings$groupingVariables, fileHeader)
+    sort_col <- if (!is.null(settings$datasetAnalysisSortColumn) && nzchar(as.character(settings$datasetAnalysisSortColumn)[1])) {
+        sc <- as.character(settings$datasetAnalysisSortColumn)[1]
+        if (!(sc %in% names(cluster_data)) && !is.null(fileHeader) && is.data.frame(fileHeader) && all(c("remapped", "original") %in% names(fileHeader))) {
+            idx_sc <- match(sc, as.character(fileHeader$remapped))
+            if (!is.na(idx_sc)) sc <- as.character(fileHeader$original[idx_sc])
+        }
+        sc
+    } else {
+        "pandora_cluster"
+    }
+
 	info.norm.num <- cluster_data %>% select(where(is.numeric))
 	all_columns <- colnames(info.norm.num)
 
-	selectedRows <- all_columns[! all_columns %in% c("tsne1", "tsne2", "pandora_cluster", settings$groupingVariables)] 
-	input_data <- info.norm.num %>% select(any_of(all_columns[! all_columns %in% c("tsne1", "tsne2", settings$groupingVariables)]))
+	selectedRows <- all_columns[! all_columns %in% c("tsne1", "tsne2", "pandora_cluster", excl_groups)] 
+	input_data <- info.norm.num %>% select(any_of(all_columns[! all_columns %in% c("tsne1", "tsne2", excl_groups)]))
+
+    ann_cols <- c("pandora_cluster")
+    if (!isTRUE(settings$datasetAnalysisGrouped) && nzchar(sort_col) && sort_col %in% names(cluster_data) && !(sort_col %in% names(input_data))) {
+        input_data[[sort_col]] <- as.character(cluster_data[[sort_col]])
+        if (sort_col %in% excl_groups) {
+            ann_cols <- unique(c("pandora_cluster", sort_col))
+        }
+    }
 
     heatmapScale = "column"
     if(settings$datasetAnalysisGrouped == TRUE){
         input_data <- input_data %>%
           group_by(pandora_cluster) %>%
-          summarise(across(everything(), mean, na.rm = TRUE), .groups = 'drop')
+          summarise(across(where(is.numeric), mean, na.rm = TRUE), .groups = 'drop')
 
         input_data <- as.data.frame(input_data)
         heatmapScale = "row"
+        ann_cols <- c("pandora_cluster")
+        if (!(sort_col %in% names(input_data))) {
+            sort_col <- "pandora_cluster"
+        }
     }
 
     if(settings$datasetAnalysisType == "heatmap"){
@@ -967,7 +1066,7 @@ cluster_heatmap <-function(cluster_data, settings, tmp_hash){
     input_args <- c(list(data=input_data, 
 						fileHeader=NULL,
 
-						selectedColumns=c("pandora_cluster"),
+						selectedColumns=ann_cols,
 						selectedRows=selectedRows,
 
 						removeNA=TRUE,
@@ -994,33 +1093,40 @@ cluster_heatmap <-function(cluster_data, settings, tmp_hash){
 						settings=settings,
 
 						plotClustered = plotClustered,
-						orederingColumn = settings$datasetAnalysisSortColumn))
+						orederingColumn = sort_col))
 
 
     clustering_out <- FALSE
     clustering_out_status <- FALSE
 
-    process.execution <- tryCatch( garbage <- R.utils::captureOutput(clustering_out <- R.utils::withTimeout(do.call(plot.heatmap, input_args), timeout=300, onTimeout = "error") ), error = function(e){ return(e) } )
-    if(!inherits(process.execution, "error") && !inherits(clustering_out, 'try-error') && !is.null(clustering_out)){
+    process.execution <- tryCatch(
+        garbage <- R.utils::captureOutput(
+            clustering_out <- R.utils::withTimeout(do.call(plot.heatmap, input_args), elapsed = 300, cpu = Inf, onTimeout = "error")
+        ),
+        error = function(e) { return(e) }
+    )
+    if (!inherits(process.execution, "error") && !inherits(clustering_out, "try-error") && !is.null(clustering_out)) {
         clustering_out_status <- TRUE
-    }else{
-        if(inherits(clustering_out, 'try-error')){
+    } else {
+        if (inherits(clustering_out, "try-error")) {
             message <- base::geterrmessage()
             process.execution$message <- message
         }
         clustering_out <- process.execution$message
     }
 
-    if(clustering_out_status == TRUE){
-	    tmp_path <- tempfile(pattern =  tmp_hash, tmpdir = tempdir(), fileext = ".svg")
-	    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-	        print(clustering_out)
-	    dev.off()  
-	    return(tmp_path)
-    }else{
-    	print("===> Error while processing:")
-    	print(clustering_out)
-    	return(FALSE)
+    if (isTRUE(clustering_out_status)) {
+        tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+        svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+        on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+        grid::grid.newpage()
+        grid::grid.draw(clustering_out$gtable)
+        grDevices::dev.off()
+        return(tmp_path)
+    } else {
+        print("===> Error while processing:")
+        print(clustering_out)
+        return(FALSE)
     }
 }
 
@@ -1222,34 +1328,36 @@ find_optimal_resolution <- function(graph,
 #' }
 #'
 #' @export
-auto_simon_ml <- function(dataset_ml, settings) {
+auto_simon_ml <- function(dataset_ml, settings, manage_cluster = TRUE) {
+    if (is_var_empty(settings$seed) == TRUE || !is.numeric(settings$seed)) {
+        settings$seed <- 1337
+    }
     set.seed(settings$seed)
-    
 
     if (is_var_empty(settings$outcome) == TRUE) {
-        settings$outcome = "immunaut"
+        settings$outcome <- "immunaut"
     }
 
     if (is_var_empty(settings$selectedColumnsSIMON) == TRUE) {
-        settings$selectedColumnsSIMON = NULL
+        settings$selectedColumnsSIMON <- NULL
     }
 
     if (is_var_empty(settings$excludedColumns) == TRUE) {
-        settings$excludedColumns = NULL
+        settings$excludedColumns <- NULL
     }
 
     if (is_var_empty(settings$trainingTimeout) == TRUE) {
-        settings$trainingTimeout = 180
+        settings$trainingTimeout <- 180
     }
 
-    if (is_var_empty(settings$preProcessDataset) == TRUE) {
-        settings$preProcessDataset = NULL
+    if (is_var_empty(settings$preProcessDataset) == TRUE || is.logical(settings$preProcessDataset)) {
+        settings$preProcessDataset <- NULL
     }
     if (is_var_empty(settings$selectedPartitionSplit) == TRUE) {
-        settings$selectedPartitionSplit = 0.7
+        settings$selectedPartitionSplit <- 0.7
     }
     if (is_var_empty(settings$selectedPackages) == TRUE) {
-        settings$selectedPackages = c("nb", "rpart")
+        settings$selectedPackages <- c("naive_bayes", "rpart")
     }
     
     ## If the outcome column is not found, return an error
@@ -1260,20 +1368,22 @@ auto_simon_ml <- function(dataset_ml, settings) {
             "not found in the dataset."
         ))
     }
-    ##  Exclude columns from the dataset if specified
+    ## Retain selected columns if specified
     if (!is.null(settings$selectedColumnsSIMON)) {
-        message(paste("Selected columns (selectedColumnsSIMON): ", paste(c(settings$outcome, settings$selectedColumnsSIMON), collapse = ", ")))
-        dataset_ml <- dataset_ml[, c(settings$outcome, settings$selectedColumnsSIMON)]
+        keep_simon <- intersect(unique(c(settings$outcome, settings$selectedColumnsSIMON)), colnames(dataset_ml))
+        message(paste("Selected columns (selectedColumnsSIMON): ", paste(keep_simon, collapse = ", ")))
+        dataset_ml <- dataset_ml[, keep_simon, drop = FALSE]
     }
 
-    ##  Exclude columns from the dataset if specified
+    ## Exclude columns from the dataset if specified
     if (!is.null(settings$excludedColumns)) {
-        message(paste("Excluding columns: ", paste(settings$excludedColumns, collapse = ", ")))
-        dataset_ml <- dataset_ml[, !colnames(dataset_ml) %in% settings$excludedColumns]
+        excl_cols <- setdiff(settings$excludedColumns, settings$outcome)
+        message(paste("Excluding columns: ", paste(excl_cols, collapse = ", ")))
+        dataset_ml <- dataset_ml[, !(colnames(dataset_ml) %in% excl_cols), drop = FALSE]
     }
     
     ## If no packages are selected, return an error
-    if (length(settings$selectedPackages) == 0) {
+    if (length(settings$selectedPackages) == 0L) {
         stop("No machine learning packages selected for training.")
     }
     
@@ -1283,74 +1393,108 @@ auto_simon_ml <- function(dataset_ml, settings) {
         stop("Invalid partition split value. Please choose a value between 0 and 1.")
     }
 
-    # Preprocess dataset
-    if (!is.null(settings$preProcessDataset)) {
-        preProcessMapping <- preProcessResample(dataset_ml, settings$preProcessDataset, settings$outcome, settings$outcome)
-        dataset_ml <- preProcessMapping$datasetData
-
-    }else if (is.null(settings$preProcessDataset) && anyNA(dataset_ml)) {
-        message("No preprocessing steps specified, but missing values detected. Applying default median imputation.")
-        # Apply default preprocessing (median imputation for NAs, and optionally scaling/centering)
-        preProcessMapping <- preProcessResample(dataset_ml, 
-                                                c("medianImpute", "scale", "center"), 
-                                                settings$outcome, 
-                                                c(settings$outcome, settings$excludedColumns))
-        dataset_ml <- preProcessMapping$datasetData
+    # Drop rows with missing outcome and coerce non-outcome predictors to numeric (dataset_aligned uses retype = FALSE)
+    dataset_ml <- dataset_ml[!is.na(dataset_ml[[settings$outcome]]), , drop = FALSE]
+    for (pcol in setdiff(colnames(dataset_ml), settings$outcome)) {
+        if (!is.numeric(dataset_ml[[pcol]])) {
+            dataset_ml[[pcol]] <- suppressWarnings(as.numeric(as.character(dataset_ml[[pcol]])))
+        }
     }
 
-    ## Make sure outcome levels are valid
-    levels(dataset_ml[[settings$outcome]]) <- make.names(levels(dataset_ml[[settings$outcome]]))
+    # Encode outcome to factor with syntactically valid R level names AND write back to dataset_ml
+    outcome_col <- factor(as.character(dataset_ml[[settings$outcome]]))
+    levels(outcome_col) <- make.names(levels(outcome_col), unique = TRUE)
+    dataset_ml[[settings$outcome]] <- outcome_col
 
-
-    # Create an empty list to store model results
-    model_list <- list()
-    
-    # Prepare data
-    outcome_col <- dataset_ml[[settings$outcome]]
-    
-    # Encode outcome to factor for classification and apply make.names to the levels
-    if (!is.factor(outcome_col)) {
-        outcome_col <- as.factor(outcome_col)
+    if (nlevels(outcome_col) < 2L) {
+        stop("Outcome column must contain at least 2 distinct classes for classification.")
     }
-    
-    # Ensure factor levels are valid R variable names
-    levels(outcome_col) <- make.names(levels(outcome_col))
-
 
     message(paste0("===> INFO: Unique outcome levels: ", paste(levels(dataset_ml[[settings$outcome]]), collapse = ", ")))
-    message(paste0("===> INFO: Dataset columns after preprocessing: ", paste(colnames(dataset_ml), collapse = ", ")))
     
-    # Split the data into training and testing sets
-    trainIndex <-
-        caret::createDataPartition(outcome_col,
-                                   p = settings$selectedPartitionSplit,
-                                   list = FALSE)
-    trainData <- dataset_ml[trainIndex,]
-    testData <- dataset_ml[-trainIndex,]
+    # Split BEFORE any preprocessing so test statistics never leak into training or CV folds
+    trainIndex <- caret::createDataPartition(
+        outcome_col,
+        p = settings$selectedPartitionSplit,
+        list = FALSE
+    )
+    trainData <- dataset_ml[trainIndex, , drop = FALSE]
+    testData <- dataset_ml[-trainIndex, , drop = FALSE]
+
+    # Drop predictors that are 100%-NA in training (and apply identical removal to testing)
+    pred_cols <- setdiff(colnames(trainData), settings$outcome)
+    non_all_na <- vapply(trainData[, pred_cols, drop = FALSE], function(col) !all(is.na(col)), logical(1))
+    keep_preds <- pred_cols[non_all_na]
+    trainData <- trainData[, c(settings$outcome, keep_preds), drop = FALSE]
+    testData <- testData[, c(settings$outcome, keep_preds), drop = FALSE]
+
+    # Align outcome factor levels on both splits
+    train_levels <- levels(outcome_col)
+    trainData[[settings$outcome]] <- factor(as.character(trainData[[settings$outcome]]), levels = train_levels)
+    testData[[settings$outcome]] <- factor(as.character(testData[[settings$outcome]]), levels = train_levels)
+
+    # Determine leak-free preProcess vector to pass directly inside caret::train() (no double center/scale)
+    if (!is.null(settings$preProcessDataset) && length(settings$preProcessDataset) > 0L) {
+        pp_methods <- as.character(settings$preProcessDataset)
+    } else if (anyNA(trainData[, keep_preds, drop = FALSE]) || anyNA(testData[, keep_preds, drop = FALSE])) {
+        message("No preprocessing steps specified, but missing values detected. Using leak-free fold-wise medianImpute + center + scale.")
+        pp_methods <- c("medianImpute", "center", "scale")
+    } else {
+        pp_methods <- c("center", "scale")
+    }
+    if (exists("normalizePreProcessMethods", mode = "function")) {
+        pp_methods <- normalizePreProcessMethods(pp_methods)
+    }
+    if (any(c("scale", "pca", "ica") %in% pp_methods) && !any(c("zv", "nzv") %in% pp_methods)) {
+        pp_methods <- c("zv", pp_methods)
+    }
+
+    message(paste0("===> INFO: Dataset columns for training: ", paste(colnames(trainData), collapse = ", ")))
     
     # Determine if the problem is binary or multi-class classification
-    is_binary_classification <- length(unique(outcome_col)) == 2
+    is_binary_classification <- length(train_levels) == 2L
+    message(paste("===> INFO: Problem type:", if (is_binary_classification) "Binary Classification" else "Multi-Class Classification"))
 
-    message(paste("===> INFO: Problem type:", ifelse(is_binary_classification, "Binary Classification", "Multi-Class Classification")))
-    
+    # Cap CV folds to smallest class size in training
+    cls_counts_tr <- table(trainData[[settings$outcome]])
+    min_cls_tr <- min(cls_counts_tr[cls_counts_tr > 0])
+    cv_folds <- max(2L, min(5L, as.integer(min_cls_tr)))
 
-    num_cores <- parallel::detectCores(logical = TRUE)
-    cl <- parallel::makePSOCKcluster(num_cores-1)
-    doParallel::registerDoParallel(cl)
-    on.exit(parallel::stopCluster(cl)) 
+    if (isTRUE(manage_cluster)) {
+        detected_cores <- parallel::detectCores(logical = TRUE)
+        if (is.na(detected_cores) || detected_cores < 2L) detected_cores <- 2L
+        env_max_cores <- suppressWarnings(as.integer(Sys.getenv("PANDORA_MAX_CORES", unset = "")))
+        worker_cores <- max(1L, detected_cores - 1L)
+        if (!is.na(env_max_cores) && env_max_cores >= 1L) {
+            worker_cores <- min(worker_cores, env_max_cores)
+        }
+
+        cl <- NULL
+        if (worker_cores > 1L) {
+            cl <- parallel::makePSOCKcluster(worker_cores)
+            doParallel::registerDoParallel(cl)
+        }
+        on.exit({
+            if (!is.null(cl)) {
+                try(parallel::stopCluster(cl), silent = TRUE)
+            }
+            try(foreach::registerDoSEQ(), silent = TRUE)
+        }, add = TRUE)
+    }
+
+    model_list <- list()
+    train_metric <- if (is_binary_classification) "ROC" else "AUC"
+    train_formula <- stats::as.formula(paste0("`", settings$outcome, "` ~ ."))
 
     # Iterate through each model in selectedPackages for training and evaluation
     for (model_name in settings$selectedPackages) {
         message(paste("===> INFO: Training model:", model_name))
         
-        # Wrap model training in tryCatch and timeout for error and timeout handling
         tryCatch({
             R.utils::withTimeout({
-                
-                # Define control for cross-validation, using summary function based on classification type
                 train_control <- caret::trainControl(
                     method = "cv",
-                    number = 5,
+                    number = cv_folds,
                     savePredictions = "final",
                     classProbs = TRUE,
                     summaryFunction = if (is_binary_classification)
@@ -1359,96 +1503,126 @@ auto_simon_ml <- function(dataset_ml, settings) {
                         caret::multiClassSummary
                 )
                 
-                # Train the model with specified formula, data, method, and control
                 trained_model <- caret::train(
-                    as.formula(paste(settings$outcome, "~ .")),
+                    train_formula,
                     data = trainData,
                     method = model_name,
                     trControl = train_control,
-                    metric = "ROC",  # Use ROC as a performance metric
-                    preProcess = c("center", "scale")  # Standardize data
+                    metric = train_metric,
+                    preProcess = pp_methods,
+                    na.action = stats::na.pass
                 )
                 
-                # Generate predictions on test data
-                predictions <- predict(trained_model, newdata = testData)
-                probabilities <- predict(trained_model, newdata = testData, type = "prob")
+                predictions <- predict(trained_model, newdata = testData, na.action = stats::na.pass)
+                predictions <- factor(as.character(predictions), levels = train_levels)
+                probabilities <- predict(trained_model, newdata = testData, type = "prob", na.action = stats::na.pass)
                 
-                # Calculate confusion matrix and resampling metrics
                 confusion_matrix <- caret::confusionMatrix(predictions, testData[[settings$outcome]])
                 post_resample_metrics <- caret::postResample(predictions, testData[[settings$outcome]])
                 
-                # Initialize AUROC and prAUC placeholders
-                auroc <- NA
-                prAUC <- NA
+                auroc <- NA_real_
+                prAUC <- NA_real_
+                weighted_auroc <- NA_real_
+                macro_f1 <- NA_real_
+                test_obs_chr <- as.character(testData[[settings$outcome]])
                 
-                # Performance metrics for binary and multi-class classifications
                 if (is_binary_classification) {
-                    # Binary AUROC and prAUC
-                    roc_curve <- pROC::roc(testData[[settings$outcome]], probabilities[, 2])
-                    auroc <- pROC::auc(roc_curve)
-                    prAUC <- PRROC::pr.curve(
-                        scores.class0 = probabilities[, 2],
-                        weights.class0 = testData[[settings$outcome]] == levels(testData[[settings$outcome]])[2]
-                    )$auc.integral
+                    pos_cls <- train_levels[2]
+                    bin_obs <- as.integer(test_obs_chr == pos_cls)
+                    pos_prob <- as.numeric(probabilities[, pos_cls])
+                    valid <- !is.na(bin_obs) & is.finite(pos_prob)
+                    if (length(unique(bin_obs[valid])) == 2L) {
+                        roc_curve <- pROC::roc(
+                            response = bin_obs[valid],
+                            predictor = pos_prob[valid],
+                            levels = c(0L, 1L),
+                            direction = "<",
+                            quiet = TRUE
+                        )
+                        auroc <- as.numeric(pROC::auc(roc_curve))
+                        pr_obj <- tryCatch(
+                            PRROC::pr.curve(
+                                scores.class0 = pos_prob[valid],
+                                weights.class0 = bin_obs[valid] == 1L
+                            ),
+                            error = function(e) NULL
+                        )
+                        if (!is.null(pr_obj)) prAUC <- as.numeric(pr_obj$auc.integral)
+                    }
                 } else {
-                    # Macro-averaged AUROC for multi-class
-                    roc_curves <- lapply(levels(testData[[settings$outcome]]), function(class) {
-                        pROC::roc(testData[[settings$outcome]] == class, probabilities[, class])
-                    })
-                    auroc <- mean(sapply(roc_curves, pROC::auc), na.rm = TRUE)
-                    
-                    # Weighted AUROC for imbalanced classes
-                    class_counts <- table(testData[[settings$outcome]])
-                    total_samples <- sum(class_counts)
-                    weighted_auroc <- sum(sapply(seq_along(levels(testData[[settings$outcome]])), function(i) {
-                        class_name <- levels(testData[[settings$outcome]])[i]
-                        class_roc <- roc_curves[[i]]
-                        pROC::auc(class_roc) * (class_counts[class_name] / total_samples)
-                    }), na.rm = TRUE)
-                    
-                    # Calculate macro-averaged F1 score
-                    f1_scores <- sapply(levels(testData[[settings$outcome]]), function(class) {
-                        caret::confusionMatrix(predictions, testData[[settings$outcome]], mode = "prec_recall")$byClass["F1"]
-                    })
-                    macro_f1 <- mean(f1_scores, na.rm = TRUE)
+                    # One-vs-Rest AUROC per class with explicit levels = c(0, 1) and direction = "<"
+                    class_aucs <- vapply(train_levels, function(cls) {
+                        if (!(cls %in% colnames(probabilities))) return(NA_real_)
+                        bin_obs <- as.integer(test_obs_chr == cls)
+                        cls_prob <- as.numeric(probabilities[, cls])
+                        valid <- !is.na(bin_obs) & is.finite(cls_prob)
+                        if (length(unique(bin_obs[valid])) < 2L) return(NA_real_)
+                        rc <- tryCatch(
+                            pROC::roc(response = bin_obs[valid], predictor = cls_prob[valid], levels = c(0L, 1L), direction = "<", quiet = TRUE),
+                            error = function(e) NULL
+                        )
+                        if (is.null(rc)) NA_real_ else as.numeric(pROC::auc(rc))
+                    }, numeric(1))
+
+                    auroc <- if (any(is.finite(class_aucs))) mean(class_aucs, na.rm = TRUE) else NA_real_
+
+                    # Support-weighted AUROC across classes with finite AUC
+                    class_counts <- vapply(train_levels, function(cls) sum(test_obs_chr == cls, na.rm = TRUE), numeric(1))
+                    valid_auc <- is.finite(class_aucs) & class_counts > 0
+                    if (any(valid_auc)) {
+                        weighted_auroc <- sum(class_aucs[valid_auc] * class_counts[valid_auc]) / sum(class_counts[valid_auc])
+                    }
+
+                    # Macro-averaged F1 across classes from confusionMatrix(..., mode = "prec_recall")$byClass[, "F1"]
+                    cm_pr <- tryCatch(
+                        caret::confusionMatrix(predictions, testData[[settings$outcome]], mode = "prec_recall"),
+                        error = function(e) NULL
+                    )
+                    if (!is.null(cm_pr) && !is.null(cm_pr$byClass)) {
+                        if (is.matrix(cm_pr$byClass) && "F1" %in% colnames(cm_pr$byClass)) {
+                            f1_vals <- as.numeric(cm_pr$byClass[, "F1"])
+                            if (any(is.finite(f1_vals))) macro_f1 <- mean(f1_vals, na.rm = TRUE)
+                        } else if (is.numeric(cm_pr$byClass) && "F1" %in% names(cm_pr$byClass)) {
+                            macro_f1 <- as.numeric(cm_pr$byClass["F1"])
+                        }
+                    }
                 }
+
+                vi_obj <- tryCatch(caret::varImp(trained_model), error = function(e) NULL)
                 
-                # Store model details and metrics in the model list
                 model_list[[model_name]] <- list(
                     info = list(
                         resampleID = trainIndex,
                         problemType = if (is_binary_classification) "Binary Classification" else "Multi-Class Classification",
                         data = trainData,
                         outcome = settings$outcome,
-                        outcome_mapping = levels(outcome_col)
+                        outcome_mapping = train_levels
                     ),
                     training = list(
                         raw = trained_model,
-                        varImportance = caret::varImp(trained_model)
+                        varImportance = vi_obj
                     ),
                     predictions = list(
                         raw = predictions,
                         processed = probabilities,
                         prAUC = prAUC,
                         AUROC = auroc,
-                        weightedAUROC = if (!is_binary_classification) weighted_auroc else NA,
-                        macroF1 = if (!is_binary_classification) macro_f1 else NA,
+                        weightedAUROC = if (!is_binary_classification) weighted_auroc else NA_real_,
+                        macroF1 = if (!is_binary_classification) macro_f1 else NA_real_,
                         postResample = post_resample_metrics,
                         confusionMatrix = confusion_matrix
                     )
                 )
                 
                 message(paste("===> INFO: Finished training model:", model_name))
-            }, timeout = settings$trainingTimeout)  # Set timeout for 3 minutes (180 seconds)
+            }, elapsed = settings$trainingTimeout, cpu = Inf)
         }, TimeoutException = function(ex) {
             message(paste("===> ERROR: Model training for", model_name, "timed out."))
         }, error = function(e) {
-            message(paste("===> ERROR: Failed to train model:", model_name, "Error message:", e$message))
+            message(paste("===> ERROR: Failed to train model:", model_name, "Error message:", conditionMessage(e)))
         })
     }
 
-    
-    # Return the list of models with details
     return(list(models = model_list, dataset = dataset_ml, trainData = trainData, testData = testData, is_binary_classification = is_binary_classification))
 }
 
@@ -1498,6 +1672,26 @@ pick_best_cluster_simon <- function(dataset, tsne_clust, tsne_calc, settings) {
     all_modularities <- numeric(length(tsne_clust))
     all_silhouettes <- numeric(length(tsne_clust))
 
+    # Hoist a single shared PSOCK cluster across all candidate Louvain clusterings
+    detected_cores <- parallel::detectCores(logical = TRUE)
+    if (is.na(detected_cores) || detected_cores < 2L) detected_cores <- 2L
+    env_max_cores <- suppressWarnings(as.integer(Sys.getenv("PANDORA_MAX_CORES", unset = "")))
+    worker_cores <- min(4L, max(1L, detected_cores - 1L))
+    if (!is.na(env_max_cores) && env_max_cores >= 1L) {
+        worker_cores <- min(worker_cores, env_max_cores)
+    }
+    shared_cl <- NULL
+    if (worker_cores > 1L) {
+        shared_cl <- tryCatch(parallel::makePSOCKcluster(worker_cores), error = function(e) NULL)
+        if (!is.null(shared_cl)) doParallel::registerDoParallel(shared_cl)
+    }
+    on.exit({
+        if (!is.null(shared_cl)) {
+            try(parallel::stopCluster(shared_cl), silent = TRUE)
+        }
+        try(foreach::registerDoSEQ(), silent = TRUE)
+    }, add = TRUE)
+
     # Gather AUROC, modularity, and silhouette for all clusters
     for (i in seq_along(tsne_clust)) {
         dataset_ml <- dataset
@@ -1506,7 +1700,7 @@ pick_best_cluster_simon <- function(dataset, tsne_clust, tsne_calc, settings) {
         dataset_ml <- dataset_ml[, c("immunaut", setdiff(names(dataset_ml), "immunaut"))]
 
         # Train models on current cluster configuration and calculate average AUROC
-        ml_results <- auto_simon_ml(dataset_ml, settings)
+        ml_results <- auto_simon_ml(dataset_ml, settings, manage_cluster = FALSE)
         model_auroc_table <- data.frame(Model = character(), AUROC = numeric(), stringsAsFactors = FALSE)
 
         for (model_name in names(ml_results$models)) {
@@ -1524,15 +1718,20 @@ pick_best_cluster_simon <- function(dataset, tsne_clust, tsne_calc, settings) {
             }
         }
 
-        # Calculate the average AUROC for the top 5 models and store in arrays
-        all_aurocs[i] <- mean(utils::head(model_auroc_table[order(model_auroc_table$AUROC, decreasing = TRUE), "AUROC"], 5), na.rm = TRUE)
-        all_modularities[i] <- tsne_clust[[i]]$modularity
-        all_silhouettes[i] <- tsne_clust[[i]]$avg_silhouette_score
+        # Calculate the average AUROC for the top 5 models (guard empty model_auroc_table)
+        if (nrow(model_auroc_table) > 0L) {
+            top_aucs <- utils::head(model_auroc_table[order(model_auroc_table$AUROC, decreasing = TRUE), "AUROC"], 5L)
+            all_aurocs[i] <- mean(top_aucs, na.rm = TRUE)
+        } else {
+            all_aurocs[i] <- NA_real_
+        }
+        all_modularities[i] <- as.numeric(tsne_clust[[i]]$modularity)
+        all_silhouettes[i] <- as.numeric(tsne_clust[[i]]$avg_silhouette_score)
     }
 
-    # Only normalize AUROC if it is the only metric with a weight > 0
+    # Only skip normalization if AUROC is the sole metric with weight > 0
     if (settings$weights$AUROC == 1 && settings$weights$modularity == 0 && settings$weights$silhouette == 0) {
-        norm_aurocs <- all_aurocs  # Use AUROC directly without normalization
+        norm_aurocs <- all_aurocs
         norm_modularities <- all_modularities
         norm_silhouettes <- all_silhouettes
     } else {
@@ -1541,17 +1740,14 @@ pick_best_cluster_simon <- function(dataset, tsne_clust, tsne_calc, settings) {
         norm_silhouettes <- normalize(all_silhouettes)
     }
 
-    # Track the best score and associated cluster
     best_score <- -Inf
     best_cluster <- NULL
 
-    # Calculate and evaluate the combined score for each configuration
     for (i in seq_along(tsne_clust)) {
         combined_score <- (settings$weights$AUROC * norm_aurocs[i]) + 
                           (settings$weights$modularity * norm_modularities[i]) + 
                           (settings$weights$silhouette * norm_silhouettes[i])
 
-        # Logging for diagnostics
         message(paste("===> SIMON: Cluster", i,
                       " Clusters: ", tsne_clust[[i]]$num_clusters,
                       " MOD:", round(norm_modularities[i], 3),
@@ -1559,8 +1755,7 @@ pick_best_cluster_simon <- function(dataset, tsne_clust, tsne_calc, settings) {
                       " AUROC:", round(norm_aurocs[i], 3),
                       " CS:", round(combined_score, 3)))
 
-        # Update best cluster if this one has a higher score
-        if (combined_score > best_score) {
+        if (is.finite(combined_score) && combined_score > best_score) {
             best_score <- combined_score
             best_cluster <- list(
                 tsne_clust = tsne_clust[[i]],
@@ -1574,7 +1769,6 @@ pick_best_cluster_simon <- function(dataset, tsne_clust, tsne_calc, settings) {
 
     if (is.null(best_cluster)) {
         print("===> ERROR: No valid clustering result found with non-missing values for AUROC, modularity, and silhouette. Selecting the first cluster as a fallback.")
-        # Fallback to the first cluster in the list
         best_cluster <- list(
             tsne_clust = tsne_clust[[1]],
             combined_score = (settings$weights$AUROC * norm_aurocs[1]) + 
@@ -1586,13 +1780,14 @@ pick_best_cluster_simon <- function(dataset, tsne_clust, tsne_calc, settings) {
         )
     }
 
+    best_auc_display <- if (any(is.finite(best_cluster$auroc))) round(max(best_cluster$auroc, na.rm = TRUE), 3) else NA
     message(paste0(
         "===> INFO: Best clustering selected with combined score: ", 
         round(best_cluster$combined_score, 3),
         " | Clusters: ", best_cluster$tsne_clust$num_clusters, 
         " | MOD: ", round(best_cluster$tsne_clust$modularity, 3), 
         " | SIL: ", round(best_cluster$tsne_clust$avg_silhouette_score, 3),
-        " | AUC: ", round(max(best_cluster$auroc), 3),
+        " | AUC: ", best_auc_display,
         "\n===> INFO: Weights settings: AUROC = ", settings$weights$AUROC, 
         ", Modularity = ", settings$weights$modularity, 
         ", Silhouette = ", settings$weights$silhouette
@@ -1628,16 +1823,17 @@ pick_best_cluster_modularity <- function(tsne_clust) {
     
     # Iterate through tsne_clust to find the cluster with the highest modularity
     for (i in seq_along(tsne_clust)) {
-        modularity <- tsne_clust[[i]]$modularity
+        modularity <- suppressWarnings(as.numeric(tsne_clust[[i]]$modularity))
         
-        if (!is.null(modularity) && modularity > best_modularity) {
+        if (length(modularity) == 1L && is.finite(modularity) && modularity > best_modularity) {
             best_modularity <- modularity
             best_cluster <- tsne_clust[[i]]
         }
     }
     
     if (is.null(best_cluster)) {
-        stop("No valid clusters found.")
+        best_cluster <- tsne_clust[[1]]
+        best_modularity <- best_cluster$modularity
     }
     
     message(paste("===> INFO: Best cluster selected with modularity: ", best_modularity, " Clusters: ", best_cluster$num_clusters))
@@ -1671,16 +1867,17 @@ pick_best_cluster_silhouette <- function(tsne_clust) {
     
     # Iterate through tsne_clust to find the cluster with the highest average silhouette score
     for (i in seq_along(tsne_clust)) {
-        silhouette <- tsne_clust[[i]]$avg_silhouette_score
+        silhouette <- suppressWarnings(as.numeric(tsne_clust[[i]]$avg_silhouette_score))
         
-        if (!is.null(silhouette) && silhouette > best_silhouette) {
+        if (length(silhouette) == 1L && is.finite(silhouette) && silhouette > best_silhouette) {
             best_silhouette <- silhouette
             best_cluster <- tsne_clust[[i]]
         }
     }
     
     if (is.null(best_cluster)) {
-        stop("No valid clusters found.")
+        best_cluster <- tsne_clust[[1]]
+        best_silhouette <- best_cluster$avg_silhouette_score
     }
     
     message(paste("Best cluster selected with silhouette score:", best_silhouette, " Clusters: ", best_cluster$num_clusters))
@@ -1717,76 +1914,77 @@ pick_best_cluster_silhouette <- function(tsne_clust) {
 #'
 #' @keywords internal
 pick_best_cluster_overall <- function(tsne_clust, tsne_calc) {
-   if (length(tsne_clust) == 0) {
+    if (length(tsne_clust) == 0L) {
         stop("The tsne_clust list is empty.")
     }
-    
-    # Initialize a list to store scores for each clustering result
-    score_list <- lapply(tsne_clust, function(clust) {
-        # Ensure modularity and silhouette are numeric
-        modularity <- as.numeric(clust$modularity)
-        silhouette <- as.numeric(clust$avg_silhouette_score)
-        
-        # Convert cluster labels (pandora_cluster) to numeric if needed
-        cluster_labels <- as.numeric(as.factor(clust$info.norm$pandora_cluster)) 
-        
-        # Calculate Davies-Bouldin Index (lower is better)
-        dbi <- tryCatch({
-            as.numeric(index.DB(tsne_calc$info.norm, cluster_labels)$DB)
-        }, error = function(e) NA)  # Handle error in DB index calculation
-        
-        # Calculate Calinski-Harabasz Index (higher is better)
-        ch_index <- tryCatch({
-            as.numeric(cluster.stats(d = dist(tsne_calc$info.norm), cluster_labels)$ch)
-        }, error = function(e) NA)  # Handle error in CH index calculation
-        
-        # Return a list with all scores
-        list(modularity = modularity, 
-             silhouette = silhouette, 
-             dbi = dbi, 
-             ch_index = ch_index)
-    })
-    
-    # Remove any NULL or missing values from the score_list
-    score_list <- Filter(function(x) {
-        !is.null(x$modularity) && !is.null(x$silhouette) && !is.na(x$modularity) && !is.na(x$silhouette)
-    }, score_list)
-    
-    # Check if there are any valid scores to evaluate
-    if (length(score_list) == 0) {
-        stop("No valid clustering results with all necessary metrics.")
+
+    # Evaluate DBI and CH on numeric 2D t-SNE coordinates (never mixed-type info.norm)
+    coords <- if (!is.null(tsne_calc$tsne.norm$Y)) {
+        as.matrix(tsne_calc$tsne.norm$Y)
+    } else if (!is.null(tsne_calc$info.norm) && all(c("tsne1", "tsne2") %in% names(tsne_calc$info.norm))) {
+        as.matrix(tsne_calc$info.norm[, c("tsne1", "tsne2"), drop = FALSE])
+    } else {
+        stop("Numeric t-SNE coordinate matrix is missing.")
     }
-    
-    # Debugging message: show score list length
-    message("Valid score list calculated: ", length(score_list), " valid results")
-    
-    # Normalize and combine the scores for each clustering result
-    combined_scores <- sapply(score_list, function(x) {
-        if (any(is.na(c(x$modularity, x$silhouette, x$dbi, x$ch_index)))) {
-            return(NA)  # Skip if any score is NA
+    dist_mat <- stats::dist(coords)
+
+    n_cand <- length(tsne_clust)
+    mod_vec <- rep(NA_real_, n_cand)
+    sil_vec <- rep(NA_real_, n_cand)
+    dbi_vec <- rep(NA_real_, n_cand)
+    ch_vec <- rep(NA_real_, n_cand)
+
+    for (i in seq_len(n_cand)) {
+        clust <- tsne_clust[[i]]
+        m_val <- suppressWarnings(as.numeric(clust$modularity))
+        s_val <- suppressWarnings(as.numeric(clust$avg_silhouette_score))
+        mod_vec[i] <- if (length(m_val) == 1L && is.finite(m_val)) m_val else NA_real_
+        sil_vec[i] <- if (length(s_val) == 1L && is.finite(s_val)) s_val else NA_real_
+
+        cluster_labels <- as.integer(as.factor(clust$info.norm$pandora_cluster))
+        if (length(unique(cluster_labels[!is.na(cluster_labels)])) >= 2L) {
+            dbi_vec[i] <- tryCatch(
+                compute_dbi_index(coords, cluster_labels),
+                error = function(e) NA_real_
+            )
+            ch_vec[i] <- tryCatch(
+                as.numeric(fpc::cluster.stats(d = dist_mat, clustering = cluster_labels)$ch),
+                error = function(e) NA_real_
+            )
         }
-        mean(c(normalize(as.numeric(x$modularity)), 
-               normalize(as.numeric(x$silhouette)), 
-               1 - normalize(as.numeric(x$dbi)),  # Inverse DBI since lower is better
-               normalize(as.numeric(x$ch_index))))
+    }
+
+    # Preserve original indices into tsne_clust so filtering never shifts the returned item
+    valid_idx <- which(is.finite(mod_vec) & is.finite(sil_vec))
+    if (length(valid_idx) == 0L) {
+        valid_idx <- which(is.finite(mod_vec) | is.finite(sil_vec) | is.finite(dbi_vec) | is.finite(ch_vec))
+    }
+    if (length(valid_idx) == 0L) {
+        warning("No valid clustering metrics found; returning first candidate.")
+        return(tsne_clust[[1]])
+    }
+
+    message("Valid score list calculated: ", length(valid_idx), " valid results")
+
+    # Normalize each metric VECTOR across all valid candidates (never scalars!)
+    norm_mod <- normalize(mod_vec[valid_idx])
+    norm_sil <- normalize(sil_vec[valid_idx])
+    norm_dbi_inv <- 1 - normalize(dbi_vec[valid_idx])  # Lower DBI is better
+    norm_ch <- normalize(ch_vec[valid_idx])
+
+    score_mat <- cbind(norm_mod, norm_sil, norm_dbi_inv, norm_ch)
+    combined_scores <- apply(score_mat, 1L, function(row_vals) {
+        if (all(!is.finite(row_vals))) return(NA_real_)
+        mean(row_vals[is.finite(row_vals)])
     })
-    
-    # Debugging message: show combined scores
-    message("Combined scores: ", paste(combined_scores, collapse = ", "))
-    
-    # Check if combined_scores is empty or contains only NAs
-    if (all(is.na(combined_scores))) {
-        stop("No valid combined scores found.")
+
+    message("Combined scores: ", paste(round(combined_scores, 4), collapse = ", "))
+
+    if (all(!is.finite(combined_scores))) {
+        warning("No finite combined scores found; returning first valid candidate.")
+        return(tsne_clust[[valid_idx[1]]])
     }
-    
-    # Find the index of the clustering result with the highest combined score
-    best_index <- which.max(combined_scores)
-    
-    # Check if best_index is valid
-    if (length(best_index) == 0 || is.na(best_index)) {
-        stop("Unable to find the best clustering result (no valid index found).")
-    }
-    
-    # Return the best clustering result
-    return(tsne_clust[[best_index]])
+
+    best_pos <- which.max(combined_scores)
+    return(tsne_clust[[valid_idx[best_pos]]])
 }

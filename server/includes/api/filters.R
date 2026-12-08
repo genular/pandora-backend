@@ -7,8 +7,9 @@ pandora$filter$logger <- function(req){
 #* @filter cors
 pandora$filter$cors <- function(req, res){
     res$setHeader("Access-Control-Allow-Origin", pandoraConfig$frontend$server$url)
+    res$setHeader("Access-Control-Allow-Credentials", "true")
     res$setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD")
-    res$setHeader("Access-Control-Allow-Headers", "DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization,Origin,Accept,X-Token")
+    res$setHeader("Access-Control-Allow-Headers", "DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization,Origin,Accept,Accept-Language,X-Token")
     
     ##  If request is not OPTIONS forward otherwise stop the app, and sends the response
     if(req$REQUEST_METHOD != "OPTIONS"){

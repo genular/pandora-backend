@@ -95,8 +95,8 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
             settings$pcaComponentsDisplayY = "PC2"
         }
 
-        if(is_var_empty(settings$preProcessDataset) == TRUE){
-            settings$preProcessDataset = TRUE
+        if(is_var_empty(settings$preProcessDataset) == TRUE || is.logical(settings$preProcessDataset)){
+            settings$preProcessDataset = NULL
         }
 
         if(is_var_empty(settings$removeNA) == TRUE){
@@ -150,7 +150,7 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         ## Method: PCA or MCA
         ## http://factominer.free.fr/factomethods/
         if(is_var_empty(settings$analysis_method) == TRUE){
-            settings$analysis_method <- "MCA"
+            settings$analysis_method <- "PCA"
         }
 
         if(is_var_empty(settings$anyNAValues) == TRUE){
@@ -161,28 +161,49 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
             settings$categoricalVariables <- FALSE
         }
 
+        force_refresh <- isTRUE(settings$forceRefresh) ||
+            isTRUE(if ("forceRefresh" %in% names(args)) args$forceRefresh else FALSE) ||
+            identical(tolower(trimws(as.character(if ("forceRefresh" %in% names(args)) args$forceRefresh else "")[1])), "true")
+        settings_for_hash <- settings
+        if (is.list(settings_for_hash)) {
+            settings_for_hash$forceRefresh <- NULL
+        }
+        settings_hash_str <- jsonlite::toJSON(settings_for_hash, auto_unbox = TRUE, null = "null")
+
+        ## 1st - Get JOB and his Info from database (include file identity in cache key)
+        selectedFileDetails <- db.apps.getFileDetails(selectedFileID)
+        if (is.null(selectedFileDetails) || nrow(selectedFileDetails) == 0L) {
+            return(list(success = FALSE, message = FALSE, details = FALSE))
+        }
+        file_identity <- paste(c(
+            as.character(selectedFileDetails[1, ]$file_path),
+            if ("file_size" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$file_size) else "",
+            if ("updated" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$updated) else ""
+        ), collapse = "|")
+        cache_key_base <- paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_v2")
+
         plot_unique_hash <- list(
-            plot_scree = digest::digest(paste0(selectedFileID, "_",args$settings,"plot_scree"), algo="md5", serialize=F),
-            plot_var_cos2_correlation = digest::digest(paste0(selectedFileID, "_",args$settings,"plot_var_cos2_correlation"), algo="md5", serialize=F),
-            plot_var_cos2_correlation_cluster = digest::digest(paste0(selectedFileID, "_",args$settings,"plot_var_cos2_correlation_cluster"), algo="md5", serialize=F),
-            plot_var_cos2_corrplot = digest::digest(paste0(selectedFileID, "_",args$settings,"plot_var_cos2_corrplot"), algo="md5", serialize=F),
-            plot_var_bar_plot = digest::digest(paste0(selectedFileID, "_",args$settings,"plot_var_bar_plot"), algo="md5", serialize=F),
-            plot_var_contrib_correlation = digest::digest(paste0(selectedFileID, "_",args$settings,"plot_var_contrib_correlation"), algo="md5", serialize=F),
-            plot_var_contrib_corrplot = digest::digest(paste0(selectedFileID, "_",args$settings,"plot_var_contrib_corrplot"), algo="md5", serialize=F),
-            plot_var_contrib_bar_plot = digest::digest(paste0(selectedFileID, "_",args$settings,"plot_var_contrib_bar_plot"), algo="md5", serialize=F),
-            plot_ind_cos2_correlation = digest::digest(paste0(selectedFileID, "_",args$settings,"plot_ind_cos2_correlation"), algo="md5", serialize=F),
+            plot_scree = digest::digest(paste0(cache_key_base, "plot_scree"), algo="md5", serialize=F),
+            plot_var_cos2_correlation = digest::digest(paste0(cache_key_base, "plot_var_cos2_correlation"), algo="md5", serialize=F),
+            plot_var_cos2_correlation_cluster = digest::digest(paste0(cache_key_base, "plot_var_cos2_correlation_cluster"), algo="md5", serialize=F),
+            plot_var_cos2_corrplot = digest::digest(paste0(cache_key_base, "plot_var_cos2_corrplot"), algo="md5", serialize=F),
+            plot_var_bar_plot = digest::digest(paste0(cache_key_base, "plot_var_bar_plot"), algo="md5", serialize=F),
+            plot_var_contrib_correlation = digest::digest(paste0(cache_key_base, "plot_var_contrib_correlation"), algo="md5", serialize=F),
+            plot_var_contrib_corrplot = digest::digest(paste0(cache_key_base, "plot_var_contrib_corrplot"), algo="md5", serialize=F),
+            plot_var_contrib_bar_plot = digest::digest(paste0(cache_key_base, "plot_var_contrib_bar_plot"), algo="md5", serialize=F),
+            plot_ind_cos2_correlation = digest::digest(paste0(cache_key_base, "plot_ind_cos2_correlation"), algo="md5", serialize=F),
 
             plot_ind_cos2_correlation_grouped = list(),
             plot_ind_cos2_correlation_grouped_biplot =  list(),
 
-            plot_ind_cos2_corrplot = digest::digest(paste0(selectedFileID, "_",args$settings,"plot_ind_cos2_corrplot"), algo="md5", serialize=F),
-            plot_ind_bar_plot = digest::digest(paste0(selectedFileID, "_",args$settings,"plot_ind_bar_plot"), algo="md5", serialize=F),
-            plot_ind_contrib_correlation = digest::digest(paste0(selectedFileID, "_",args$settings,"plot_ind_contrib_correlation"), algo="md5", serialize=F),
-            plot_ind_contrib_corrplot = digest::digest(paste0(selectedFileID, "_",args$settings,"plot_ind_contrib_corrplot"), algo="md5", serialize=F),
-            plot_ind_contrib_bar_plot = digest::digest(paste0(selectedFileID, "_",args$settings,"plot_ind_contrib_bar_plot"), algo="md5", serialize=F),
+            plot_ind_cos2_corrplot = digest::digest(paste0(cache_key_base, "plot_ind_cos2_corrplot"), algo="md5", serialize=F),
+            plot_ind_bar_plot = digest::digest(paste0(cache_key_base, "plot_ind_bar_plot"), algo="md5", serialize=F),
+            plot_ind_contrib_correlation = digest::digest(paste0(cache_key_base, "plot_ind_contrib_correlation"), algo="md5", serialize=F),
+            plot_ind_contrib_corrplot = digest::digest(paste0(cache_key_base, "plot_ind_contrib_corrplot"), algo="md5", serialize=F),
+            plot_ind_contrib_bar_plot = digest::digest(paste0(cache_key_base, "plot_ind_contrib_bar_plot"), algo="md5", serialize=F),
 
-            saveObjectHash = digest::digest(paste0(selectedFileID, "_",args$settings,"_plot_pca_all"), algo="md5", serialize=F),
-            saveDatasetHash = digest::digest(paste0(selectedFileID, "_",args$settings,"_plot_pca_input_dataset"), algo="md5", serialize=F)
+            saveObjectHash = digest::digest(paste0(cache_key_base, "_plot_pca_all"), algo="md5", serialize=F),
+            saveDatasetHash = digest::digest(paste0(cache_key_base, "_plot_pca_input_dataset"), algo="md5", serialize=F)
         )
 
         if(!is.null(settings$groupingVariables)){
@@ -193,20 +214,26 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
                 res.data$plot_ind_cos2_correlation_grouped[[groupVariable]] <- list(name = NULL, svg = NULL, png = NULL)
                 res.data$plot_ind_cos2_correlation_grouped_biplot[[groupVariable]] <- list(name = NULL, svg = NULL, png = NULL)
 
-                plot_unique_hash$plot_ind_cos2_correlation_grouped[[groupVariable]] <- digest::digest(paste0(selectedFileID, "_",args$settings,"plot_ind_cos2_correlation_grouped_",groupVariable), algo="md5", serialize=F)
-                plot_unique_hash$plot_ind_cos2_correlation_grouped_biplot[[groupVariable]] <- digest::digest(paste0(selectedFileID, "_",args$settings,"plot_ind_cos2_correlation_grouped_biplot_",groupVariable), algo="md5", serialize=F)
+                plot_unique_hash$plot_ind_cos2_correlation_grouped[[groupVariable]] <- digest::digest(paste0(cache_key_base, "plot_ind_cos2_correlation_grouped_", groupVariable), algo="md5", serialize=F)
+                plot_unique_hash$plot_ind_cos2_correlation_grouped_biplot[[groupVariable]] <- digest::digest(paste0(cache_key_base, "plot_ind_cos2_correlation_grouped_biplot_", groupVariable), algo="md5", serialize=F)
             }
         }
 
-        #resp_check <- getPreviouslySavedResponse(plot_unique_hash, res.data, 5)
-        #if(is.list(resp_check)){
-            #print("==> Serving request response from cache")
-            #return(resp_check)
-        #}
+        resp_cache_path <- file.path(tempdir(check = TRUE), paste0("pca_resp_", digest::digest(cache_key_base, algo = "md5", serialize = FALSE), ".rds"))
+        if (isTRUE(force_refresh)) {
+            if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
+        } else if (file.exists(resp_cache_path)) {
+            resp_check <- tryCatch(readRDS(resp_cache_path), error = function(e) NULL)
+            if (is.list(resp_check) && isTRUE(resp_check$success)) {
+                print("==> Serving request response from cache")
+                return(resp_check)
+            }
+        }
 
-        ## 1st - Get JOB and his Info from database
-        selectedFileDetails <- db.apps.getFileDetails(selectedFileID)
         selectedFilePath <- downloadDataset(selectedFileDetails[1,]$file_path)
+        if (isFALSE(selectedFilePath) || is.na(selectedFilePath)) {
+            return(list(success = FALSE, message = FALSE, details = FALSE))
+        }
 
         fileHeader <- jsonlite::fromJSON(selectedFileDetails[1,]$details)
         fileHeader <- plyr::ldply (fileHeader$header$formatted, data.frame)
@@ -222,23 +249,28 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         }
 
         if(is_null(settings$selectedColumns)) {
-            selectedColumns <- fileHeader %>% arrange(unique_count) %>% arrange(position)
-            if(settings$cutOffUnique == TRUE) {
+            selectedColumns <- fileHeader
+            if(isTRUE(settings$cutOffUnique)) {
                 selectedColumns <- selectedColumns %>% filter(unique_count >= settings$cutOffUniqueSize)
             }
-            settings$selectedColumns  <- selectedColumns %>% select(remapped)
-            settings$selectedColumns <- tail(selectedColumns$remapped, n=settings$cutOffColumnSize)
+            cutoff_n <- max(2L, as.integer(settings$cutOffColumnSize))
+            selectedColumns <- selectedColumns %>%
+                arrange(desc(unique_count), position) %>%
+                slice_head(n = cutoff_n) %>%
+                arrange(position) %>%
+                select(remapped)
+            settings$selectedColumns <- selectedColumns$remapped
         }
 
-        # Remove grouping variables from selectedColumns and excludedColumns
+        # Remove grouping variables from selectedColumns, excludedColumns, and colorVariables
         if(!is_null(settings$groupingVariables)) {
-            if(is_null(settings$selectedColumns)) {
+            if(!is_null(settings$selectedColumns)) {
                 settings$selectedColumns <-  setdiff(settings$selectedColumns, settings$groupingVariables)
             }
-            if(is_null(settings$excludedColumns)) {
+            if(!is_null(settings$excludedColumns)) {
                 settings$excludedColumns <-  setdiff(settings$excludedColumns, settings$groupingVariables)
             }
-            if(is_null(settings$colorVariables)) {
+            if(!is_null(settings$colorVariables)) {
                 settings$colorVariables <-  setdiff(settings$colorVariables, settings$groupingVariables)
             }
         }
@@ -247,7 +279,6 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         if(!is_null(settings$excludedColumns)) {
             ## Remove excluded from selected columns
             settings$selectedColumns <-  setdiff(settings$selectedColumns, settings$excludedColumns)
-            # settings$selectedColumns <- settings$selectedColumns[settings$selectedColumns %!in% settings$excludedColumns]
         }
         print(paste("==> Selected Columns 1: ", length(settings$selectedColumns)))
         print(paste("==> Grouping Columns 1: ", length(settings$groupingVariables)))
@@ -258,8 +289,8 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         print(paste("==> Selected Columns 2: ", length(settings$selectedColumns)))
 
         dataset <- loadDataFromFileSystem(selectedFilePath)
-        ## Drop all columns expect selected and grouping ones
-        dataset_filtered <- dataset[, names(dataset) %in% c(settings$selectedColumns, settings$groupingVariables)]
+        ## Drop all columns except selected and grouping ones
+        dataset_filtered <- dataset[, names(dataset) %in% c(settings$selectedColumns, settings$groupingVariables), drop = FALSE]
 
         info_msg <- paste0("=====> Total selected columns + grouping variables before filtering: ",ncol(dataset_filtered))
         print(info_msg)
@@ -289,21 +320,21 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
             print(paste("==> Selected Columns 3: ", length(settings$selectedColumns), " Dataset columns:",ncol(dataset_filtered)))
         }
 
-        ## Check if grouping variable is numeric and add prefix to it
+        ## Check if grouping variable is numeric and add prefix to it (preserving NA_character_)
         num_test <- dataset_filtered %>% select(where(is.numeric))
         for (groupVariable in settings$groupingVariables) {
             if(groupVariable %in% names(num_test)){
-                dataset_filtered[[groupVariable]] <- paste("g",dataset_filtered[[groupVariable]],sep="_")
+                dataset_filtered[[groupVariable]] <- ifelse(
+                    is.na(dataset_filtered[[groupVariable]]),
+                    NA_character_,
+                    paste("g", dataset_filtered[[groupVariable]], sep = "_")
+                )
             }
         }
 
         print(paste("==> Selected Columns 4: ", length(settings$selectedColumns), " Dataset columns:",ncol(dataset_filtered)))
-        if(!is.null(settings$preProcessDataset) && length(settings$preProcessDataset) > 0){
+        if(!is.null(settings$preProcessDataset) && is.character(settings$preProcessDataset) && length(settings$preProcessDataset) > 0){
             ## Preprocess data except grouping variables
-
-            # if(settings$categoricalVariables == TRUE){
-            #     ## settings$preProcessDataset <- c("medianImpute")
-            # }
             print(paste0("=====> Preprocessing dataset: ", paste(settings$preProcessDataset, collapse = ", ")))
 
             ## Preprocess resample data
@@ -318,7 +349,7 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         }
 
         print(paste("==> Selected Columns 5: ", length(settings$selectedColumns), " Dataset columns: ",ncol(dataset_filtered), " Dataset rows: ", nrow(dataset_filtered)))
-        if(settings$removeNA == TRUE){
+        if(isTRUE(settings$removeNA)){
             print(paste0("=====> Removing NA Values"))
             dataset_filtered <- na.omit(dataset_filtered)
         }
@@ -330,59 +361,84 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         }
 
         input_data <- dataset_filtered
-        if(!is.null(settings$groupingVariables)){
-            input_data <- input_data[ , -which(names(input_data) %in% settings$groupingVariables)]
+        if(!is.null(settings$groupingVariables) && length(settings$groupingVariables) > 0L){
+            grp_idx <- which(names(input_data) %in% settings$groupingVariables)
+            if (length(grp_idx) > 0L) {
+                input_data <- input_data[, -grp_idx, drop = FALSE]
+            }
         }
-        ## Data without grouping variables
-        names(dataset_filtered) <- plyr::mapvalues(names(dataset_filtered), from=fileHeader$remapped, to=fileHeader$original)
+        ## Data with grouping variables mapped to original names
+        names(dataset_filtered) <- plyr::mapvalues(names(dataset_filtered), from = fileHeader$remapped, to = fileHeader$original, warn_missing = FALSE)
         
-        ## Data without grouping variables
-        names(input_data) <- plyr::mapvalues(names(input_data), from=fileHeader$remapped, to=fileHeader$original)  
+        ## Data without grouping variables mapped to original names
+        names(input_data) <- plyr::mapvalues(names(input_data), from = fileHeader$remapped, to = fileHeader$original, warn_missing = FALSE)
 
         ## START PCA
         print(paste("==> Selected Columns 7: ", length(settings$selectedColumns), " PCA Dataset columns:",ncol(input_data), " Dataset rows: ", nrow(dataset_filtered)))
 
-        # FactoMineR
-        scale.unit <- TRUE
-        if(!is.null(settings$preProcessDataset) && length(settings$preProcessDataset) > 0){
-            scale.unit <- FALSE
-        }
+        # Only disable FactoMineR unit scaling when the user actually scaled/range-normalized columns
+        scale.unit <- !(is.character(settings$preProcessDataset) && any(c("scale", "range") %in% settings$preProcessDataset))
         
         print(paste("==> Using METHOD: ", settings$analysis_method))
 
-        res.info$input_dataset_example <- convertToString(str(input_data))
+        if (settings$analysis_method != "MCA") {
+            # Keep strictly numeric columns and drop zero-variance columns before PCA & cor()
+            num_mask <- vapply(input_data, is.numeric, logical(1))
+            input_data <- input_data[, num_mask, drop = FALSE]
+            if (ncol(input_data) > 0L) {
+                non_zv <- vapply(input_data, function(col) {
+                    vx <- stats::var(col, na.rm = TRUE)
+                    is.finite(vx) && vx > 0
+                }, logical(1))
+                input_data <- input_data[, non_zv, drop = FALSE]
+            }
+            if (ncol(input_data) < 2L) {
+                print("==> Not enough non-constant numeric columns to proceed with PCA analysis")
+                return(list(success = FALSE, message = FALSE, details = FALSE))
+            }
+        } else if (ncol(input_data) < 2L) {
+            print("==> Not enough columns to proceed with MCA analysis")
+            return(list(success = FALSE, message = FALSE, details = FALSE))
+        }
 
-        ## input_data <- castAllStringsToNA(input_data)
-        ## write.csv(input_data, file = "/tmp/input_data.csv", row.names = FALSE)
+        res.info$input_dataset_example <- convertToString(str(input_data))
+        ncp_safe <- max(2L, min(10L, ncol(input_data), nrow(input_data) - 1L))
 
         if(settings$analysis_method == "PCA"){
-            analysis_results <- PCA(input_data, scale.unit = scale.unit, ncp = 10, graph = FALSE)
+            analysis_results <- PCA(input_data, scale.unit = scale.unit, ncp = ncp_safe, graph = FALSE)
         }else if(settings$analysis_method == "MCA"){
             ## Convert to factors
             col_names <- names(input_data)
-            input_data[,col_names] <- lapply(input_data[,col_names] , factor)
+            input_data[, col_names] <- lapply(input_data[, col_names, drop = FALSE], factor)
 
-            analysis_results <- MCA(input_data, ncp = 10, graph = FALSE)
+            analysis_results <- MCA(input_data, ncp = ncp_safe, graph = FALSE)
         }else{
-            analysis_results <- PCA(input_data, scale.unit = scale.unit, ncp = 10, graph = FALSE)
+            settings$analysis_method <- "PCA"
+            analysis_results <- PCA(input_data, scale.unit = scale.unit, ncp = ncp_safe, graph = FALSE)
         }
         print(paste("==> analysis completed"))
 
         res.info$pca <- convertToString(summary(analysis_results))
 
         ## Strictly numeric dataframe for kmo and cor methods
-        input_data_numeric <- input_data[,sapply(input_data, is.numeric)]
+        input_data_numeric <- input_data[, vapply(input_data, is.numeric, logical(1)), drop = FALSE]
 
-        if(ncol(input_data_numeric) < settings$kmo_bartlett_limit){
+        if(ncol(input_data_numeric) >= 2L && ncol(input_data_numeric) < settings$kmo_bartlett_limit){
 
-            columns_with_na <- names(which(colSums(is.na(input_data_numeric))>0))
+            columns_with_na <- names(which(colSums(is.na(input_data_numeric)) > 0))
 
             if(length(columns_with_na) == 0 && settings$analysis_method == "PCA"){
                 print("=====> Calculating KMO and bartlett")
                 data_correlation <- cor(input_data_numeric)
                 
-                res.info$kmo <- convertToString(kmo_test(data_correlation))
-                res.info$bartlett <- convertToString(psych::cortest.bartlett(data_correlation, n = nrow(input_data_numeric)))
+                res.info$kmo <- tryCatch(
+                    convertToString(kmo_test(data_correlation)),
+                    error = function(e) convertToString(paste0("KMO test could not be computed: ", conditionMessage(e)))
+                )
+                res.info$bartlett <- tryCatch(
+                    convertToString(psych::cortest.bartlett(data_correlation, n = nrow(input_data_numeric))),
+                    error = function(e) convertToString(paste0("Bartlett test could not be computed: ", conditionMessage(e)))
+                )
             }else{
                 if(length(columns_with_na) > 0){
                     info_msg <- paste0("=====> Skipping calculation of KMO and bartlett, because of NA values in following columns: ",paste(columns_with_na, collapse = ", "))
@@ -394,7 +450,11 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
                 print(info_msg)
             }
         }else{
-            info_msg <- paste0("=====> Skipping calculation of KMO and bartlett, more than ",settings$kmo_bartlett_limit," columns detected: ", ncol(input_data_numeric))
+            info_msg <- if (ncol(input_data_numeric) < 2L) {
+                "=====> Skipping calculation of KMO and bartlett, fewer than 2 numeric columns detected."
+            } else {
+                paste0("=====> Skipping calculation of KMO and bartlett, more than ", settings$kmo_bartlett_limit, " columns detected: ", ncol(input_data_numeric))
+            }
 
             res.info$kmo <-  convertToString(info_msg)
             res.info$bartlett <-  convertToString(info_msg)
@@ -411,19 +471,49 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
 
         print("=====> INFO: Eigenvalues DONE")
 
-        # Dimension description
+        # Dimension description & resolved PC axes (supports settings$axes, pcX/pcY, pcaComponentsDisplayX/Y)
         print("=====> INFO: Dimension description START")
-        res.desc <- dimdesc(analysis_results, axes = c(1,2), proba = 0.05)
+        n_dims_avail <- if (!is.null(analysis_results$ind$coord)) ncol(analysis_results$ind$coord) else 1L
+        parse_pc_idx <- function(val, fallback) {
+            if (is.null(val) || length(val) == 0L) return(fallback)
+            num <- suppressWarnings(as.integer(gsub("[^0-9]", "", as.character(val)[1])))
+            if (is.na(num) || num < 1L) fallback else num
+        }
+        if (!is.null(settings$axes) && length(settings$axes) >= 2L) {
+            pc_x <- parse_pc_idx(settings$axes[1], 1L)
+            pc_y <- parse_pc_idx(settings$axes[2], min(2L, n_dims_avail))
+        } else {
+            raw_x <- if (!is.null(settings$pcX) && length(settings$pcX) > 0L) settings$pcX else settings$pcaComponentsDisplayX
+            raw_y <- if (!is.null(settings$pcY) && length(settings$pcY) > 0L) settings$pcY else settings$pcaComponentsDisplayY
+            pc_x <- parse_pc_idx(raw_x, 1L)
+            pc_y <- parse_pc_idx(raw_y, min(2L, n_dims_avail))
+        }
+        pc_x <- max(1L, min(n_dims_avail, pc_x))
+        pc_y <- max(1L, min(n_dims_avail, pc_y))
+        if (pc_x == pc_y && n_dims_avail >= 2L) {
+            pc_y <- if (pc_x == 1L) 2L else 1L
+        }
+        settings$axes <- c(pc_x, pc_y)
+
+        res.desc <- tryCatch(
+            dimdesc(analysis_results, axes = sort(unique(c(seq_len(min(2L, n_dims_avail)), settings$axes))), proba = 0.05),
+            error = function(e) {
+                cat("=====> WARNING: dimdesc failed:", conditionMessage(e), "\n")
+                NULL
+            }
+        )
         print("=====> INFO: Dimension description DONE")
 
         if(settings$analysis_method == "PCA"){
-            # Description of dimension
-            res.info$desc_dim_1 <- convertToString(round_df(res.desc$Dim.1$quanti, 4))
-            res.info$desc_dim_2 <- convertToString(round_df(res.desc$Dim.2$quanti, 4))
+            d1 <- if (!is.null(res.desc) && !is.null(res.desc$Dim.1$quanti)) round_df(res.desc$Dim.1$quanti, 4) else "No significant correlations on Dim.1 (p < 0.05)"
+            d2 <- if (!is.null(res.desc) && !is.null(res.desc$Dim.2$quanti)) round_df(res.desc$Dim.2$quanti, 4) else "No significant correlations on Dim.2 (p < 0.05)"
+            res.info$desc_dim_1 <- convertToString(d1)
+            res.info$desc_dim_2 <- convertToString(d2)
         }else if(settings$analysis_method == "MCA"){
-            # Description of dimension
-            res.info$desc_dim_1 <- convertToString(res.desc$Dim.1$quanti)
-            res.info$desc_dim_2 <- convertToString(res.desc$Dim.2$quanti)
+            d1 <- if (!is.null(res.desc) && !is.null(res.desc$Dim.1$quali)) res.desc$Dim.1$quali else if (!is.null(res.desc) && !is.null(res.desc$Dim.1$category)) res.desc$Dim.1$category else "No significant associations on Dim.1 (p < 0.05)"
+            d2 <- if (!is.null(res.desc) && !is.null(res.desc$Dim.2$quali)) res.desc$Dim.2$quali else if (!is.null(res.desc) && !is.null(res.desc$Dim.2$category)) res.desc$Dim.2$category else "No significant associations on Dim.2 (p < 0.05)"
+            res.info$desc_dim_1 <- convertToString(d1)
+            res.info$desc_dim_2 <- convertToString(d2)
         }
 
         # Visualize the eigenvalues
@@ -453,24 +543,30 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         res.data$plot_var_cos2_correlation_png = convertSVGtoPNG(tmp_path)
         print("=====> INFO: Visualize individuals and variables DONE")
 
-        # Classify the variables into 3 groups using the kmeans clustering algorithm. 
+        # Classify the variables into up to 3 groups using kmeans (bounded by unique variable coordinates)
         set.seed(1337)
         print("=====> INFO: kmeans START")
-        res.km <- kmeans(var$coord, centers = 3, nstart = 256)
+        n_unique_var <- nrow(unique(var$coord))
+        if (n_unique_var >= 2L) {
+            res.km <- kmeans(var$coord, centers = min(3L, n_unique_var), nstart = 25)
+            grp <- as.factor(res.km$cluster)
+        } else {
+            res.km <- NULL
+            grp <- factor(rep("1", nrow(var$coord)))
+        }
         print("=====> INFO: kmeans END")
-        grp <- as.factor(res.km$cluster)
 
         tmp_path <- plots_fviz_ind_vars(analysis_results, grp, "var", settings, plot_unique_hash[["plot_var_cos2_correlation_cluster"]], dataset_filtered, fileHeader, TRUE)
 
         res.data$plot_var_cos2_correlation_cluster = optimizeSVGFile(tmp_path)
         res.data$plot_var_cos2_correlation_cluster_png = convertSVGtoPNG(tmp_path)
 
-        # Visualize the cos2 of variables on all the dimensions using the corrplot package
-        tmp_path <- plots_corrplot(var$cos2, settings, plot_unique_hash[["plot_var_cos2_corrplot"]])
+        # Visualize the cos2 of variables on all the dimensions using the corrplot package (cap wide matrices cleanly)
+        tmp_path <- plots_corrplot(var$cos2, settings, plot_unique_hash[["plot_var_cos2_corrplot"]], max_rows = 50L)
         res.data$plot_var_cos2_corrplot = optimizeSVGFile(tmp_path)
         res.data$plot_var_cos2_corrplot_png = convertSVGtoPNG(tmp_path)
         #  bar plot of variables cos2 
-        tmp_path <- plots_fviz_cos2(analysis_results, "var", settings, plot_unique_hash[["plot_var_bar_plot"]])
+        tmp_path <- plots_fviz_cos2(analysis_results, "var", settings, plot_unique_hash[["plot_var_bar_plot"]], axes = settings$axes)
         res.data$plot_var_bar_plot = optimizeSVGFile(tmp_path)
         res.data$plot_var_bar_plot_png = convertSVGtoPNG(tmp_path)
 
@@ -479,11 +575,11 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         res.data$plot_var_contrib_correlation = optimizeSVGFile(tmp_path)
         res.data$plot_var_contrib_correlation_png = convertSVGtoPNG(tmp_path)
         # Highlight the most contributing variables for each dimension:
-        tmp_path <- plots_corrplot(var$contrib, settings, plot_unique_hash[["plot_var_contrib_corrplot"]])
+        tmp_path <- plots_corrplot(var$contrib, settings, plot_unique_hash[["plot_var_contrib_corrplot"]], max_rows = 50L)
         res.data$plot_var_contrib_corrplot = optimizeSVGFile(tmp_path)
         res.data$plot_var_contrib_corrplot_png = convertSVGtoPNG(tmp_path)
         # Draw a bar plot of variable contributions
-        tmp_path <- plots_fviz_contrib(analysis_results, "var", 1:2, 10, settings, plot_unique_hash[["plot_var_contrib_bar_plot"]])
+        tmp_path <- plots_fviz_contrib(analysis_results, "var", settings$axes, 10, settings, plot_unique_hash[["plot_var_contrib_bar_plot"]])
         res.data$plot_var_contrib_bar_plot = optimizeSVGFile(tmp_path)
         res.data$plot_var_contrib_bar_plot_png = convertSVGtoPNG(tmp_path)
 
@@ -523,24 +619,24 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
 
         print("=====> INFO: Generating images for PCA")
 
-        # Quality of representation
-        tmp_path <- plots_corrplot(ind$cos2, settings, plot_unique_hash[["plot_ind_cos2_corrplot"]])
+        # Quality of representation (top 30 individuals when nrow > 30)
+        tmp_path <- plots_corrplot(ind$cos2, settings, plot_unique_hash[["plot_ind_cos2_corrplot"]], max_rows = 30L)
         res.data$plot_ind_cos2_corrplot = optimizeSVGFile(tmp_path)
         res.data$plot_ind_cos2_corrplot_png = convertSVGtoPNG(tmp_path)
-        #  bar plot of variables cos2 
-        tmp_path <- plots_fviz_cos2(analysis_results, "ind", settings, plot_unique_hash[["plot_ind_bar_plot"]])
+        # bar plot of individuals cos2 (top 30 when nrow > 30)
+        tmp_path <- plots_fviz_cos2(analysis_results, "ind", settings, plot_unique_hash[["plot_ind_bar_plot"]], axes = settings$axes, top = 30L)
         res.data$plot_ind_bar_plot = optimizeSVGFile(tmp_path)
         res.data$plot_ind_bar_plot_png = convertSVGtoPNG(tmp_path)
-        # The most important (or, contributing) variables highlighted on the correlation plot
+        # The most important (or, contributing) individuals highlighted on the factor map
         tmp_path <- plots_fviz_ind_vars(analysis_results, "contrib", "ind", settings, plot_unique_hash[["plot_ind_contrib_correlation"]], dataset_filtered, fileHeader)
         res.data$plot_ind_contrib_correlation = optimizeSVGFile(tmp_path)
         res.data$plot_ind_contrib_correlation_png = convertSVGtoPNG(tmp_path)
-        # Contributions of individuals to PCs
-        tmp_path <- plots_corrplot(ind$contrib, settings, plot_unique_hash[["plot_ind_contrib_corrplot"]])
+        # Contributions of individuals to PCs (top 30 individuals when nrow > 30)
+        tmp_path <- plots_corrplot(ind$contrib, settings, plot_unique_hash[["plot_ind_contrib_corrplot"]], max_rows = 30L)
         res.data$plot_ind_contrib_corrplot = optimizeSVGFile(tmp_path)
         res.data$plot_ind_contrib_corrplot_png = convertSVGtoPNG(tmp_path)
-        # Contributions of individuals to PC1 and PC2
-        tmp_path <- plots_fviz_contrib(analysis_results, "ind", 1:2, 10, settings, plot_unique_hash[["plot_ind_contrib_bar_plot"]])
+        # Contributions of individuals to selected PCs
+        tmp_path <- plots_fviz_contrib(analysis_results, "ind", settings$axes, 10, settings, plot_unique_hash[["plot_ind_contrib_bar_plot"]])
         res.data$plot_ind_contrib_bar_plot = optimizeSVGFile(tmp_path)
         res.data$plot_ind_contrib_bar_plot_png = convertSVGtoPNG(tmp_path)
 
@@ -563,6 +659,14 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         saveCachedList(tmp_path, input_data, type = "csv")
         res.data$saveDatasetHash = substr(basename(tmp_path), 1, nchar(basename(tmp_path))-4)
 
-        return (list(success = TRUE, message = res.data, details = res.info))
+        # Omit large unused var/ind raw matrices from JSON response (retained inside exported .Rdata)
+        res.info.response <- res.info
+        res.info.response$var <- NULL
+        res.info.response$ind <- NULL
+
+        final_response <- list(success = TRUE, message = res.data, details = res.info.response)
+        tryCatch(saveRDS(final_response, resp_cache_path), error = function(e) NULL)
+
+        return(final_response)
     }
 )

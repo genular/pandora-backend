@@ -602,7 +602,39 @@ $app->get('/backend/system/update', function (Request $request, Response $respon
 
 $app->get('/backend/system/live-logs', function (Request $request, Response $response, array $args) {
     $offsets = $request->getQueryParam('offset', []);
+    if (!is_array($offsets)) {
+        $offsets = [];
+    }
+    $logTypeParam = $request->getQueryParam('logType', null);
     $maxLinesPerLog = 500;  // Limit lines per log to prevent oversized responses
+
+    $normalizeLogKey = function ($name) {
+        $normalized = strtolower(trim((string)$name));
+        $normalized = preg_replace('/[^a-z0-9]+/', '-', $normalized);
+        return trim($normalized, '-');
+    };
+
+    // Build normalized lookup so both raw ("API Backend", "SIMON") and lowercase/hyphenated ("api-backend", "simon") keys resolve
+    $normalizedOffsets = [];
+    foreach ($offsets as $offsetKey => $offsetVal) {
+        $normalizedOffsets[$normalizeLogKey($offsetKey)] = max(0, (int)$offsetVal);
+    }
+
+    // Optional logType filter to skip reading unrelated log files
+    $requestedLogTypes = null;
+    if ($logTypeParam !== null && $logTypeParam !== '') {
+        $rawTypes = is_array($logTypeParam) ? $logTypeParam : explode(',', (string)$logTypeParam);
+        $filteredTypes = [];
+        foreach ($rawTypes as $rawType) {
+            $normType = $normalizeLogKey($rawType);
+            if ($normType !== '') {
+                $filteredTypes[$normType] = true;
+            }
+        }
+        if (!empty($filteredTypes)) {
+            $requestedLogTypes = $filteredTypes;
+        }
+    }
 
     // Define log sources with file paths or PM2 commands
     $logFiles = [
@@ -614,10 +646,15 @@ $app->get('/backend/system/live-logs', function (Request $request, Response $res
 
     $logs = [];
     foreach ($logFiles as $key => $filePathOrCommand) {
+        $normKey = $normalizeLogKey($key);
+        if ($requestedLogTypes !== null && !isset($requestedLogTypes[$normKey])) {
+            continue;
+        }
+
         $logContent = [];
 
         // Check if the entry is a pm2 command or a log file path
-        if (strpos($filePathOrCommand, 'pm2 logs') === 0) {
+        if (is_string($filePathOrCommand) && strpos($filePathOrCommand, 'pm2 logs') === 0) {
             $commandOutput = shell_exec("/home/login/.yarn/bin/" . $filePathOrCommand . " 2>&1"); // Specify pm2 path
 
             if ($commandOutput) {
@@ -628,10 +665,36 @@ $app->get('/backend/system/live-logs', function (Request $request, Response $res
             }
         }
         // Otherwise, handle as a regular log file if path is valid
-        elseif (file_exists($filePathOrCommand) && is_readable($filePathOrCommand) && is_file($filePathOrCommand)) {
-            $offset = isset($offsets[$key]) ? (int)$offsets[$key] : 0;
-            $fileContent = file($filePathOrCommand, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
-            $logContent = array_slice($fileContent, $offset, $maxLinesPerLog);  // Limit lines per log
+        elseif (is_string($filePathOrCommand) && file_exists($filePathOrCommand) && is_readable($filePathOrCommand) && is_file($filePathOrCommand)) {
+            if (isset($offsets[$key])) {
+                $offset = max(0, (int)$offsets[$key]);
+            } elseif (isset($offsets[strtolower($key)])) {
+                $offset = max(0, (int)$offsets[strtolower($key)]);
+            } elseif (isset($normalizedOffsets[$normKey])) {
+                $offset = $normalizedOffsets[$normKey];
+            } else {
+                $offset = 0;
+            }
+
+            // Stream line-by-line instead of loading full log files into memory
+            $fh = @fopen($filePathOrCommand, 'rb');
+            if ($fh !== false) {
+                $lineIdx = 0;
+                while (($rawLine = fgets($fh)) !== false) {
+                    $stripped = rtrim($rawLine, "\r\n");
+                    if ($stripped === '') {
+                        continue;
+                    }
+                    if ($lineIdx >= $offset) {
+                        $logContent[] = $stripped;
+                        if (count($logContent) >= $maxLinesPerLog) {
+                            break;
+                        }
+                    }
+                    $lineIdx++;
+                }
+                fclose($fh);
+            }
         } else {
             error_log("Warning: Log file or command $filePathOrCommand for $key does not exist or is not readable.");
         }

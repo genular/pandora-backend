@@ -264,8 +264,12 @@ class Helpers {
 	    $originalSizeMB = filesize($file_from) / (1024 * 1024);
 	    $this->logger->addInfo("==> Original file size: " . round($originalSizeMB, 2) . " MB");
 
-	    // Form the command, using pigz or gzip for faster compression
-	    $tar_cmd = $targz . " -cf - -C " . dirname($file_from) . " " . basename($file_from) . " | " . $pigz . " > " . $file_from . ".tar.gz";
+	    // Form the command, using pigz or gzip for faster compression (escape all shell arguments)
+	    $tar_cmd = escapeshellcmd($targz)
+	        . " -cf - -C " . escapeshellarg(dirname($file_from))
+	        . " " . escapeshellarg(basename($file_from))
+	        . " | " . escapeshellcmd($pigz)
+	        . " > " . escapeshellarg($file_from . ".tar.gz");
 	    exec($tar_cmd);
 
 	    // Log the compressed file size in MB
@@ -440,18 +444,12 @@ class Helpers {
 	            }
 	            $this->logger->addInfo("==> Header replacement completed successfully.");
 
-	            // Run Pandas command to get unique counts
+	            // Run Pandas command to get unique counts (pass path safely via environment variable)
 	            try {
 	                $this->logger->addInfo("==> Executing Pandas command for unique counts.");
-	                $pandas_command = <<<EOFC
-eval "$(conda shell.bash hook)"
-pn_cmd=`cat <<EOF
-import pandas as pd
-df = pd.read_csv('{$filePath}')
-print(df.nunique().to_json())
-EOF`
-python -c "\$pn_cmd"
-EOFC;
+	                $escapedPath = escapeshellarg($filePath);
+	                $pyScript = escapeshellarg("import os, pandas as pd; df = pd.read_csv(os.environ['PANDORA_CSV_PATH'], low_memory=False); print(df.nunique().to_json())");
+	                $pandas_command = "eval \"\$(conda shell.bash hook)\" && PANDORA_CSV_PATH={$escapedPath} python -c {$pyScript}";
 
 	                $pandas_output = shell_exec($pandas_command);
 	                if ($pandas_output === null) {

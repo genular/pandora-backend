@@ -163,6 +163,9 @@ class Models {
 	 * @return [type]          [description]
 	 */
 	public function getDatasetResamplesModels($drid, $user_id, $whereArray = []) {
+		if (!is_array($drid) || count($drid) === 0) {
+			return [];
+		}
 		$drids = join(',', array_map('intval', $drid));
 
 		$whereClause = join('AND ', $whereArray);

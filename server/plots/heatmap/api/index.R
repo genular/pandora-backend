@@ -77,19 +77,26 @@ pandora$handle$plots$heatmap$renderPlot <- expression(
         plotUniqueHash <-  digest::digest(plotUniqueHash, algo="md5", serialize=F)
 
         tmp_dir <- tempdir(check = TRUE)
-        cachedFile <- list.files(tmp_dir, full.names = TRUE, pattern=paste0(plotUniqueHash, ".*\\.svg"))
-        ## Check if some files where found in tmpdir that match our unique hash
-        if(identical(cachedFile, character(0)) == FALSE){
-            if(file.exists(cachedFile)){
-                results$status <- TRUE
-                results$image = as.character(RCurl::base64Encode(readBin(cachedFile, "raw", n = file.info(cachedFile)$size), "txt"))
-                return(list(status = results$status, image = results$image))
-            }
+        cachedFiles <- list.files(tmp_dir, full.names = TRUE, pattern = paste0("^", plotUniqueHash, ".*\\.svg$"))
+        ## Check if some files were found in tmpdir that match our unique hash
+        if (length(cachedFiles) > 0L && file.exists(cachedFiles[1])) {
+            cachedFile <- cachedFiles[1]
+            results$status <- TRUE
+            results$image <- as.character(RCurl::base64Encode(readBin(cachedFile, "raw", n = file.info(cachedFile)$size), "txt"))
+            return(list(status = results$status, image = results$image))
         }
 
         ## 1st - Get JOB and his Info from database
         resampleDetails <- db.apps.getFeatureSetData(resampleID)
-        ## save(resampleDetails, file = "/tmp/testing.rds")
+        if (is.null(resampleDetails) || length(resampleDetails) == 0L) {
+            return(list(status = FALSE, image = NULL))
+        }
+        if (!is.null(resampleDetails[[1]]$resampleChildID)) {
+            childDetails <- db.apps.getFeatureSetData(resampleDetails[[1]]$resampleChildID)
+            if (!is.null(childDetails) && length(childDetails) > 0L) {
+                resampleDetails <- childDetails
+            }
+        }
 
         if(length(settings$selectedColumns) == 0) {
             settings$selectedColumns <- tail(resampleDetails[[1]]$outcome$remapped, 2)
@@ -99,33 +106,68 @@ pandora$handle$plots$heatmap$renderPlot <- expression(
         }
 
         resamplePath <- downloadDataset(resampleDetails[[1]]$remotePathMain)
+        if (isFALSE(resamplePath) || is.na(resamplePath)) {
+            return(list(status = FALSE, image = NULL))
+        }
         
         data <- loadDataFromFileSystem(resamplePath)
 
+        ## Build fileHeader data.frame from resampleDetails[[1]] (outcome may be a list rather than data.frame)
+        header_parts <- list()
+        for (slot_nm in c("features", "outcome", "classes")) {
+            part <- resampleDetails[[1]][[slot_nm]]
+            if (is.data.frame(part) && all(c("remapped", "original") %in% names(part)) && nrow(part) > 0L) {
+                header_parts[[slot_nm]] <- data.frame(
+                    remapped = as.character(part$remapped),
+                    original = as.character(part$original),
+                    stringsAsFactors = FALSE
+                )
+            } else if (is.list(part) && !is.null(part$remapped) && !is.null(part$original) && length(part$remapped) > 0L) {
+                header_parts[[slot_nm]] <- data.frame(
+                    remapped = as.character(part$remapped),
+                    original = as.character(part$original),
+                    stringsAsFactors = FALSE
+                )
+            }
+        }
+        fileHeader <- if (length(header_parts) > 0L) {
+            fh <- do.call(rbind, header_parts)
+            fh[!duplicated(fh$remapped), , drop = FALSE]
+        } else {
+            NULL
+        }
+
         ## Remove all other than necessary selectedColumns
-        data <- data[, names(data) %in% c(settings$selectedRows, settings$selectedColumns)]
+        data <- data[, names(data) %in% c(settings$selectedRows, settings$selectedColumns), drop = FALSE]
 
-        input_args <- c(list(data=data, 
-                            resampleDetails=resampleDetails,
-                            selectedColumns=settings$selectedColumns,
-                            selectedRows=settings$selectedRows,
-                            removeNA=settings$removeNA,
-                            scale=settings$scale,
-                            displayNumbers=settings$displayNumbers,
-                            displayLegend=settings$displayLegend,
-                            displayColnames=settings$displayColnames,
-                            displayRownames=settings$displayRownames,
-                            plotWidth=settings$plotWidth,
-                            plotRatio=settings$plotRatio,
-                            clustDistance=settings$clustDistance,
-                            clustLinkage=settings$clustLinkage,
-                            clustOrdering=settings$clustOrdering,
-                            fontSizeGeneral=settings$fontSizeGeneral,
-                            fontSizeRow=settings$fontSizeRow,
-                            fontSizeCol=settings$fontSizeCol,
-                            fontSizeNumbers=settings$fontSizeNumbers))
+        input_args <- list(
+            data = data,
+            fileHeader = fileHeader,
+            selectedColumns = settings$selectedColumns,
+            selectedRows = settings$selectedRows,
+            removeNA = settings$removeNA,
+            scale = settings$scale,
+            displayNumbers = settings$displayNumbers,
+            displayLegend = settings$displayLegend,
+            displayColnames = settings$displayColnames,
+            displayRownames = settings$displayRownames,
+            plotWidth = settings$plotWidth,
+            plotRatio = settings$plotRatio,
+            clustDistance = settings$clustDistance,
+            clustLinkage = settings$clustLinkage,
+            clustOrdering = settings$clustOrdering,
+            fontSizeGeneral = settings$fontSizeGeneral,
+            fontSizeRow = settings$fontSizeRow,
+            fontSizeCol = settings$fontSizeCol,
+            fontSizeNumbers = settings$fontSizeNumbers
+        )
 
-        process.execution <- tryCatch( garbage <- R.utils::captureOutput(results$data <- R.utils::withTimeout(do.call(plot.heatmap, input_args), timeout=300, onTimeout = "error") ), error = function(e){ return(e) } )
+        process.execution <- tryCatch(
+            garbage <- R.utils::captureOutput(
+                results$data <- R.utils::withTimeout(do.call(plot.heatmap, input_args), elapsed = 300, cpu = Inf, onTimeout = "error")
+            ),
+            error = function(e) { return(e) }
+        )
         if(!inherits(process.execution, "error") && !inherits(results$data, 'try-error') && !is.null(results$data)){
             results$status <- TRUE
         }else{
@@ -134,21 +176,33 @@ pandora$handle$plots$heatmap$renderPlot <- expression(
                 process.execution$message <- message
             }
             results$data <- process.execution$message
+            cat("===> ERROR (heatmap/render-plot): ", as.character(results$data), "\n")
         }
 
-        if(results$status == TRUE){
+        if(isTRUE(results$status)){
+            raw_w_cm <- suppressWarnings(as.numeric(settings$plotWidth))
+            if (length(raw_w_cm) != 1L || is.na(raw_w_cm) || !is.finite(raw_w_cm) || raw_w_cm <= 0) raw_w_cm <- 20
+            raw_ratio <- suppressWarnings(as.numeric(settings$plotRatio))
+            if (length(raw_ratio) != 1L || is.na(raw_ratio) || !is.finite(raw_ratio) || raw_ratio <= 0) raw_ratio <- 0.8
+            raw_ratio <- min(2.0, max(0.4, raw_ratio))
+
+            svg_width <- min(16, max(8, raw_w_cm / 2.54))
+            svg_height <- min(16, max(6, svg_width * raw_ratio))
+
             tmp_path <- tempfile(pattern = plotUniqueHash, tmpdir = tempdir(), fileext = ".svg")
-            svg(tmp_path, width = 8, height = 8, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-            print(results$data)
-            dev.off()        
+            svg(tmp_path, width = svg_width, height = svg_height, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+            on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+            grid::grid.newpage()
+            grid::pushViewport(grid::viewport(width = 0.96, height = 0.96))
+            grid::grid.draw(results$data$gtable)
+            grid::popViewport()
+            grDevices::dev.off()
 
-            ## Optimize SVG using svgo package
-            system(paste0(which_cmd("svgo")," ",tmp_path," -o ",tmp_path), intern = TRUE, ignore.stdout = TRUE, ignore.stderr = TRUE, wait = TRUE)
-
-            results$image = as.character(RCurl::base64Encode(readBin(tmp_path, "raw", n = file.info(tmp_path)$size), "txt"))
+            results$image <- optimizeSVGFile(tmp_path)
+            if (isFALSE(results$image)) results$status <- FALSE
         }
 
-       return(list(status = results$status, image = results$image))
+        return(list(status = results$status, image = results$image))
     }
 )
 

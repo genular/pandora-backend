@@ -212,9 +212,9 @@ CREATE TABLE `models_variables` (
   `mid` int(11) DEFAULT NULL COMMENT 'Model Details ID',
   `feature_name` varchar(255) DEFAULT NULL COMMENT 'Name of analized Feature as in CSV',
   `drm_id` int(11) DEFAULT NULL,
-  `score_perc` tinyint(6) DEFAULT NULL COMMENT 'Inpact Score of feature on this model in percentage',
+  `score_perc` float DEFAULT NULL COMMENT 'Inpact Score of feature on this model in percentage',
   `score_no` float DEFAULT NULL COMMENT 'Inpact Score of feature on this model in internal model metrix',
-  `rank` tinyint(6) DEFAULT NULL COMMENT 'Inpact Score of feature on this model in numbers',
+  `rank` int(11) DEFAULT NULL COMMENT 'Inpact Score of feature on this model in numbers',
   `created` datetime DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci COMMENT='Variable Importance Scores for processed models';
 

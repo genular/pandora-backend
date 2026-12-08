@@ -73,21 +73,36 @@ class System {
 	 * @return [type] [description]
 	 */
 	public function getServerLoadInfo() {
+		static $cachedCpuCount = null;
 
-		$operating_system = PHP_OS_FAMILY;
-		$cpuload = 0;
-		$cpu_count = 0;
+		$load1m = 0.0;
 
-		// Linux CPU
+		// Linux CPU (1-minute load average as float; avoids sub-1.0 truncation to 0)
 		$load = sys_getloadavg();
-		if(isset($load[0])){
-			$cpuload = (int)$load[0];
+		if (is_array($load) && isset($load[0])) {
+			$load1m = (float)$load[0];
 		}
-		$cpu_count = (int)shell_exec('nproc');
-		
-		if($cpu_count > 0){
-			$cpuload = round(($cpuload / $cpu_count) * 100, 2);
+
+		if ($cachedCpuCount === null) {
+			$cpuCount = 0;
+			if (is_readable('/proc/cpuinfo')) {
+				$cpuinfo = @file_get_contents('/proc/cpuinfo');
+				if ($cpuinfo !== false) {
+					$matches = preg_match_all('/^processor\s*:/m', $cpuinfo);
+					if ($matches !== false && $matches > 0) {
+						$cpuCount = (int)$matches;
+					}
+				}
+			}
+			if ($cpuCount < 1) {
+				$cpuCount = (int)@shell_exec('nproc');
+			}
+			$cachedCpuCount = max(1, $cpuCount);
 		}
+
+		$cpuCount = $cachedCpuCount;
+		$loadPct = round(($load1m / $cpuCount) * 100, 2);
+		$cpuload = min(100, max(0, $loadPct));
 
 		$isSystemUpdate = false;
 
@@ -99,8 +114,11 @@ class System {
 	    }
 
 		return [
-			"cpu" => $cpuload, 
-			"system_update" => $isSystemUpdate, 
+			"cpu" => $cpuload,
+			"load_pct" => $loadPct,
+			"load_1m" => round($load1m, 2),
+			"cpu_count" => $cpuCount,
+			"system_update" => $isSystemUpdate,
 		];
 	}
 
@@ -140,7 +158,7 @@ class System {
 	 * @return [type] [description]
 	 */
 	private function initModelPerformanceVariables() {
-		$this->database->insert("models_performance_variables", [
+		$defaults = [
 			["value" => "Accuracy"],
 			["value" => "AccuracyLower"],
 			["value" => "AccuracyNull"],
@@ -190,7 +208,15 @@ class System {
 			["value" => "TrainlogLoss"],
 			["value" => "TrainprAUC"],
 			["value" => "prAUC"]
-		]);
+		];
+		$existing = $this->database->select("models_performance_variables", "value") ?: [];
+		$existingSet = array_flip($existing);
+		$toInsert = array_values(array_filter($defaults, function ($row) use ($existingSet) {
+			return !isset($existingSet[$row["value"]]);
+		}));
+		if (count($toInsert) > 0) {
+			$this->database->insert("models_performance_variables", $toInsert);
+		}
 	}
 
 	/**
@@ -202,7 +228,12 @@ class System {
 	    $data = [];
 	    $packages = [];
 
-	    $endpoint = $this->Config->get('default.analysis.server.url') . "/analysis/other/available-packages";
+	    $proxyHost = $this->Config->get('default.analysis.server.proxy_host');
+	    $proxyPort = $this->Config->get('default.analysis.server.proxy_port');
+	    $baseUrl = ($proxyHost && $proxyPort)
+	        ? "http://{$proxyHost}:{$proxyPort}"
+	        : $this->Config->get('default.analysis.server.url');
+	    $endpoint = $baseUrl . "/analysis/other/available-packages";
 	    $this->logger->addInfo("==> INFO: PANDORA\System\initModelsPackages fetching packages from: " . $endpoint);
 
 	    $startTime = time(); // Record the start time
@@ -291,8 +322,21 @@ class System {
 					$packages[$package_key] = $package;
 				}
 			}
-			$packages = array_values($packages);
-			$this->database->insert("models_packages", $packages);
+			$existing = $this->database->select("models_packages", "internal_id") ?: [];
+			$existingSet = array_flip($existing);
+			$toInsert = [];
+			foreach ($packages as $pkgKey => $pkgRow) {
+				if (isset($existingSet[$pkgKey])) {
+					$updateRow = $pkgRow;
+					unset($updateRow["internal_id"], $updateRow["time_per_million"], $updateRow["documentation"], $updateRow["created"]);
+					$this->database->update("models_packages", $updateRow, ["internal_id" => $pkgKey]);
+				} else {
+					$toInsert[] = $pkgRow;
+				}
+			}
+			if (count($toInsert) > 0) {
+				$this->database->insert("models_packages", $toInsert);
+			}
 		}
 		return $status;
 	}

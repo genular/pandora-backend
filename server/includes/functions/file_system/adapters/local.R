@@ -46,8 +46,8 @@ uploadFile <- function(user_id, file_from, upload_directory, retry_count = 0){
 
     exists <- checkFileExists(file_to)
     if(exists == TRUE){
-        uniqueID <- as.numeric(format(Sys.time(), "%OS3")) * 1000
-        uniqueIDHash <- digest::digest(filename, algo="crc32", serialize=F)
+        uniqueID <- paste0(format(Sys.time(), "%Y%m%d%H%M%OS6"), "_", sample.int(1e6, 1))
+        uniqueIDHash <- digest::digest(paste0(filename, "_", uniqueID), algo="crc32", serialize=F)
         file_to = paste0("users/",user_id , "/" , upload_directory , "/", uniqueIDHash , "_" , filename)
     }
     
@@ -55,7 +55,7 @@ uploadFile <- function(user_id, file_from, upload_directory, retry_count = 0){
     local_file_basedir <- dirname(local_file_to)
     create_directory(local_file_basedir)
 
-    file.copy(file_from, local_file_to)
+    file.copy(file_from, local_file_to, overwrite = TRUE)
 
     return(file_to)
 }

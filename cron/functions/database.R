@@ -23,23 +23,114 @@ getProcessingEntries <- function(){
     return(queue)
 }
 
+#' @title Execute an INSERT statement and return LAST_INSERT_ID() on the SAME pooled connection
+#' @keywords internal
+dbExecuteGetLastId <- function(query, accept_counts = c(1L)) {
+    conn <- pool::poolCheckout(databasePool)
+    on.exit(pool::poolReturn(conn), add = TRUE)
+    affected <- DBI::dbExecute(conn, query)
+    last_id <- NULL
+    if (affected %in% accept_counts) {
+        res <- DBI::dbGetQuery(conn, "SELECT LAST_INSERT_ID() AS id;")
+        if (nrow(res) > 0 && !is.na(res$id[1]) && as.numeric(res$id[1]) > 0) {
+            last_id <- as.numeric(res$id[1])
+        }
+    }
+    list(affected = affected, last_id = last_id)
+}
+
+#' @title Format a numeric metric value for SQL INSERT (true unquoted NULL for NA/NaN/Inf)
+#' @keywords internal
+formatSqlNumeric <- function(val, quoted = TRUE, digits = 10L) {
+    v <- suppressWarnings(as.numeric(val))
+    fmt <- if (quoted) paste0("'%.", digits, "f'") else paste0("%.", digits, "f")
+    vapply(v, function(x) {
+        if (length(x) != 1 || is.na(x) || is.nan(x) || !is.finite(x)) "NULL" else sprintf(fmt, x)
+    }, character(1))
+}
+
+#' @title Build normalized confusion matrix metric rows (supports BOTH binary named vectors and multi-class matrices)
+#' @keywords internal
+extractConfusionMatrixMetrics <- function(cm) {
+    if (is.null(cm)) return(NULL)
+    overall_metrics <- data.frame(
+        className = rep("0", length(cm$overall)),
+        prefName = names(cm$overall),
+        prefValue = as.numeric(cm$overall),
+        row.names = NULL,
+        stringsAsFactors = FALSE
+    )
+
+    by_class <- cm$byClass
+    class_metrics <- NULL
+    if (is.matrix(by_class)) {
+        # Multi-class (>= 3 classes): rows are "Class: X", cols are metrics
+        df <- as.data.frame(by_class, check.names = FALSE)
+        df$Class <- rownames(df)
+        melted <- reshape2::melt(df, id.vars = "Class", variable.name = "metric", value.name = "prefValue")
+        per_class <- data.frame(
+            className = gsub("^Class: ", "", as.character(melted$Class)),
+            prefName = as.character(melted$metric),
+            prefValue = as.numeric(melted$prefValue),
+            stringsAsFactors = FALSE
+        )
+        # Also include macro-average across classes under drm_id = 0 ("Overall")
+        macro_vals <- colMeans(by_class, na.rm = TRUE)
+        macro_vals[is.nan(macro_vals)] <- NA_real_
+        macro_df <- data.frame(
+            className = rep("0", length(macro_vals)),
+            prefName = names(macro_vals),
+            prefValue = as.numeric(macro_vals),
+            stringsAsFactors = FALSE
+        )
+        class_metrics <- base::rbind(macro_df, per_class)
+    } else if (is.numeric(by_class) && !is.null(names(by_class))) {
+        # Binary (2 classes): named numeric vector for positive class (matches caret::multiClassSummary convention for drm_id = 0)
+        pos_class <- if (!is.null(cm$positive) && length(cm$positive) == 1) as.character(cm$positive) else rownames(cm$table)[1]
+        all_levels <- rownames(cm$table)
+        neg_class <- setdiff(all_levels, pos_class)[1]
+        rows_list <- list(
+            data.frame(className = rep("0", length(by_class)), prefName = names(by_class), prefValue = as.numeric(by_class), stringsAsFactors = FALSE),
+            data.frame(className = rep(pos_class, length(by_class)), prefName = names(by_class), prefValue = as.numeric(by_class), stringsAsFactors = FALSE)
+        )
+        if (!is.null(neg_class) && length(neg_class) == 1 && !is.na(neg_class) && nzchar(neg_class)) {
+            cm_neg <- tryCatch(
+                caret::confusionMatrix(cm$table, positive = neg_class, mode = "everything")$byClass,
+                error = function(e) NULL
+            )
+            if (!is.null(cm_neg) && is.numeric(cm_neg) && !is.null(names(cm_neg))) {
+                rows_list[[length(rows_list) + 1L]] <- data.frame(
+                    className = rep(neg_class, length(cm_neg)),
+                    prefName = names(cm_neg),
+                    prefValue = as.numeric(cm_neg),
+                    stringsAsFactors = FALSE
+                )
+            }
+        }
+        class_metrics <- do.call(base::rbind, rows_list)
+    }
+
+    combined <- if (!is.null(class_metrics)) base::rbind(overall_metrics, class_metrics) else overall_metrics
+    combined$prefName <- gsub(" ", "", as.character(combined$prefName))
+    rownames(combined) <- NULL
+    combined
+}
+
 #' @title getPerformanceVariable
-#' @description 
-#' @param variableValue 
-#' @param performanceVariables 
+#' @description Ensures ALL requested performance variable names exist in models_performance_variables
+#' @param variableValue character vector of metric names
+#' @param performanceVariables data-frame(id, value)
 #' @return data-frame
 getPerformanceVariable <- function(variableValue, performanceVariables){
-    ## details <- performanceVariables[performanceVariables$value %in% variableValue,]
-    details <- performanceVariables %>% filter(value %in% variableValue)
+    requested <- unique(as.character(variableValue))
+    requested <- requested[!is.na(requested) & nzchar(requested)]
+    missing_vars <- setdiff(requested, as.character(performanceVariables$value))
 
-    ## If performance variable is not already known, create a new one
-    if(nrow(details) == 0){
-        cat(paste0("===> WARNING: Creating new performance variables since we cannot find it: ",paste(variableValue, sep = ",", collapse = NULL)," \r\n"))
-
-        for(vv in variableValue) { 
-            pvID <- createPerformanceVariable(vv)
+    if (length(missing_vars) > 0) {
+        cat(paste0("===> WARNING: Creating missing performance variable(s): ", paste(missing_vars, collapse = ", "), " \r\n"))
+        for (vv in missing_vars) {
+            createPerformanceVariable(vv)
         }
-
         performanceVariables <- getAllPerformanceVariables()
     }
 
@@ -49,19 +140,14 @@ getPerformanceVariable <- function(variableValue, performanceVariables){
 #' @title createPerformanceVariable
 #' @description 
 #' @param variableValue 
-#' @return data-frame
+#' @return numeric or NULL
 createPerformanceVariable <- function(variableValue){
-    pvID <- NULL
     sql <- "INSERT IGNORE INTO models_performance_variables (id, value, created) VALUES (NULL, ?variableValue, NOW())
                 ON DUPLICATE KEY UPDATE 
-                value=?variableValue;"
-    query <- sqlInterpolate(databasePool, sql, variableValue=variableValue)
-    results <- dbExecute(databasePool, query)
-    if(results == 1){
-        pvID <- dbGetQuery(databasePool, "SELECT last_insert_id();")[1,1]
-    }
-    
-    return(pvID)
+                id=LAST_INSERT_ID(id), value=?variableValue;"
+    query <- sqlInterpolate(databasePool, sql, variableValue = as.character(variableValue))
+    exec_res <- dbExecuteGetLastId(query, accept_counts = c(0L, 1L, 2L))
+    return(exec_res$last_id)
 }
 
 #' @title getAllPerformanceVariables
@@ -182,64 +268,71 @@ datasetProportions <- function(resampleID, outcomes, classes, data){
         if(is.null(data[[dataSetsType]]) || nrow(data[[dataSetsType]]) < 2){
             next()
         }
-        outcome_and_classes <- outcome_and_classes
+        outcome_and_classes <- unique(outcome_and_classes)
 
         for(classColumn in outcome_and_classes){
+            if (!(classColumn %in% names(data[[dataSetsType]]))) {
+                next()
+            }
 
             class_name = classColumn
             feature_set_type = dataSetsTypeId
 
             valuesOriginal <- data[[dataSetsType]][[classColumn]]
- 
-            data[[dataSetsType]][[classColumn]] = paste('data_', data[[dataSetsType]][[classColumn]], sep='')
-            valuesUnique <- unique(data[[dataSetsType]][[classColumn]])
+            non_na_mask <- !is.na(valuesOriginal) & trimws(as.character(valuesOriginal)) != "" & as.character(valuesOriginal) != "NA"
+            valuesNonNA <- valuesOriginal[non_na_mask]
+            prefixedCol <- ifelse(non_na_mask, paste0("data_", as.character(valuesOriginal)), "data_NA")
+            valuesUnique <- unique(prefixedCol[non_na_mask])
 
+            if (length(valuesUnique) == 0L) {
+                next()
+            }
 
-            table_percentage <- prop.table(table(data[[dataSetsType]][[classColumn]]))
-            table_numbers <- table(data[[dataSetsType]][[classColumn]])
+            table_percentage <- prop.table(table(prefixedCol[non_na_mask]))
+            table_numbers <- table(prefixedCol[non_na_mask])
 
             calculateType = "string"
             isOutcome <- FALSE
-            if(all.is.numeric(valuesOriginal)){
+            if(length(valuesNonNA) > 0L && all.is.numeric(valuesNonNA)){
                 calculateType = "numbers"
+                valuesOriginalNum <- suppressWarnings(as.numeric(as.character(valuesNonNA)))
             }
             if(classColumn %in% outcomes){
                 isOutcome <- TRUE
             }
             ## loop proportion tables and gather values
             for(classValue in valuesUnique){
-                if(classValue == "data_"){
+                if(classValue == "data_" || classValue == "data_NA"){
                     next()
                 }
                 for(measurement_type in calculate_types[[calculateType]]){
-                    #cat(paste0("isOutcome ",isOutcome," calculateType ",calculateType," classColumn ", classColumn, " dataset ", dataSetsType, " value ", classValue, "\n"))
-                    
-                    result <- ""
+                    result <- NULL
                     if(measurement_type == 2){
                         result <- round(table_percentage[[classValue]], 2)
                     }else if(measurement_type == 1){
                         result <- round(table_numbers[[classValue]], 2)
-
                     }else if(measurement_type == 3){ # median
-                        result <- median(valuesOriginal, na.rm = FALSE)
+                        valid_num <- valuesOriginalNum[!is.na(valuesOriginalNum)]
+                        if (length(valid_num) > 0) result <- median(valid_num, na.rm = TRUE)
                     }else if(measurement_type == 4){ # min
-                        result <- min(valuesOriginal)
+                        valid_num <- valuesOriginalNum[!is.na(valuesOriginalNum)]
+                        if (length(valid_num) > 0) result <- min(valid_num, na.rm = TRUE)
                     }else if(measurement_type == 5){ # max
-                        result <- max(valuesOriginal)
-                    }else if(measurement_type == 6){ # unique
+                        valid_num <- valuesOriginalNum[!is.na(valuesOriginalNum)]
+                        if (length(valid_num) > 0) result <- max(valid_num, na.rm = TRUE)
+                    }else if(measurement_type == 6){ # unique (non-NA)
                         result <- length(valuesUnique)
-                    }else if(measurement_type == 7){ # total values for the class
-                        result <- length(valuesOriginal)
+                    }else if(measurement_type == 7){ # total non-NA values for the class
+                        result <- length(valuesNonNA)
                     }
 
-                    if(!is.null(result) || result != ""){
+                    if(!is.null(result) && length(result) == 1 && !is.na(result) && as.character(result) != ""){
                         i <- i + 1
                         ID <- paste0("element_", i)
                         props[[ID]] <- list()
-                       
 
                         if(calculateType == "string"){
-                            props[[ID]]$value <- gsub("data_", "", classValue)
+                            props[[ID]]$value <- sub("^data_", "", classValue)
                         }else{
                             props[[ID]]$value = ""
                         }
@@ -249,12 +342,6 @@ datasetProportions <- function(resampleID, outcomes, classes, data){
                         props[[ID]]$feature_set_type <- feature_set_type
                         props[[ID]]$measurement_type <- measurement_type
                         props[[ID]]$result <- result
-                        
-                        # cat(paste0("1 - class: ", props[[ID]]$class_name, 
-                        #     " dataset: ", props[[ID]]$feature_set_type, 
-                        #     " measurement: ", props[[ID]]$measurement_type, 
-                        #     " value: ", props[[ID]]$value, 
-                        #     " result: ", props[[ID]]$result, "\n"))
                     }
                 } ## measurement_type loop
                 ## Dont calculate global number stats more than once for same data
@@ -266,46 +353,46 @@ datasetProportions <- function(resampleID, outcomes, classes, data){
             if(isOutcome == FALSE && calculateType == "numbers"){
                 ## Loop outcome columns and gather stats
                 for(outcome in outcomes){
-                    valuesUnique <- unique(data[[dataSetsType]][[outcome]])
+                    if (!(outcome %in% names(data[[dataSetsType]]))) {
+                        next()
+                    }
+                    out_col_raw <- data[[dataSetsType]][[outcome]]
+                    out_valid_mask <- !is.na(out_col_raw) & trimws(as.character(out_col_raw)) != "" & as.character(out_col_raw) != "NA"
+                    out_prefixed <- ifelse(out_valid_mask, paste0("data_", as.character(out_col_raw)), "data_NA")
+                    valuesUniqueOut <- unique(out_prefixed[out_valid_mask])
                     ## Loop unique outcome column value
-                    for(classValue in valuesUnique){
-                        if(classValue == "data_"){
+                    for(classValue in valuesUniqueOut){
+                        if(classValue == "data_" || classValue == "data_NA"){
                             next()
                         }
 
-                        valuesOriginal <- data[[dataSetsType]][data[[dataSetsType]][[outcome]] %in% classValue,][[classColumn]]
-                        valuesOriginal <- as.numeric(gsub("data_", "", valuesOriginal))
+                        subset_raw <- data[[dataSetsType]][out_prefixed %in% classValue, , drop = FALSE][[classColumn]]
+                        subset_num <- suppressWarnings(as.numeric(sub("^data_", "", as.character(subset_raw))))
+                        valid_num <- subset_num[!is.na(subset_num)]
 
                         for(measurement_type in calculate_types[[calculateType]]){
-                            #cat(paste0("isOutcome ",isOutcome," calculateType ",calculateType," classColumn ", classColumn, " dataset ", dataSetsType, " value ", classValue, "\n"))
-                            result <- ""
+                            result <- NULL
                             ## calculateType - numbers
-                            if(measurement_type == 3){ # median
-                                result <- median(valuesOriginal, na.rm = FALSE)
-                            }else if(measurement_type == 4){ # min
-                                result <- min(valuesOriginal)
-                            }else if(measurement_type == 5){ # max
-                                result <- max(valuesOriginal)
-                            }else if(measurement_type == 7){ # total values
-                                result <- length(valuesOriginal)
+                            if(measurement_type == 3 && length(valid_num) > 0){ # median
+                                result <- median(valid_num, na.rm = TRUE)
+                            }else if(measurement_type == 4 && length(valid_num) > 0){ # min
+                                result <- min(valid_num, na.rm = TRUE)
+                            }else if(measurement_type == 5 && length(valid_num) > 0){ # max
+                                result <- max(valid_num, na.rm = TRUE)
+                            }else if(measurement_type == 7){ # total non-NA values
+                                result <- length(valid_num)
                             }
          
-                            if(result != ""){
+                            if(!is.null(result) && length(result) == 1 && !is.na(result) && as.character(result) != ""){
                                 i <- i + 1
                                 ID <- paste0("element_", i)
                                 props[[ID]] <- list()
-                                props[[ID]]$value = gsub("data_", "", classValue)
+                                props[[ID]]$value = sub("^data_", "", classValue)
                                 props[[ID]]$class_name <- class_name
                                 props[[ID]]$proportion_class_name <- outcome
                                 props[[ID]]$feature_set_type <- feature_set_type
                                 props[[ID]]$measurement_type <- measurement_type
                                 props[[ID]]$result <- result
-
-                                # cat(paste0("2 - class: ", props[[ID]]$class_name, 
-                                #     " dataset: ", props[[ID]]$feature_set_type, 
-                                #     " measurement: ", props[[ID]]$measurement_type, 
-                                #     " value: ", props[[ID]]$value, 
-                                #     " result: ", props[[ID]]$result, "\n"))
                             }
                         } ## measurement_type loop
                     }
@@ -315,27 +402,22 @@ datasetProportions <- function(resampleID, outcomes, classes, data){
         } ## classColumn for loop
     } ## dataSetsType for loop
 
+    if (length(props) == 0) {
+        return(invisible(0L))
+    }
     props <- as.data.frame(data.table::rbindlist(props))
-    query <- " INSERT IGNORE INTO `dataset_proportions`
-               (
-                      `id`,
-                      `drid`,
-                      `class_name`,
-                      `proportion_class_name`,
-                      `feature_set_type`,
-                      `measurement_type`,
-                      `value`,
-                      `result`,
-                      `created`
-               )
-               VALUES"
-    query <- paste0(query, paste(sprintf("(NULL, '%s', '%s', '%s', '%s', '%s', '%s', '%s', NOW() )", resampleID, 
-        props$class_name, 
-        props$proportion_class_name, 
-        props$feature_set_type, 
-        props$measurement_type, 
-        gsub("'","''", props$value),
-        props$result), collapse = ","))
+    q_cn <- vapply(props$class_name, function(v) as.character(DBI::dbQuoteString(databasePool, as.character(v))), character(1))
+    q_pcn <- vapply(props$proportion_class_name, function(v) as.character(DBI::dbQuoteString(databasePool, as.character(v))), character(1))
+    q_val <- vapply(props$value, function(v) as.character(DBI::dbQuoteString(databasePool, as.character(v))), character(1))
+    q_res <- vapply(props$result, function(v) as.character(DBI::dbQuoteString(databasePool, as.character(v))), character(1))
+    query <- paste0(
+        "INSERT IGNORE INTO `dataset_proportions` ",
+        "(`id`, `drid`, `class_name`, `proportion_class_name`, `feature_set_type`, `measurement_type`, `value`, `result`, `created`) VALUES ",
+        paste(sprintf("(NULL, %d, %s, %s, %d, %d, %s, %s, NOW())",
+                      as.integer(resampleID), q_cn, q_pcn,
+                      as.integer(props$feature_set_type), as.integer(props$measurement_type),
+                      q_val, q_res), collapse = ",")
+    )
     dbExecute(databasePool, query)
 }
 #' @title db.apps.pandora.saveFileInfo
@@ -407,13 +489,12 @@ db.apps.pandora.saveFileInfo <- function(uid, paths){
             mime_type=mime_type,
             file_hash=file_hash
     )
-    results <- dbExecute(databasePool, query)
-    # 0 - ON DUPLICATE KEY
-    if(results == 0 || results == 1){
-        last_id <- dbGetQuery(databasePool, "SELECT last_insert_id();")
-        ufid <- last_id[1,1]
-    }else{
-        print(paste0("====>>> ERROR: db.apps.pandora.saveFileInfo ", results))
+    # MySQL ON DUPLICATE KEY UPDATE returns: 0 (unchanged), 1 (inserted), or 2 (updated)
+    exec_res <- dbExecuteGetLastId(query, accept_counts = c(0L, 1L, 2L))
+    if (!is.null(exec_res$last_id)) {
+        ufid <- exec_res$last_id
+    } else {
+        print(paste0("====>>> ERROR: db.apps.pandora.saveFileInfo affected=", exec_res$affected))
     }
     return(ufid)
 }
@@ -445,10 +526,9 @@ db.apps.pandora.saveFeatureSetsInfo <- function(data, samples, total_features, p
             features_count=total_features,
             error=toString(jsonlite::toJSON(error, pretty=TRUE)))
     
-    results <- dbExecute(databasePool, query)
-
-    if(results == 1){
-        fs_id <- dbGetQuery(databasePool, "SELECT last_insert_id();")[1,1]
+    exec_res <- dbExecuteGetLastId(query, accept_counts = c(1L))
+    if(!is.null(exec_res$last_id)){
+        fs_id <- exec_res$last_id
     }else{
         query <- sqlInterpolate(databasePool, "SELECT id FROM `feature_sets` WHERE `pqid` = ?pqid LIMIT 1;", pqid=pqid)
         results <- dbGetQuery(databasePool, query)
@@ -533,23 +613,25 @@ db.apps.pandora.saveMethodAnalysisData <- function(resampleID, trainModel,
                     NOW(),
                     NOW()
                 )   ON DUPLICATE KEY UPDATE
-                drid=?drid, mpid=?mpid, status=?status, error=?error, training_time=?training_time, processing_time=?processing_time, updated=NOW();"
+                id=LAST_INSERT_ID(id), drid=?drid, mpid=?mpid, status=?status, error=?error, training_time=?training_time, processing_time=?processing_time, updated=NOW();"
 
+    error_param <- if (is.null(errors)) NA_character_ else as.character(errors)
     query <- sqlInterpolate(databasePool, sql, 
-        drid=resampleID, 
-        mpid=model_details$id, 
-        status=model_status, 
-        error=toString(errors), 
-        training_time=toString(training_time), 
-        processing_time=toString(processing_time))
+        drid=as.integer(resampleID), 
+        mpid=as.integer(model_details$id), 
+        status=as.integer(model_status), 
+        error=error_param, 
+        training_time=as.integer(training_time), 
+        processing_time=as.integer(processing_time))
 
-    results <- dbExecute(databasePool, query)
-
-    modelID <- NULL
-    query <- sqlInterpolate(databasePool, "SELECT id FROM `models` WHERE `drid` = ?drid AND `mpid` = ?mpid AND `status` = ?status LIMIT 1;", drid=resampleID, mpid=model_details$id, status=model_status)
-    results <- dbGetQuery(databasePool, query)
-    if(nrow(results) > 0){
-        modelID <- as.numeric(results$id)
+    exec_res <- dbExecuteGetLastId(query, accept_counts = c(0L, 1L, 2L))
+    modelID <- exec_res$last_id
+    if (is.null(modelID)) {
+        query <- sqlInterpolate(databasePool, "SELECT id FROM `models` WHERE `drid` = ?drid AND `mpid` = ?mpid LIMIT 1;", drid=as.integer(resampleID), mpid=as.integer(model_details$id))
+        results <- dbGetQuery(databasePool, query)
+        if(nrow(results) > 0){
+            modelID <- as.numeric(results$id[1])
+        }
     }
 
     ## Insert other model Variables:
@@ -562,147 +644,145 @@ db.apps.pandora.saveMethodAnalysisData <- function(resampleID, trainModel,
 
         if (trainModel$status == TRUE) {
             preferencies <- caret::getTrainPerf(trainModel$data)
-            preferencies <- preferencies[, !(names(preferencies) %in% c("method"))]
-                    
-            query <- NULL
+            preferencies <- preferencies[, !(names(preferencies) %in% c("method")), drop = FALSE]
+            performanceVariables <- getPerformanceVariable(names(preferencies), performanceVariables)
+
+            query <- character(0)
             for(pref in names(preferencies)){
+                pv_id <- performanceVariables$id[match(pref, performanceVariables$value)]
+                if (is.na(pv_id)) next
                 for(value in preferencies[[pref]]){
-                    ## value <- round(as.numeric(value), 4)
-                    performanceVariables <- getPerformanceVariable(pref, performanceVariables)
-                    pvDetails <- performanceVariables %>% filter(value == pref)
-            
-                    outcome_class_id <- 0 ## Overall means "all classes"
-                    query <- c(query, sprintf("(NULL, '%s', '%s', '%s', '%s', NOW())", modelID, outcome_class_id, pvDetails$id, value))
+                    outcome_class_id <- 0L ## Overall means "all classes"
+                    val_sql <- formatSqlNumeric(value, quoted = TRUE, digits = 10L)
+                    query <- c(query, sprintf("(NULL, %d, %d, %d, %s, NOW())", as.integer(modelID), outcome_class_id, as.integer(pv_id), val_sql))
                 }
             }
-            prefQuery <- paste(query, collapse = ",")
+            if (length(query) > 0) {
+                prefQuery <- paste(query, collapse = ",")
+            }
         }
 
-        ## Insert Model Testing parameters
+        ## Insert Model Testing parameters (supports BOTH binary named numeric vector and multi-class matrix byClass)
         if(!is.null(predictionConfusionMatrix)) {
             print(paste0("===> INFO: Inserting model predictionConfusionMatrix variables"))
 
-            overall_metrics <- data.frame(
-                className = 0, # 0 marks "overall" ID
-                prefName = names(predictionConfusionMatrix$overall),
-                prefValue = unlist(predictionConfusionMatrix$overall),
-                row.names = NULL
-            )
+            combined_metrics <- extractConfusionMatrixMetrics(predictionConfusionMatrix)
+            if (!is.null(combined_metrics) && nrow(combined_metrics) > 0) {
+                performanceVariables <- getPerformanceVariable(combined_metrics$prefName, performanceVariables)
+                merged_values <- base::merge(combined_metrics, performanceVariables, by.x = "prefName", by.y = "value", all.x = TRUE)
+                merged_values <- merged_values[!is.na(merged_values$id), , drop = FALSE]
 
-            # Handling Class-specific Metrics (byClass)
-            df <- as.data.frame(predictionConfusionMatrix$byClass)
-            df$Class <- rownames(df)
+                if (nrow(merged_values) > 0) {
+                    indices <- match(as.character(merged_values$className), as.character(outcome_mapping$class_remapped))
+                    merged_values$classNameID <- outcome_mapping$id[indices]
+                    merged_values$classNameID[is.na(merged_values$classNameID)] <- 0L
+                    val_sql <- formatSqlNumeric(merged_values$prefValue, quoted = TRUE, digits = 10L)
 
-            # Melt the dataframe while preserving class labels
-            class_metrics <- reshape2::melt(df, id.vars = "Class", variable.name = "metric", value.name = "prefValue")
-
-            # Construct prefName using Class and metric
-            class_metrics$prefName <- class_metrics$metric
-            class_metrics$className <- with(class_metrics, paste(gsub("Class: ", "", Class), sep = ""))
-
-            # Drop columns: Class & metric
-            class_metrics <- class_metrics[, !(names(class_metrics) %in% c("Class", "metric"))]
-
-            # Combine overall and class-specific metrics
-            combined_metrics <- base::rbind(overall_metrics, class_metrics[, c("className", "prefName", "prefValue")])
-            combined_metrics$prefName <- gsub(" ", "", combined_metrics$prefName)
-
-
-            performanceVariables <- getPerformanceVariable(combined_metrics$prefName, performanceVariables)
-
-            # Correct merge call using base::merge to avoid any potential namespace issues
-            merged_values <- base::merge(combined_metrics, performanceVariables, by.x = "prefName", by.y = "value", all.x = TRUE)
-
-            # Use the match function to find the indices of matches and then replace
-            indices <- match(merged_values$className, outcome_mapping$class_remapped)
-
-            # Replace className with the matched class_remapped values
-            merged_values$classNameID <- outcome_mapping$id[indices]
-            merged_values$classNameID[is.na(merged_values$classNameID)] <- 0
-            merged_values$prefValue <- ifelse(is.nan(merged_values$prefValue), "NULL", sprintf("%.10f", merged_values$prefValue))
-
-            # Constructing the query
-            query <- paste(sprintf("(NULL, '%s', '%s', '%s', '%s', NOW())", modelID, merged_values$classNameID, merged_values$id, merged_values$prefValue), collapse = ",")
-            prefQuery <- paste(c(prefQuery, query), collapse = ",")
+                    query <- paste(sprintf("(NULL, %d, %d, %d, %s, NOW())",
+                                           as.integer(modelID),
+                                           as.integer(merged_values$classNameID),
+                                           as.integer(merged_values$id),
+                                           val_sql), collapse = ",")
+                    prefQuery <- paste(c(prefQuery, query), collapse = ",")
+                }
+            }
         }
 
-
-        ## Insert Testing (missing))
-        if(!is.null(AUROC)){
+        ## Insert Testing AUROC (per-class + Overall drm_id = 0 for both binary and multi-class)
+        if(!is.null(AUROC) && length(AUROC) > 0){
             print(paste0("===> INFO: Inserting model AUROC variables"))
 
-
             performanceVariables <- getPerformanceVariable("PredictAUC", performanceVariables)
-            pvDetails <- performanceVariables %>% filter(value == "PredictAUC")
+            pv_id <- performanceVariables$id[match("PredictAUC", performanceVariables$value)]
+            per_class_aucs <- numeric(0)
+            has_overall_auc <- FALSE
 
             for (class_name in names(AUROC)) {
-                if (!is.null(AUROC[[class_name]]$AUC)) {
+                if (is.list(AUROC[[class_name]]) && !is.null(AUROC[[class_name]]$AUC)) {
                     if (class_name == "Multiclass") {
-                        class_id <- 0  # Set class_id to 0 for Multiclass
+                        class_id <- 0L
+                        has_overall_auc <- TRUE
                     } else {
-                        # Attempt to find the class ID from outcome_mapping for the current class
-                        class_id <- outcome_mapping %>%
-                                    filter(class_remapped == class_name) %>%
-                                    pull(id)
+                        matched_ids <- outcome_mapping$id[as.character(outcome_mapping$class_remapped) == class_name]
+                        class_id <- if (length(matched_ids) >= 1) as.integer(matched_ids[1]) else NULL
+                        auc_num <- suppressWarnings(as.numeric(AUROC[[class_name]]$AUC))
+                        if (length(auc_num) == 1 && is.finite(auc_num)) {
+                            per_class_aucs <- c(per_class_aucs, auc_num)
+                        }
                     }
-                    
-                    if (!is.null(class_id) && length(class_id) == 1) {
-                        auc_value <- AUROC[[class_name]]$AUC
-                        
-                        auc_value <- ifelse(is.nan(auc_value), "NULL", sprintf("%.10f", auc_value))
-                        prefQuery <- paste(c(prefQuery, paste0("(NULL, ", modelID, ", ", class_id, ", ",pvDetails$id,", '",auc_value,"', NOW())")), collapse = ",")
-                        
-                    } else if (class_name != "Multiclass") {  # Only show warning if not handling Multiclass
+
+                    if (!is.null(class_id) && length(class_id) == 1 && !is.na(class_id)) {
+                        val_sql <- formatSqlNumeric(AUROC[[class_name]]$AUC, quoted = TRUE, digits = 10L)
+                        row_sql <- sprintf("(NULL, %d, %d, %d, %s, NOW())", as.integer(modelID), as.integer(class_id), as.integer(pv_id), val_sql)
+                        prefQuery <- paste(c(prefQuery, row_sql), collapse = ",")
+                    } else if (class_name != "Multiclass") {
                         warning(paste("ID for class", class_name, "not found in outcome_mapping."))
                     }
                 }
             }
+
+            # For binary classification (or when Multiclass wasn't returned), record overall PredictAUC under drm_id = 0
+            if (!has_overall_auc && length(per_class_aucs) > 0 && !is.na(pv_id)) {
+                overall_auc <- mean(per_class_aucs)
+                val_sql <- formatSqlNumeric(overall_auc, quoted = TRUE, digits = 10L)
+                row_sql <- sprintf("(NULL, %d, 0, %d, %s, NOW())", as.integer(modelID), as.integer(pv_id), val_sql)
+                prefQuery <- paste(c(prefQuery, row_sql), collapse = ",")
+            }
         }
 
-        ## Insert Testing prAUC
-        if (!is.null(prAUC)) {
+        ## Insert Testing prAUC (per-class + macro-average under drm_id = 0)
+        if (!is.null(prAUC) && is.list(prAUC) && length(prAUC) > 0) {
             print(paste0("===> INFO: Inserting model prAUC variables"))
             performanceVariables <- getPerformanceVariable("prAUC", performanceVariables)
-            pvDetails <- performanceVariables %>% filter(value == "prAUC")
+            pv_id <- performanceVariables$id[match("prAUC", performanceVariables$value)]
+            per_class_praucs <- numeric(0)
 
             for (class_name in names(prAUC)) {
                 class_prAUC <- prAUC[[class_name]]
-                
-                # Check if class_prAUC is a list and contains auc.integral
+
                 if (is.list(class_prAUC) && !is.null(class_prAUC$auc.integral)) {
-                    auc_integral_value <- class_prAUC$auc.integral
-                    class_id <- outcome_mapping %>%
-                                filter(class_remapped == class_name) %>%
-                                pull(id) %>%
-                                ifelse(is.na(.), 0, .) # Fallback to 0 if class_id not found
-                    auc_integral_value <- ifelse(is.nan(auc_integral_value), "NULL", sprintf("%.10f", auc_integral_value))
-                    prefQuery <- paste(c(prefQuery, paste0("(NULL, ", modelID, ", ", class_id, ", ", pvDetails$id, ", '", auc_integral_value, "', NOW())")), collapse = ",")
+                    auc_integral_value <- suppressWarnings(as.numeric(class_prAUC$auc.integral))
+                    matched_ids <- outcome_mapping$id[as.character(outcome_mapping$class_remapped) == class_name]
+                    class_id <- if (length(matched_ids) >= 1 && !is.na(matched_ids[1])) as.integer(matched_ids[1]) else 0L
+                    if (length(auc_integral_value) == 1 && is.finite(auc_integral_value)) {
+                        per_class_praucs <- c(per_class_praucs, auc_integral_value)
+                    }
+                    val_sql <- formatSqlNumeric(auc_integral_value, quoted = TRUE, digits = 10L)
+                    row_sql <- sprintf("(NULL, %d, %d, %d, %s, NOW())", as.integer(modelID), class_id, as.integer(pv_id), val_sql)
+                    prefQuery <- paste(c(prefQuery, row_sql), collapse = ",")
                 } else {
                     warning(paste("prAUC or auc.integral missing or invalid for class", class_name))
                 }
             }
+
+            if (length(per_class_praucs) > 0 && !is.na(pv_id)) {
+                macro_prauc <- mean(per_class_praucs)
+                val_sql <- formatSqlNumeric(macro_prauc, quoted = TRUE, digits = 10L)
+                row_sql <- sprintf("(NULL, %d, 0, %d, %s, NOW())", as.integer(modelID), as.integer(pv_id), val_sql)
+                prefQuery <- paste(c(prefQuery, row_sql), collapse = ",")
+            }
         }
 
-
         ## Insert Testing Accuracy/Kappa or RMSE, Rsquared, MAE
-        if(!is.null(predPostResample) & length(predPostResample) >= 2){
+        if(!is.null(predPostResample) && length(predPostResample) >= 2){
             print(paste0("===> INFO: Inserting model predPostResample variables"))
-            postResampleData <- data.frame(prefName=names(predPostResample), prefValue=predPostResample, row.names=NULL)
+            postResampleData <- data.frame(prefName=names(predPostResample), prefValue=as.numeric(predPostResample), row.names=NULL, stringsAsFactors=FALSE)
 
             postResampleData$prefName <- gsub(" ", "", postResampleData$prefName)
             performanceVariables <- getPerformanceVariable(postResampleData$prefName, performanceVariables)
             merged_values <- base::merge(postResampleData, performanceVariables, by.x = "prefName", by.y = "value", all.x = TRUE)
+            merged_values <- merged_values[!is.na(merged_values$id), , drop = FALSE]
 
-            class_id <- 0
-
-            merged_values$prefValue <- ifelse(is.nan(merged_values$prefValue), "NULL", sprintf("%.10f", merged_values$prefValue))
-            query <- paste(sprintf("(NULL, '%s', '%s', '%s', '%s', NOW())", modelID, class_id, merged_values$id, merged_values$prefValue), collapse = ",")
-            prefQuery <- paste(c(prefQuery, query), collapse = ",")
+            if (nrow(merged_values) > 0) {
+                val_sql <- formatSqlNumeric(merged_values$prefValue, quoted = TRUE, digits = 10L)
+                query <- paste(sprintf("(NULL, %d, 0, %d, %s, NOW())", as.integer(modelID), as.integer(merged_values$id), val_sql), collapse = ",")
+                prefQuery <- paste(c(prefQuery, query), collapse = ",")
+            }
         }
 
         ## When everything is ready insert data
-        if(!is.null(prefQuery)){
-            query <- paste0("INSERT IGNORE INTO models_performance (id, mid, drm_id, mpvid, prefValue, created) VALUES ",prefQuery,";")
+        if(!is.null(prefQuery) && nzchar(prefQuery)){
+            query <- paste0("INSERT INTO models_performance (id, mid, drm_id, mpvid, prefValue, created) VALUES ", prefQuery, " ON DUPLICATE KEY UPDATE prefValue=VALUES(prefValue);")
             dbExecute(databasePool, query)
         }
     }
@@ -716,61 +796,50 @@ db.apps.pandora.saveMethodAnalysisData <- function(resampleID, trainModel,
 #' @param modelID
 #' @return 
 db.apps.pandora.saveVariableImportance <- function(varImportance, modelID){
-    modelID <- as.numeric(modelID)
-    
-    # Correctly escape feature names without converting to a list
-    escaped_feature_names <- sapply(varImportance$feature_name, function(x) {
-        SQL <- dbQuoteString(databasePool, x)
-        substr(SQL, 2, nchar(SQL) - 1) # Remove leading and trailing quotes for inclusion in query
-    }, USE.NAMES = FALSE)
-    
-    # Construct the query part for each row
-    query_values <- vapply(seq_len(nrow(varImportance)), function(i) {
-        sprintf("(NULL, %d, '%s', %d, %f, %f, %d, NOW())", 
-                modelID, 
-                escaped_feature_names[i], 
-                varImportance$drm_id[i],
-                varImportance$score_perc[i], 
-                varImportance$score_no[i], 
-                varImportance$rank[i])
+    if (is.null(varImportance) || !is.data.frame(varImportance) || nrow(varImportance) == 0) {
+        return(0L)
+    }
+    modelID <- as.integer(modelID)
+
+    quoted_feature_names <- vapply(as.character(varImportance$feature_name), function(x) {
+        as.character(DBI::dbQuoteString(databasePool, x))
     }, character(1))
-    
-    # Complete query construction
-    query <- paste("INSERT IGNORE INTO `models_variables` (`id`, `mid`, `feature_name`, `drm_id`, `score_perc`, `score_no`, `rank`, `created`) VALUES", 
-                   paste(query_values, collapse = ", "))
-    
-    # Execute the query within a tryCatch block
+    score_perc_sql <- formatSqlNumeric(varImportance$score_perc, quoted = FALSE, digits = 6L)
+    score_no_sql <- formatSqlNumeric(varImportance$score_no, quoted = FALSE, digits = 6L)
+    drm_id_sql <- vapply(suppressWarnings(as.integer(varImportance$drm_id)), function(x) if (is.na(x)) "0" else sprintf("%d", x), character(1))
+    rank_sql <- vapply(suppressWarnings(as.integer(varImportance$rank)), function(x) if (is.na(x)) "NULL" else sprintf("%d", x), character(1))
+
+    # Construct the query part for each row (true SQL NULL for NA/NaN/Inf instead of unquoted NA)
+    query_values <- sprintf("(NULL, %d, %s, %s, %s, %s, %s, NOW())",
+                            modelID,
+                            quoted_feature_names,
+                            drm_id_sql,
+                            score_perc_sql,
+                            score_no_sql,
+                            rank_sql)
+
+    query <- paste("INSERT INTO `models_variables` (`id`, `mid`, `feature_name`, `drm_id`, `score_perc`, `score_no`, `rank`, `created`) VALUES",
+                   paste(query_values, collapse = ", "),
+                   "ON DUPLICATE KEY UPDATE score_perc=VALUES(score_perc), score_no=VALUES(score_no), rank=VALUES(rank)")
+
     results <- tryCatch({
         dbExecute(databasePool, query)
     }, error = function(e) {
-        # Print debugging information on error
-        cat("Error executing query:\n", query, "\n")
-        cat("Error message:", e$message, "\n")
-        
-        # Print row details that might contain problematic NA values
-        if (any(is.na(varImportance))) {
-            cat("NA values detected in varImportance dataframe:\n")
-            print(varImportance[is.na(varImportance), ])
-        } else {
-            cat("No NA values detected in varImportance dataframe.\n")
-        }
+        cat("Error executing saveVariableImportance query for modelID", modelID, ":", conditionMessage(e), "\n")
         return(NULL)
     })
-    
-    # Calculate hash for ordered varImportance
-    varImportanceOrdered <- varImportance[order(varImportance$feature_name, decreasing = FALSE), ]
-    mv_hash <- digest::digest(paste(varImportanceOrdered$feature_name, collapse = ','), algo = "md5", serialize = FALSE)
-    
-    # Update database field in a tryCatch block
-    update_result <- tryCatch({
+
+    # Calculate deterministic hash over unique ordered feature names
+    unique_features_ordered <- sort(unique(as.character(varImportance$feature_name)), decreasing = FALSE)
+    mv_hash <- digest::digest(paste(unique_features_ordered, collapse = ','), algo = "md5", serialize = FALSE)
+
+    tryCatch({
         updateDatabaseField("models", "mv_hash", mv_hash, "id", modelID)
     }, error = function(e) {
-        cat("Error updating mv_hash field for modelID", modelID, "\n")
-        cat("Error message:", e$message, "\n")
+        cat("Error updating mv_hash field for modelID", modelID, ":", conditionMessage(e), "\n")
         return(NULL)
     })
-    
-    # Return results or NULL if an error occurred
+
     return(results)
 }
 
@@ -788,6 +857,10 @@ db.apps.pandora.saveRecursiveFeatureElimination <- function(modelData, modelPred
 
     query <- sqlInterpolate(databasePool, "SELECT * FROM `dataset_resamples` WHERE `id` = ?resampleID AND `data_source` = ?data_source AND `status` = ?status LIMIT 1;", resampleID=resampleID, data_source=0, status=3)
     originalResample <- dbGetQuery(databasePool, query)
+    if (nrow(originalResample) == 0) {
+        cat(paste0("===> ERROR: saveRecursiveFeatureElimination could not find parent resampleID: ", resampleID, "\r\n"))
+        return(FALSE)
+    }
 
 
     sql <- "INSERT INTO `dataset_resamples`
@@ -836,9 +909,12 @@ db.apps.pandora.saveRecursiveFeatureElimination <- function(modelData, modelPred
                 );"
 
 
-    selectedOptions <- list(jsonlite::fromJSON(originalResample$selectedOptions))
-    selectedOptions[[1]]$features <- modelPredictors
-    selectedOptions[[1]]$parentResampleID <- resampleID
+    selectedOptions <- list(jsonlite::fromJSON(originalResample$selectedOptions, simplifyVector = TRUE))
+    selectedOptions[[1]]$features <- I(as.character(modelPredictors))
+    if (!is.null(selectedOptions[[1]]$subjects)) {
+        selectedOptions[[1]]$subjects <- I(as.character(selectedOptions[[1]]$subjects))
+    }
+    selectedOptions[[1]]$parentResampleID <- as.integer(resampleID)
 
     query <- pool::sqlInterpolate(databasePool, sql, 
             dqid=originalResample$dqid, 
@@ -849,13 +925,13 @@ db.apps.pandora.saveRecursiveFeatureElimination <- function(modelData, modelPred
             samples_training=as.numeric(originalResample$samples_training), 
             samples_testing=as.numeric(originalResample$samples_testing), 
             features_total=as.numeric(length(modelPredictors)), 
-            selected_options=base::toString(jsonlite::toJSON(selectedOptions[[1]], pretty=TRUE)), 
-            datapoints=as.numeric(length(modelPredictors) * nrow(dataTraining))
+            selected_options=as.character(jsonlite::toJSON(selectedOptions[[1]], auto_unbox = TRUE)), 
+            datapoints=as.numeric(length(modelPredictors) * as.numeric(originalResample$samples_total))
         )
 
-    results <- dbExecute(databasePool, query)
-    if(results == 1){
-        newResampleID <- dbGetQuery(databasePool, "SELECT last_insert_id();")[1,1]
+    exec_res <- dbExecuteGetLastId(query, accept_counts = c(1L))
+    if(!is.null(exec_res$last_id)){
+        newResampleID <- exec_res$last_id
     }
     
     return(newResampleID)

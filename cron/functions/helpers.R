@@ -28,21 +28,56 @@ createDataPartitions <- function(data, outcome = "outcome", split = 0.75, use.va
     set.seed(1337)
     validation <- NULL
 
-    # Split data: 75% training, 25% testing.
-    inTrain <- caret::createDataPartition(y = as.character(data[[outcome]]), times = 1, p = split, list = FALSE, groups = min(5, length(data[[outcome]])) )
+    split <- suppressWarnings(as.numeric(split))
+    if (length(split) != 1 || is.na(split) || split <= 0 || split >= 1) {
+        split <- 0.75
+    }
 
-    training <<- data[inTrain,]
-    testing <<- data[-inTrain,]
+    # Split data: e.g. 75% training, 25% testing.
+    inTrain <- caret::createDataPartition(
+        y = as.character(data[[outcome]]),
+        times = 1,
+        p = split,
+        list = FALSE,
+        groups = min(5, length(data[[outcome]]))
+    )
 
-    # If using validation set, split data: 45% training, 30% validation, 25% testing.
-    if(use.validation) {
-        inValidation <<- caret::createDataPartition(y = data[[outcome]], p=.4, list=FALSE)
-        validation <<- training[inValidation,]
-        training <<- training[-inValidation,]
+    training <- data[inTrain, , drop = FALSE]
+    testing <- data[-inTrain, , drop = FALSE]
+
+    # If using validation set, split training partition into training & validation.
+    if (isTRUE(use.validation) && nrow(training) >= 2) {
+        inValidation <- caret::createDataPartition(y = as.character(training[[outcome]]), p = 0.4, list = FALSE)
+        validation <- training[inValidation, , drop = FALSE]
+        training <- training[-inValidation, , drop = FALSE]
     }
 
     list(training = training, testing = testing, validation = validation)
 }
+
+#' @title Sort and validate caret preProcess methods
+#' @param methods character vector of caret::preProcess methods
+#' @return character vector (possibly length 0)
+normalizePreProcessMethods <- function(methods) {
+    if (is.null(methods) || is.logical(methods) || length(methods) == 0) {
+        return(character(0))
+    }
+    methods <- unique(as.character(unlist(methods)))
+    allowed_order <- c(
+        "zv", "nzv", "conditionalX",
+        "medianImpute", "bagImpute", "knnImpute",
+        "expoTrans", "YeoJohnson", "BoxCox",
+        "center", "scale", "range",
+        "pca", "ica", "spatialSign", "corr"
+    )
+    methods_sorted <- allowed_order[allowed_order %in% methods]
+    # Automatically remove zero-variance predictors before PCA/ICA so prcomp/fastICA cannot fail on constant folds
+    if (any(c("pca", "ica") %in% methods_sorted) && !("zv" %in% methods_sorted)) {
+        methods_sorted <- c("zv", methods_sorted)
+    }
+    methods_sorted
+}
+
 # List all predict functions
 # for(fn in methods("predict")){
 # try({
@@ -52,53 +87,86 @@ createDataPartitions <- function(data, outcome = "outcome", split = 0.75, use.va
 # }
 # https://machinelearningmastery.com/pre-process-your-dataset-in-r/
 # http://rismyhammer.com/ml/Pre-Processing.html
-preProcessData <- function(data, outcome, excludeClasses, methods = c("center", "scale"))
+preProcessData <- function(data, outcome, excludeClasses, methods = c("center", "scale"), corr_cutoff = 0.9)
 {
     set.seed(1337)
-    if(length(methods) == 0){
+    if (is.null(methods) || length(methods) == 0) {
         methods <- c("center", "scale")
     }
-    if(!is.null(excludeClasses)){
-        whichToExclude <- sapply( names(data), function(y) any(sapply(excludeClasses, function(excludeClass)  return (y %in% excludeClass) )) )
-        dataset <- data[!whichToExclude]
-    }else{
+    present_exclude <- if (!is.null(excludeClasses)) intersect(as.character(excludeClasses), names(data)) else character(0)
+    if (length(present_exclude) > 0) {
+        dataset <- data[, !(names(data) %in% present_exclude), drop = FALSE]
+    } else {
         dataset <- data
     }
 
-    ### Make sure that ordering is correct!
-    value = c("medianImpute", "bagImpute", "knnImpute", "expoTrans", "YeoJohnson", "BoxCox", "center", "scale", "range", "ica", "spatialSign", "zv", "nzv", "conditionalX", "pca", "corr")
-    processing_values <- data.frame(value, stringsAsFactors=FALSE)
-    processing_values$order <- as.numeric(row.names(processing_values))
-
-    methods_sorted <- processing_values %>% filter(value %in% methods) %>% arrange(order) %>% dplyr::select(value)
-    methods_sorted <- methods_sorted$value
-
-    transformations <- paste(methods_sorted, sep=",", collapse = ",")
-    message <- paste0("===> INFO: Pre-processing transformation sorted (",transformations,") \r\n")
-    cat(message)
-
-    if(length(colnames(dataset)) < 2){
-        message <- paste0("===> INFO: Pre-processing less than 2 columns detected removing some preprocessing methods\r\n")
-        cat(message)
-        return(NULL)
+    ### Make sure that ordering is valid and safe!
+    methods_sorted <- normalizePreProcessMethods(methods)
+    if (length(methods_sorted) == 0) {
+        cat("===> INFO: No valid preprocessing methods provided, returning data unchanged\r\n")
+        return(list(processedMat = data, preprocessParams = NULL))
     }
 
-    # calculate the pre-process parameters from the dataset
-    if(!is.null(outcome)){
-        preprocessParams <- caret::preProcess(dataset, method = methods_sorted, outcome = outcome, n.comp = 25, verbose = TRUE, cutoff = 0.5)    
-    }else{
-        preprocessParams <- caret::preProcess(dataset, method = methods_sorted, n.comp = 25, verbose = TRUE)   
-    }
-    # transform the dataset using the parameters
-    processedMat <- predict(preprocessParams, newdata=dataset)
+    transformations <- paste(methods_sorted, collapse = ",")
+    cat(paste0("===> INFO: Pre-processing transformation sorted (", transformations, ") \r\n"))
 
-    if(!is.null(excludeClasses)){
-        # summarize the transformed dataset
-        processedMat[excludeClasses] <- data[excludeClasses]
+    if (ncol(dataset) < 2) {
+        # Some methods (pca, ica, corr, knnImpute, bagImpute, spatialSign) need >= 2 columns
+        multi_col_only <- c("pca", "ica", "corr", "knnImpute", "bagImpute", "spatialSign")
+        methods_sorted <- setdiff(methods_sorted, multi_col_only)
+        if (ncol(dataset) < 1 || length(methods_sorted) == 0) {
+            cat("===> INFO: Pre-processing less than 2 columns detected, skipping multi-column preprocessing methods\r\n")
+            return(NULL)
+        }
     }
-    message <- paste0("===> INFO: Pre-processing done!\r\n")
-    cat(message)
-    
+
+    # Resolve actual outcome vector (caret::preProcess expects a numeric/factor vector, NOT a column name string)
+    outcome_vec <- NULL
+    if (!is.null(outcome)) {
+        if (is.character(outcome) && length(outcome) == 1 && outcome %in% names(data)) {
+            outcome_vec <- data[[outcome]]
+            if (is.character(outcome_vec)) {
+                outcome_vec <- as.factor(outcome_vec)
+            }
+        } else if (length(outcome) == nrow(data)) {
+            outcome_vec <- outcome
+        }
+    }
+
+    # Drop conditionalX if we don't have a valid outcome vector matching nrow(dataset)
+    if ("conditionalX" %in% methods_sorted && is.null(outcome_vec)) {
+        methods_sorted <- setdiff(methods_sorted, "conditionalX")
+        if (length(methods_sorted) == 0) {
+            return(list(processedMat = data, preprocessParams = NULL))
+        }
+    }
+
+    # Calculate the pre-process parameters strictly from the provided dataset
+    preproc_args <- list(
+        x = dataset,
+        method = methods_sorted,
+        verbose = TRUE,
+        cutoff = corr_cutoff
+    )
+    if ("ica" %in% methods_sorted) {
+        num_cols <- sum(vapply(dataset, is.numeric, logical(1)))
+        preproc_args$n.comp <- max(1L, min(25L, num_cols))
+    }
+    if (!is.null(outcome_vec)) {
+        preproc_args$outcome <- outcome_vec
+    }
+
+    preprocessParams <- do.call(caret::preProcess, preproc_args)
+    # Transform the dataset using the fitted parameters
+    processedMat <- stats::predict(preprocessParams, newdata = dataset)
+
+    if (length(present_exclude) > 0) {
+        for (ex_col in present_exclude) {
+            processedMat[[ex_col]] <- data[[ex_col]]
+        }
+    }
+    cat("===> INFO: Pre-processing done!\r\n")
+
     return(list(processedMat = processedMat, preprocessParams = preprocessParams))
 }
 
@@ -155,53 +223,59 @@ findImportantVariables  <- function(max_auc, min_auc, min_score, max_score, min_
 
 generateRFESizes <- function(data_x){
         max_subset_size <- ncol(data_x)
-
-        is_subset_size_odd <- TRUE
-        if((is_subset_size_odd %% 2) == 0) {
-            is_subset_size_odd <- FALSE
+        if (is.null(max_subset_size) || max_subset_size < 1) {
+            return(integer(0))
         }
+        if (max_subset_size <= 20) {
+            return(seq_len(max_subset_size))
+        }
+
+        is_subset_size_odd <- (max_subset_size %% 2) != 0
         seq_size <- 1
 
-        if(max_subset_size >= 1 & max_subset_size <= 10){
-            seq_size <- 2   
-        }else if(max_subset_size > 10 & max_subset_size <= 100){
-            seq_size <- 5       
-        }else if(max_subset_size > 100 & max_subset_size <= 1000){
-            seq_size <- 10          
-        }else if(max_subset_size > 1000 & max_subset_size <= 10000){
-            seq_size <- 25          
-        }else if(max_subset_size > 10000 & max_subset_size <= 100000){
-            seq_size <- 50          
-        }else if(max_subset_size > 10000 & max_subset_size <= 10000000){
-            seq_size <- 75          
-        }else if(max_subset_size > 10000000){
-            seq_size <- 100         
+        if (max_subset_size >= 1 && max_subset_size <= 10) {
+            seq_size <- 2
+        } else if (max_subset_size > 10 && max_subset_size <= 100) {
+            seq_size <- 5
+        } else if (max_subset_size > 100 && max_subset_size <= 1000) {
+            seq_size <- 10
+        } else if (max_subset_size > 1000 && max_subset_size <= 10000) {
+            seq_size <- 14
+        } else if (max_subset_size > 10000 && max_subset_size <= 100000) {
+            seq_size <- 17
+        } else if (max_subset_size > 100000 && max_subset_size <= 10000000) {
+            seq_size <- 20
+        } else if (max_subset_size > 10000000) {
+            seq_size <- 24
         }
 
-        tmp <- 2^(2:seq_size)
-        tmp <- tmp[tmp < max_subset_size]
-        tmp_min <- min(tmp)-1
-        tmp_max <- max(tmp)
+        tmp <- unique(as.integer(2^(2:seq_size)))
+        tmp <- tmp[tmp < max_subset_size & tmp >= 1]
+        if (length(tmp) == 0) {
+            return(sort(unique(c(1L, max_subset_size))))
+        }
+        tmp_min <- min(tmp) - 1L
 
-        if(tmp_min < 10 & tmp_min > 1){
-            max_subset_size_seq <- c(seq(from = 1, to =tmp_min, by = 1), tmp)   
-        }else if(tmp_min < 100){
-            max_subset_size_seq <- c(seq(from = 1, to = tmp_min, by = 5), tmp)
-        }else if(tmp_min < 1000){
-            max_subset_size_seq <- c(seq(from = 1, to = tmp_min, by = 10), tmp)
-        }else if(tmp_min < 10000){
-            max_subset_size_seq <- c(seq(from = 1, to = tmp_min, by = 100), tmp)
-        }else if(tmp_min < 100000){
-            max_subset_size_seq <- c(seq(from = 1, to = tmp_min, by = 1000), tmp)
+        if (tmp_min < 10 && tmp_min >= 1) {
+            max_subset_size_seq <- c(seq(from = 1L, to = tmp_min, by = 1L), tmp)
+        } else if (tmp_min < 100) {
+            max_subset_size_seq <- c(seq(from = 1L, to = tmp_min, by = 5L), tmp)
+        } else if (tmp_min < 1000) {
+            max_subset_size_seq <- c(seq(from = 1L, to = tmp_min, by = 10L), tmp)
+        } else if (tmp_min < 10000) {
+            max_subset_size_seq <- c(seq(from = 1L, to = tmp_min, by = 100L), tmp)
+        } else {
+            max_subset_size_seq <- c(seq(from = 1L, to = tmp_min, by = 1000L), tmp)
         }
 
-        ## Add more random sizes
-        max_subset_size_seq <- c(max_subset_size_seq, sample(1:seq_size*4, size=seq_size*4, replace=TRUE))
-        max_subset_size_seq <- unique(max_subset_size_seq)
+        extra_upper <- min(max_subset_size, seq_size * 4L)
+        if (extra_upper >= 1L) {
+            max_subset_size_seq <- c(max_subset_size_seq, sample(seq_len(extra_upper), size = min(extra_upper, seq_size * 4L), replace = TRUE))
+        }
+        max_subset_size_seq <- sort(unique(as.integer(c(max_subset_size_seq[max_subset_size_seq >= 1 & max_subset_size_seq <= max_subset_size], max_subset_size))))
 
-        cat(paste0("===> RFE: max_subset_size: ",max_subset_size,"\r\n"))
-        cat(paste0("===> RFE: seq_size: ",seq_size,"\r\n"))
-        cat(paste0("===> RFE: tmp_min: ",tmp_min,"\r\n"))
+        cat(paste0("===> RFE: max_subset_size: ", max_subset_size, " odd: ", is_subset_size_odd, "\r\n"))
+        cat(paste0("===> RFE: seq_size: ", seq_size, " candidate sizes: ", length(max_subset_size_seq), "\r\n"))
 
         return(max_subset_size_seq)
 }

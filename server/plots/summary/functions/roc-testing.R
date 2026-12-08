@@ -1,47 +1,47 @@
 roc_testing_single <- function(modelData, settings, resampleID, outcome_mappings){
 
     # Create a mapping from internal class names to original class names
-    class_mapping <- setNames(modelData$info$outcome_mapping$class_original, modelData$info$outcome_mapping$class_remapped)
+    class_mapping <- setNames(as.character(modelData$info$outcome_mapping$class_original), as.character(modelData$info$outcome_mapping$class_remapped))
 
-    # Get the observed classes
-    observed <- modelData$training$raw$data$pred$obs
+    # Prefer testing observed labels, falling back to training pred$obs if unavailable
+    observed_raw <- if (!is.null(modelData$info$data$testing) && !is.null(modelData$info$outcome) &&
+                        modelData$info$outcome %in% names(modelData$info$data$testing)) {
+        modelData$info$data$testing[[modelData$info$outcome]]
+    } else {
+        modelData$training$raw$data$pred$obs
+    }
+    observed <- as.character(observed_raw)
 
-    # Get the internal class names in desired order
-    classes <- sort(unique(observed), decreasing = TRUE)
-
-    # Get the external class names in desired order
-    class_levels <- class_mapping[classes]
-
-    # Ensure that class_levels does not contain NA values
-    class_levels <- class_levels[!is.na(class_levels)]
+    # Use character vector so class_mapping[classes] indexes by NAME (never factor integer codes!)
+    classes <- sort(unique(observed[!is.na(observed)]), decreasing = TRUE)
 
     # Classes defined in outcome_mappings
-    defined_classes <- unique(outcome_mappings$class_remapped)
+    defined_classes <- unique(as.character(outcome_mappings$class_remapped))
 
     # Initialize an empty dataframe to store ROC data
-    roc_data <- data.frame(FPR = numeric(), TPR = numeric(), Thresholds = numeric(), Class = factor(), AUC = numeric())
+    roc_data <- data.frame(FPR = numeric(), TPR = numeric(), Thresholds = numeric(), Class = character(), AUC = numeric(), stringsAsFactors = FALSE)
 
-    # Loop over each class in the AUROC list, assuming each class has its separate ROC data
+    # Loop over each class in the AUROC list
     for(class_name in names(modelData$predictions$AUROC)) {
         if(class_name == "Multiclass") {
             next
         }
 
         if (class_name %in% defined_classes) {
-            # Access the ROC object and AUC value for each class
-            roc_obj <- modelData$predictions$AUROC[[class_name]]$ROC
-            auc_value <- as.numeric(modelData$predictions$AUROC[[class_name]]$AUC)
-            
-            # Check if the roc_obj is correctly structured and contains the data
+            entry <- modelData$predictions$AUROC[[class_name]]
+            if (!is.list(entry)) next
+            roc_obj <- entry$ROC
+            auc_value <- suppressWarnings(as.numeric(entry$AUC))
+
             if(is.list(roc_obj) && "specificities" %in% names(roc_obj) && "sensitivities" %in% names(roc_obj)) {
                 tmp_data <- data.frame(
                     FPR = 1 - roc_obj$specificities,
                     TPR = roc_obj$sensitivities,
                     Thresholds = roc_obj$thresholds,
-                    Class = class_name,  # Use the class name directly
-                    AUC = rep(auc_value, length(roc_obj$specificities))  # Repeat AUC value for length of the specifics
+                    Class = as.character(class_name),
+                    AUC = rep(auc_value, length(roc_obj$specificities)),
+                    stringsAsFactors = FALSE
                 )
-                # Bind this temporary data frame to the main ROC data frame
                 roc_data <- rbind(roc_data, tmp_data)
             }
         }
@@ -51,67 +51,75 @@ roc_testing_single <- function(modelData, settings, resampleID, outcome_mappings
         return(list(roc_data = NULL, auc_labels = NULL))
     }
 
-    # Map internal class names to external readable names and set factor levels
-    roc_data$Class <- factor(roc_data$Class, levels = classes, labels = class_mapping[classes])
+    present_classes <- classes[classes %in% unique(roc_data$Class)]
+    if (length(present_classes) == 0) {
+        present_classes <- sort(unique(roc_data$Class), decreasing = TRUE)
+    }
+    class_labels <- unname(class_mapping[present_classes])
+    missing_lbl <- is.na(class_labels)
+    class_labels[missing_lbl] <- present_classes[missing_lbl]
 
-    # Order roc_data by Class
-    roc_data <- roc_data[order(roc_data$Class), ]
+    # Map internal class names to external readable names and set factor levels
+    roc_data$Class <- factor(as.character(roc_data$Class), levels = present_classes, labels = class_labels)
+    roc_data <- roc_data[order(roc_data$Class, roc_data$FPR, roc_data$TPR), , drop = FALSE]
 
     # Calculate the average AUC for each class
-    average_auc_per_class <- aggregate(AUC ~ Class, data = roc_data, FUN = mean)
+    average_auc_per_class <- aggregate(AUC ~ Class, data = roc_data, FUN = function(x) mean(x, na.rm = TRUE))
+    average_auc_per_class$Class <- factor(as.character(average_auc_per_class$Class), levels = class_labels)
+    average_auc_per_class <- average_auc_per_class[order(average_auc_per_class$Class), , drop = FALSE]
 
-    # Ensure Class is a factor with levels in desired order
-    average_auc_per_class$Class <- factor(average_auc_per_class$Class, levels = levels(roc_data$Class))
-
-    # Order average_auc_per_class by Class
-    average_auc_per_class <- average_auc_per_class[order(average_auc_per_class$Class), ]
-
-    # Create labels in the format "Class - (AUC)"
-    auc_labels <- sprintf("%s - (%.2f)", average_auc_per_class$Class, average_auc_per_class$AUC)
-
-    # Optionally, name the labels by their class for easier referencing in plots
+    auc_labels <- sprintf("%s - (%.2f)", as.character(average_auc_per_class$Class), average_auc_per_class$AUC)
     names(auc_labels) <- as.character(average_auc_per_class$Class)
 
     return(list(roc_data = roc_data, auc_labels = auc_labels))
 }
 
 
-roc_testing_multi <- function(modelData, settings, resampleID, outcome_mappings){
+roc_testing_multi <- function(modelData, settings, resampleID, outcome_mappings, selected_classes = NULL){
     # Retrieve class mapping from model data
-    class_mapping <- setNames(modelData$info$outcome_mapping$class_original, modelData$info$outcome_mapping$class_remapped)
+    class_mapping <- setNames(as.character(modelData$info$outcome_mapping$class_original), as.character(modelData$info$outcome_mapping$class_remapped))
 
     # Get ROC objects and AUC values
     roc_objs <- modelData$predictions$AUROC$Multiclass$ROC$rocs
-    auc_values <- list()  # Initialize a list to store AUC values
+    if (is.null(roc_objs) || length(roc_objs) == 0) {
+        return(list(roc_data = NULL))
+    }
+    auc_values <- list()
 
     # Classes defined in outcome_mappings
-    defined_classes <- unique(outcome_mappings$class_remapped)
+    defined_classes <- unique(as.character(outcome_mappings$class_remapped))
+    filter_subset <- if (!is.null(selected_classes) && length(selected_classes) > 0L && length(selected_classes) < length(defined_classes)) {
+        as.character(selected_classes)
+    } else {
+        NULL
+    }
 
-    # Initialize an empty data frame to store combined ROC data
-    roc_data_df <- data.frame(FPR = numeric(), TPR = numeric(), Thresholds = numeric(), Class = character())
+    roc_data_df <- data.frame(FPR = numeric(), TPR = numeric(), Thresholds = numeric(), Class = character(), stringsAsFactors = FALSE)
 
-    # Iterate through each comparison class pair in roc_objs
     for (class_comp in names(roc_objs)) {
-
         classes <- strsplit(class_comp, "/")[[1]]
-        if (!all(classes %in% defined_classes)) next  # Skip comparisons involving undefined classes
+        if (!all(classes %in% defined_classes)) next
+        if (!is.null(filter_subset) && !any(classes %in% filter_subset)) next
 
-        roc_item <- roc_objs[[class_comp]][[1]]
-        
-        # Check if roc_item is correctly structured and contains the data
+        comp_entry <- roc_objs[[class_comp]]
+        # pROC::multiclass.roc with matrix predictor stores a 2-element list of `roc` objects per pair (A->B and B->A)
+        roc_item <- if (inherits(comp_entry, "roc")) comp_entry else comp_entry[[1]]
+
         if (is.list(roc_item) && "specificities" %in% names(roc_item) && "sensitivities" %in% names(roc_item)) {
-            # Compute AUC for the current ROC object
-            auc_values[[class_comp]] <- pROC::auc(roc_item$sensitivities, roc_item$specificities)
-            
-            # Prepare ROC data frame for current comparison
+            # Pass the `roc` object directly to pROC::auc() (never raw sensitivity/specificity vectors!)
+            if (!inherits(comp_entry, "roc") && length(comp_entry) >= 2 && inherits(comp_entry[[2]], "roc")) {
+                auc_values[[class_comp]] <- mean(c(as.numeric(pROC::auc(comp_entry[[1]])), as.numeric(pROC::auc(comp_entry[[2]]))), na.rm = TRUE)
+            } else {
+                auc_values[[class_comp]] <- as.numeric(pROC::auc(roc_item))
+            }
+
             tmp_data <- data.frame(
                 FPR = 1 - roc_item$specificities,
                 TPR = roc_item$sensitivities,
                 Thresholds = roc_item$thresholds,
-                Class = class_comp  # Use the class comparison label directly
+                Class = class_comp,
+                stringsAsFactors = FALSE
             )
-            
-            # Append data to the main ROC data frame
             roc_data_df <- rbind(roc_data_df, tmp_data)
         }
     }
@@ -119,8 +127,8 @@ roc_testing_multi <- function(modelData, settings, resampleID, outcome_mappings)
         return(list(roc_data = NULL))
     }
 
-    # Update the Class column in roc_data_df to include AUC values
     roc_data_df$Label <- sapply(roc_data_df$Class, update_class_labels_with_auc, mapping = class_mapping, auc_values = auc_values)
+    roc_data_df <- roc_data_df[order(roc_data_df$Class, roc_data_df$FPR, roc_data_df$TPR), , drop = FALSE]
 
     return(list(roc_data = roc_data_df))
 }

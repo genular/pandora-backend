@@ -83,23 +83,37 @@ class DatasetCalculations {
 		$csv_header = $records->getHeader();
 		$column_index = array_search($results["name"], $csv_header);
 
+		$seenNumeric = false;
+		$seenString = false;
+		$missingTokens = ["", "na", "nan", "n/a", "null", "#n/a", "nil"];
+
 		foreach ($records->fetchColumn($column_index) as $offset => $value) {
-			if (!isset($unique_placeholder[$value])) {
+			$trimmedLower = strtolower(trim((string) $value));
+			$isMissing = ($value === null) || in_array($trimmedLower, $missingTokens, true);
+			$isNumeric = !$isMissing && is_numeric($value);
+
+			if (!$isMissing && !isset($unique_placeholder[$value])) {
 				$unique_placeholder[$value] = true;
 				$results["unique"]++;
 			}
 
-			$isNumeric = is_numeric($value) ? true : false;
-
-			if ($isNumeric === true && $results["dataType"] !== "numeric") {
-				$results["dataType"] = "mixed";
-			} else if ($isNumeric === false && $results["dataType"] === "numeric") {
-				$results["dataType"] = "string";
+			if ($isNumeric) {
+				$seenNumeric = true;
+			} elseif (!$isMissing) {
+				$seenString = true;
 			}
 
 			if ($isNumeric === false) {
 				$results["naValues"][] = $offset;
 			}
+		}
+
+		if ($seenNumeric && $seenString) {
+			$results["dataType"] = "mixed";
+		} elseif ($seenString) {
+			$results["dataType"] = "string";
+		} else {
+			$results["dataType"] = "numeric";
 		}
 		$results["totalNaValues"] = count($results["naValues"]);
 

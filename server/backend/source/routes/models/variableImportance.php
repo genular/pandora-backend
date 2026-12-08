@@ -22,12 +22,14 @@ $app->get('/backend/queue/exploration/variableImportance', function (Request $re
 	$pqid = $request->getQueryParam('pqid');
 
 	$resampleID = $request->getQueryParam('resampleID', 0);
-	$modelsID = $request->getQueryParam('modelsID', [0]);
+	$modelsID = $request->getQueryParam('modelsID', []);
+	if (!is_array($modelsID)) {
+		$modelsID = $modelsID !== null && $modelsID !== '' ? [$modelsID] : [];
+	}
 
-	$selectedOutcomeOptionsIDs = $request->getQueryParam('selectedOutcomeOptionsIDs', []);
-	// If only 0 in array than clear it out
-	if (count($selectedOutcomeOptionsIDs) == 1 && $selectedOutcomeOptionsIDs[0] == 0) {
-		$selectedOutcomeOptionsIDs = [];
+	$selectedOutcomeOptionsIDs = $request->getQueryParam('selectedOutcomeOptionsIDs', [0]);
+	if (!is_array($selectedOutcomeOptionsIDs)) {
+		$selectedOutcomeOptionsIDs = $selectedOutcomeOptionsIDs !== null && $selectedOutcomeOptionsIDs !== '' ? [$selectedOutcomeOptionsIDs] : [0];
 	}
 
 	$page = $request->getQueryParam('page', 1);
@@ -44,17 +46,15 @@ $app->get('/backend/queue/exploration/variableImportance', function (Request $re
 	$DatasetQueue = $this->get('PANDORA\Dataset\DatasetQueue');
 	$queueDetails = $DatasetQueue->getDetailsByID($pqid, $user_id);
 
-	$selectedOptions = json_decode($queueDetails["selectedOptions"], true);
-	$queueDetails["selectedOptions"] = $selectedOptions;
+	if ($queueDetails !== false && isset($queueDetails["selectedOptions"])) {
+		$selectedOptions = json_decode($queueDetails["selectedOptions"], true);
+		$queueDetails["selectedOptions"] = $selectedOptions;
 
-	$DatasetProportions = $this->get('PANDORA\Dataset\DatasetProportions');
-	$variableImportanceData = $DatasetProportions->mapRenamedToOriginal("feature_name", $variableImportanceData, $queueDetails["selectedOptions"]);
+		$DatasetProportions = $this->get('PANDORA\Dataset\DatasetProportions');
+		$variableImportanceData = $DatasetProportions->mapRenamedToOriginal("feature_name", $variableImportanceData, $queueDetails["selectedOptions"]);
+	}
 
-	// $DatasetResamplesMappings = $this->get('PANDORA\Dataset\DatasetResamplesMappings');
-	// $outcomeMappings =  $DatasetResamplesMappings->getMappingsForResample($resampleID);
-
-
-	$totalItems = $ModelsVariables->countTotalVariables($modelsID);
+	$totalItems = $ModelsVariables->countTotalVariables($modelsID, $selectedOutcomeOptionsIDs);
 
 	return $response->withJson(["success" => $success, "data" => $variableImportanceData, "total" => $totalItems]);
 });

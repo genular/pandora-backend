@@ -85,7 +85,7 @@ setSeeds <- function(ctrl, resampNumb){
 tmpExtract <- function(x){
   if(is.null(names(x))){
     tmp <- 0
-  } else if(names(x) == "tuneGrid"){
+  } else if("tuneGrid" %in% names(x)){
     tmp <- nrow(x$tuneGrid)
   } else{
     tmp <- max(x$tuneLength)
@@ -153,110 +153,160 @@ caretTrainModel <- function(data, model_details, problemType, outcomeColumn, pre
 
     results <- list(status = FALSE, data = NULL)
     trControl <- NULL
+    old_warn <- getOption("warn")
+    on.exit(options(warn = old_warn), add = TRUE)
+
+    tc_cfg <- model_details[["trControl"]]
+    tc_method <- if (is.null(tc_cfg[["method"]])) "repeatedcv" else tc_cfg[["method"]]
+    tc_number <- if (is.null(tc_cfg[["number"]])) 10 else as.integer(tc_cfg[["number"]])
+    tc_repeats <- if (is.null(tc_cfg[["repeats"]])) 2 else as.integer(tc_cfg[["repeats"]])
+    tc_save_preds <- if (is.null(tc_cfg[["savePredictions"]])) "final" else tc_cfg[["savePredictions"]]
+    tc_class_probs <- if (is.null(tc_cfg[["classProbs"]])) isTRUE(model_details$prob) else isTRUE(tc_cfg[["classProbs"]])
+    tc_summary_fn <- if (is.null(tc_cfg[["summaryFunction"]])) caret::multiClassSummary else tc_cfg[["summaryFunction"]]
+    tc_verbose <- if (is.null(tc_cfg[["verboseIter"]])) TRUE else isTRUE(tc_cfg[["verboseIter"]])
+    tc_parallel <- if (is.null(tc_cfg[["allowParallel"]])) TRUE else isTRUE(tc_cfg[["allowParallel"]])
+
+    # Guard k against very small training sets
+    if (tc_method %in% c("cv", "repeatedcv", "adaptive_cv") && nrow(data) >= 2) {
+        tc_number <- max(2L, min(tc_number, nrow(data)))
+        if (problemType == "classification") {
+            min_class_n <- min(table(data[[outcomeColumn]]))
+            if (is.finite(min_class_n) && min_class_n >= 2 && min_class_n < tc_number) {
+                cat(paste0("===> WARNING: Smallest training class has ", min_class_n, " samples (< ", tc_number, " folds); adjusting k-folds to ", min_class_n, "\r\n"))
+                tc_number <- as.integer(min_class_n)
+            }
+        }
+    }
 
     if(problemType == "classification"){
         trControl <- caret::trainControl(
-                method=ifelse(is.null(model_details[["trControl"]][["method"]]), "repeatedcv", model_details$trControl$method), 
+                method = tc_method,
                 ## Either the number of folds or number of resampling iterations
-                number=ifelse(is.null(model_details[["trControl"]][["number"]]), 10, model_details$trControl$number),
+                number = tc_number,
                 ## For repeated k-fold cross-validation only: the number of complete sets of folds to compute
-                repeats=ifelse(is.null(model_details[["trControl"]][["repeats"]]), 2, model_details$trControl$repeats), 
-                savePredictions =ifelse(is.null(model_details[["trControl"]][["savePredictions"]]), "final", model_details$trControl$savePredictions), 
-                classProbs=ifelse(is.null(model_details[["trControl"]][["classProbs"]]), model_details$prob, model_details$trControl$classProbs), 
-                summaryFunction=ifelse(is.null(model_details[["trControl"]][["summaryFunction"]]), caret::multiClassSummary, model_details$trControl$summaryFunction),
-                verboseIter=ifelse(is.null(model_details[["trControl"]][["verboseIter"]]), TRUE, model_details$trControl$verboseIter), 
-                allowParallel=ifelse(is.null(model_details[["trControl"]][["allowParallel"]]), TRUE, model_details$trControl$allowParallel)
+                repeats = tc_repeats,
+                savePredictions = tc_save_preds,
+                classProbs = tc_class_probs,
+                summaryFunction = tc_summary_fn,
+                verboseIter = tc_verbose,
+                allowParallel = tc_parallel
             )
     }else{
         trControl <- caret::trainControl(
-                method=ifelse(is.null(model_details[["trControl"]][["method"]]), "repeatedcv", model_details$trControl$method), 
+                method = tc_method,
                 ## Either the number of folds or number of resampling iterations
-                number=ifelse(is.null(model_details[["trControl"]][["number"]]), 10, model_details$trControl$number),
+                number = tc_number,
                 ## For repeated k-fold cross-validation only: the number of complete sets of folds to compute
-                repeats=ifelse(is.null(model_details[["trControl"]][["repeats"]]), 2, model_details$trControl$repeats), 
-                savePredictions =ifelse(is.null(model_details[["trControl"]][["savePredictions"]]), "final", model_details$trControl$savePredictions), 
-                # classProbs = TRUE, 
-                # summaryFunction = caret::multiClassSummary, 
-                verboseIter=ifelse(is.null(model_details[["trControl"]][["verboseIter"]]), TRUE, model_details$trControl$verboseIter), 
-                allowParallel=ifelse(is.null(model_details[["trControl"]][["allowParallel"]]), TRUE, model_details$trControl$allowParallel)
+                repeats = tc_repeats,
+                savePredictions = tc_save_preds,
+                verboseIter = tc_verbose,
+                allowParallel = tc_parallel
             )
     }
 
-    # Add arguments specific to models
-    if (is.character(model_details$internal_id) && model_details$internal_id == "ranger") {
-        trControl$importance <- "impurity"
+    # Normalize & validate preprocessing methods so caret::train fits them inside EVERY CV fold (zero leakage)
+    preProcess_clean <- if (exists("normalizePreProcessMethods", mode = "function")) {
+        normalizePreProcessMethods(preProcess)
+    } else if (!is.null(preProcess) && !is.logical(preProcess)) {
+        unique(as.character(unlist(preProcess)))
+    } else {
+        character(0)
+    }
+    if (length(preProcess_clean) == 0) {
+        preProcess_clean <- NULL
+    } else {
+        # Ensure zero-variance removal runs inside folds when scaling/pca/ica are requested
+        if (any(c("scale", "pca", "ica") %in% preProcess_clean) && !("zv" %in% preProcess_clean)) {
+            preProcess_clean <- c("zv", preProcess_clean)
+        }
+        n_pred_cols <- ncol(data) - 1L
+        if (n_pred_cols < 2L) {
+            preProcess_clean <- setdiff(preProcess_clean, c("pca", "ica", "corr", "knnImpute", "bagImpute", "spatialSign"))
+            if (length(preProcess_clean) == 0) preProcess_clean <- NULL
+        }
     }
 
     # Make a tuneList
     # The tuneLength parameter tells the algorithm to try different default values for the main parameter
-    tuneList <- caretModelSpec(model_details$internal_id, tuneLength=2, preProcess=preProcess)
+    tune_len <- if (!is.null(model_details[["tuneLength"]])) as.integer(model_details$tuneLength) else 2L
+    tuneList <- caretModelSpec(model_details$internal_id, tuneLength = tune_len, preProcess = preProcess_clean)
 
-    # Maybe we want to add model specific arguments
-    model_specific_args <- NULL
+    # Add model-specific arguments passed via `...` to the underlying engine
+    model_specific_args <- list()
     if(!is.null(model_details[["model_specific_args"]])){
         model_specific_args <- model_details$model_specific_args
     }
+    # ranger requires importance="impurity" via `...` (NOT trControl$importance) for caret::varImp()
+    if (is.character(model_details$internal_id) && length(model_details$internal_id) == 1 && model_details$internal_id == "ranger") {
+        if (is.null(model_specific_args$importance)) {
+            model_specific_args$importance <- "impurity"
+        }
+    }
 
-    if(!is.null(model_specific_args)){
+    if(length(model_specific_args) > 0){
         tuneList <- c(tuneList, model_specific_args)
     }
-    # TODO: Add indexes to trControl if they are missing
+
+    # Add shared CV resampling indexes across all models in the same resample.
+    # Extract target directly from data[[outcomeColumn]] instead of stats::model.frame() so NA rows
+    # in predictors are NOT dropped (which previously truncated the tail of outcome-sorted data!).
     if (!is.null(trControl) && is.null(trControl$index) && problemType == "classification") {
         cat(paste0("===> INFO: Adding indexes to trControl \r\n"))
-        
-        cachePath <- paste0(dataDir,"/folds/train_control_folds.RData")
-        trainFormula <- stats::as.formula(paste0("base::factor(", outcomeColumn, ") ~."))
-        target <- extractCaretTarget(trainFormula, data)
+
+        cachePath <- paste0(dataDir, "/folds/train_control_folds_", trControl$method, "_", trControl$number, "x", trControl$repeats, "_n", nrow(data), ".RData")
+        target <- base::as.factor(base::make.names(as.character(data[[outcomeColumn]])))
         folds <- checkCachedList(cachePath)
 
-        if(!is.null(folds)){
+        expected_len <- if (trControl$method == "repeatedcv") trControl$number * trControl$repeats else trControl$number
+        folds_valid <- !is.null(folds) && is.list(folds) && length(folds) == expected_len &&
+            all(vapply(folds, function(idx) length(idx) > 0 && all(idx >= 1L & idx <= nrow(data)), logical(1)))
+
+        if (folds_valid) {
             trControl$index <- folds
             rm(folds)
-        }else{
+        } else {
             trControl$index <- trControlFolds(x = trControl, y = target)$index
+            dir.create(dirname(cachePath), recursive = TRUE, showWarnings = FALSE)
             saveCachedList(cachePath, trControl$index)
         }
         ## Check is Train Control is valid
         trControl <- trControlCheck(x = trControl, y = target)
     }
 
-    ## Predefine seeds and cache it to use in all models across feature set
-    ## make a tuneList method to identify the seed structure and build seeds
-    ## resamplesNumber <- getResamplesNumber(tuneList)
-    ## cachePath <- paste0(dataDir,"/data/specific/seeds_",resampleID,"_",resamplesNumber,".RData")
-    ## cacheSeeds <- checkCachedList(cachePath)
-    ## if(!is.null(cacheSeeds)){
-    ##     mseeds <- cacheSeeds
-    ## }else{
-    ##     mseeds <- setSeeds(trControl, resamplesNumber)
-    ##     saveCachedList(cachePath, mseeds)
-    ## }
-    ## trControl$seeds <- mseeds
-
     ## Use matrix interface for classification problems
     if(model_details$interface == "matrix"){
-        data_x <- data[,!(names(data) %in% outcomeColumn)]
-        data_y <- data[,c(outcomeColumn)]
-        train_args <- list(data_x, base::as.factor(base::make.names(data_y)), trControl = trControl)
+        data_x <- data[, !(names(data) %in% outcomeColumn), drop = FALSE]
+        data_y <- data[[outcomeColumn]]
+        train_args <- list(x = data_x, y = base::as.factor(base::make.names(as.character(data_y))), trControl = trControl)
 
     }else if(model_details$interface == "formula"){
-        train_args <- list(stats::as.formula(paste0(outcomeColumn, " ~.")), data = data, trControl = trControl)
+        train_args <- list(form = stats::as.formula(paste0("`", outcomeColumn, "` ~ .")), data = data, trControl = trControl, na.action = quote(na.pass))
     }else{
         cat(paste0("===> ERROR: model_details$interface is not defined \r\n"))
         print(model_details)
-        die()
+        stop("model_details$interface is not defined")
     }
 
     model_time_start <- Sys.time()
-    cat(paste0("===> INFO: Model RAW training start: ",model_time_start," Timeout: ",model_details$process_timeout,"\r\n"))
+    cat(paste0("===> INFO: Model RAW training start: ",model_time_start," Timeout: ",model_details$process_timeout,"s (elapsed)\r\n"))
 
     train_args <- c(train_args, tuneList)
-    model.execution <- tryCatch( garbage <- R.utils::captureOutput(results$data <- R.utils::withTimeout(do.call(caret::train, train_args), substitute = FALSE, timeout=model_details$process_timeout, cpu=model_details$process_timeout, onTimeout = "error") ), error = function(e){ return(e) } )
+    # Use wall-clock elapsed timeout (cpu = Inf) so multi-core doMC workers do not cut timeout by 1/CORES
+    model.execution <- tryCatch(
+        garbage <- R.utils::captureOutput(
+            results$data <- R.utils::withTimeout(
+                do.call(caret::train, train_args),
+                elapsed = model_details$process_timeout,
+                cpu = Inf,
+                onTimeout = "error"
+            )
+        ),
+        error = function(e){ return(e) }
+    )
 
     model_time_end <- Sys.time()
     cat(paste0("===> INFO: Model RAW training end: ",model_time_end,"\r\n"))
 
-    # Ignore warnings while processing errors, actually we should move this to have training suppressed as well!?
     options(warn = -1)
     if(!inherits(model.execution, "error") && !inherits(results$data, 'try-error') && !is.null(results$data)){
         params <- results$data$modelInfo$parameters$parameter
@@ -271,12 +321,9 @@ caretTrainModel <- function(data, model_details, problemType, outcomeColumn, pre
             message <- base::geterrmessage()
             model.execution$message <- message
         }
-        # cat(paste0("===> ERROR: caretTrainModel: ",model.execution$message," \r\n"))
-        results$data <- model.execution$message
+        results$data <- if (inherits(model.execution, "condition")) conditionMessage(model.execution) else as.character(model.execution)
     }
-    # Restore default warning reporting
-    options(warn=0)
-
+    options(warn = old_warn)
 
     model_time_end <- Sys.time()
     time_passed <- as.numeric(ceiling(difftime(model_time_end, model_time_start,  units = c("secs"))))
@@ -294,30 +341,35 @@ caretTrainModel <- function(data, model_details, problemType, outcomeColumn, pre
 #' @param dataTesting Testing set data with features and outcomes
 #' @param outcomeColumn Name of the outcome column
 #' @param model_details model_details list
-#' @return data frame
+#' @return list(status, type, predictions, error)
 caretPredict <- function(trainingFit, dataTesting, outcomeColumn, model_details){
-    results <- list(status = TRUE, type = NULL, predictions = NULL)
+    results <- list(status = TRUE, type = NULL, predictions = NULL, error = NULL)
     predictOnData <- NULL
 
     if (is.null(dataTesting)) {
-        dataTesting <- trainingFit[[1]]$trainingData
+        dataTesting <- trainingFit$trainingData
         if (is.null(dataTesting)) {
-            cat(paste0("===> ERROR: caretPredict: Could not find training data in the first model \r\n"))
+            cat(paste0("===> ERROR: caretPredict: Could not find training data in the model \r\n"))
             results$status <- FALSE
+            results$error <- "Missing testing and training data"
         }
     }
 
-    ## Remove outcome column
-    if(model_details$interface == "matrix"){
-        predictOnData <- dataTesting[,!(names(dataTesting) %in% outcomeColumn)]
-    }else if(model_details$interface == "formula"){
-        predictOnData <- dataTesting
+    ## Remove outcome column (preserving data.frame structure for single-feature datasets)
+    if(results$status == TRUE){
+        if(model_details$interface == "matrix"){
+            predictOnData <- dataTesting[, !(names(dataTesting) %in% outcomeColumn), drop = FALSE]
+        }else if(model_details$interface == "formula"){
+            predictOnData <- dataTesting
+        }else{
+            predictOnData <- dataTesting[, !(names(dataTesting) %in% outcomeColumn), drop = FALSE]
+        }
     }
 
     if(results$status == TRUE){
         if (trainingFit$modelType == "Classification") {
             ## Check if probabilities are supported by model
-            if (trainingFit$control$classProbs) {
+            if (isTRUE(trainingFit$control$classProbs)) {
                 results$type <- "prob"
             } else {
                 results$type <- "raw"
@@ -327,94 +379,189 @@ caretPredict <- function(trainingFit, dataTesting, outcomeColumn, model_details)
         } else {
             cat(paste0("===> ERROR: caretPredict: Unknown modelType:", trainingFit$modelType," \r\n"))
             results$status <- FALSE
+            results$error <- paste0("Unknown modelType: ", trainingFit$modelType)
         }
-        ## Finally make predictions
+        ## Finally make predictions (caret::predict.train applies trainingFit$preProcess automatically)
         if(results$status == TRUE){
-            # Return probability predictions for only one of the classes as determined by
-            # configured default response class level
-            results$predictions <- tryCatch( caret::predict.train(trainingFit, type = results$type, newdata = predictOnData) , error = function(e){ 
-                cat(paste0("===> ERROR: caretPredict:caret::predict.train\r\n"))
-                return(NULL) 
-            })
+            pred_out <- tryCatch(
+                caret::predict.train(trainingFit, type = results$type, newdata = predictOnData, na.action = stats::na.pass),
+                error = function(e){
+                    cat(paste0("===> ERROR: caretPredict:caret::predict.train: ", conditionMessage(e), "\r\n"))
+                    return(e)
+                }
+            )
+            if (inherits(pred_out, "error") || is.null(pred_out)) {
+                results$status <- FALSE
+                results$predictions <- NULL
+                results$error <- if (inherits(pred_out, "error")) conditionMessage(pred_out) else "predict.train returned NULL"
+                return(results)
+            }
+            results$predictions <- pred_out
 
-            # model's inability to predict certain classes returns NA
-            if(!is.null(results$predictions) && any(is.na(results$predictions))){
-                cat(paste0("===> WARNING: Imputing (mean) NaN predictions\r\n"))
-                # Impute missing values in numeric columns with the mean
-                results$predictions <- tryCatch({
-                    # Convert factor columns to numeric to avoid issues in mutate_all
-                    results$predictions <- results$predictions %>% mutate(across(where(is.factor), as.numeric))
-                    
-                    # Impute missing values in numeric columns with the mean
-                    results$predictions %>%
-                        mutate(across(where(is.numeric), ~ ifelse(is.na(.), mean(., na.rm = TRUE), .)))
-                    
-                }, warning = function(w) {
-                    cat("===> WARNING: Issue with NaN imputation -", conditionMessage(w), "\n")
-                     return(NULL) 
-                }, error = function(e) {
-                    cat("===> ERROR: Failed to impute NaN predictions -", conditionMessage(e), "\n")
-                     return(NULL) 
-                })
-
-                # For Median use:
-                # preProcessMapping <- preProcessResample(results$predictions, c("medianImpute"), NULL, NULL)
-                # results$predictions <- preProcessMapping$datasetData
+            # Do NOT silently impute NA test predictions using test-set column means (leaks test distribution & breaks probability simplex).
+            if (results$type == "prob") {
+                if (is.matrix(results$predictions)) {
+                    results$predictions <- as.data.frame(results$predictions, check.names = FALSE)
+                }
+                if (is.data.frame(results$predictions)) {
+                    for (cn in colnames(results$predictions)) {
+                        if (is.numeric(results$predictions[[cn]])) {
+                            results$predictions[[cn]][is.nan(results$predictions[[cn]]) | is.infinite(results$predictions[[cn]])] <- NA_real_
+                        }
+                    }
+                    all_na_rows <- apply(results$predictions, 1, function(r) all(is.na(r)))
+                    if (all(all_na_rows)) {
+                        cat("===> ERROR: caretPredict produced all-NA/NaN probability predictions\r\n")
+                        results$status <- FALSE
+                        results$predictions <- NULL
+                        results$error <- "All probability predictions were NA/NaN"
+                    } else if (any(is.na(results$predictions))) {
+                        n_na_rows <- sum(apply(results$predictions, 1, function(r) any(is.na(r))))
+                        cat(paste0("===> WARNING: caretPredict returned NA/NaN probabilities for ", n_na_rows, " of ", nrow(results$predictions), " test rows (preserving NAs without test-set imputation)\r\n"))
+                    }
+                }
+            } else if (results$type == "raw") {
+                if (all(is.na(results$predictions))) {
+                    cat("===> ERROR: caretPredict produced all-NA raw predictions\r\n")
+                    results$status <- FALSE
+                    results$predictions <- NULL
+                    results$error <- "All raw predictions were NA"
+                } else if (any(is.na(results$predictions))) {
+                    cat(paste0("===> WARNING: caretPredict returned ", sum(is.na(results$predictions)), " NA raw predictions (preserving NAs)\r\n"))
+                }
             }
         }
     }
-
 
     return(results)
 }
 
 #' @title Perform RFE with caret
-#' @description Perform RFE with caret and return list of rel avant predictors
-#' @param data Data frame with features and outcome
+#' @description Perform RFE with caret and return list of relevant predictors
+#' @param data Data frame with features and outcome (training partition ONLY)
 #' @param model_details Details frame of current model
-#' @param problemType classification or regression
 #' @param outcomeColumn Name of the outcome column in data
-#' @return predictors
-recursiveFeatureElimination <- function(data, model_details, outcomeColumn){
+#' @return list(status, modelData, modelPredictors)
+recursiveFeatureElimination <- function(data, model_details, outcomeColumn, preProcessMethods = NULL){
     set.seed(1337)
-    
+    old_warn <- getOption("warn")
+    on.exit(options(warn = old_warn), add = TRUE)
+
     # Initialize results list
     results <- list(status = FALSE, modelData = NULL, modelPredictors = NULL)
 
+    # Separate predictor variables and outcome variable (drop = FALSE protects 1-feature datasets)
+    data_x <- data[, !(names(data) %in% outcomeColumn), drop = FALSE]
+    data_y <- base::as.factor(base::make.names(as.character(data[[outcomeColumn]])))
 
-    #save(data, file = "/tmp/data")
-    #save(model_details, file = "/tmp/model_details")
-    #save(outcomeColumn, file = "/tmp/outcomeColumn")
+    if (ncol(data_x) < 1) {
+        results$modelData <- "No predictor columns available for RFE"
+        return(results)
+    }
+
+    k_folds <- max(2L, min(10L, nrow(data_x)))
+    min_class_n <- min(table(data_y))
+    if (is.finite(min_class_n) && min_class_n >= 2 && min_class_n < k_folds) {
+        k_folds <- as.integer(min_class_n)
+    }
+
+    # Dimension-preserving inner-fold preprocessing (imputation + scaling/transforms fit strictly per RFE fold)
+    dim_preserving_allowed <- c("medianImpute", "bagImpute", "knnImpute", "expoTrans", "YeoJohnson", "BoxCox", "center", "scale", "range", "spatialSign")
+    fold_pp_methods <- intersect(dim_preserving_allowed, as.character(preProcessMethods))
+    if (anyNA(data_x) && !any(c("medianImpute", "bagImpute", "knnImpute") %in% fold_pp_methods)) {
+        fold_pp_methods <- c("medianImpute", fold_pp_methods)
+    }
+
+    rfe_funcs <- caret::rfFuncs
+    if (length(fold_pp_methods) > 0L) {
+        rfe_funcs$fit <- function(x, y, first, last, ...) {
+            x_df <- as.data.frame(x)
+            eff_methods <- fold_pp_methods
+            if (ncol(x_df) < 2L) {
+                eff_methods <- setdiff(eff_methods, c("knnImpute", "bagImpute", "spatialSign"))
+            }
+            pp_obj <- NULL
+            if (length(eff_methods) > 0L) {
+                pp_obj <- tryCatch(caret::preProcess(x_df, method = eff_methods), error = function(e) NULL)
+                if (!is.null(pp_obj)) {
+                    x_df <- tryCatch(stats::predict(pp_obj, x_df), error = function(e) x_df)
+                }
+            }
+            # Fallback fold-training median imputation for any remaining NAs (randomForest rejects NA)
+            fold_meds <- vapply(x_df, function(col) {
+                if (is.numeric(col)) {
+                    m <- stats::median(col, na.rm = TRUE)
+                    if (is.finite(m)) m else 0
+                } else {
+                    NA_real_
+                }
+            }, numeric(1))
+            if (anyNA(x_df)) {
+                for (cn in names(x_df)) {
+                    if (is.numeric(x_df[[cn]]) && anyNA(x_df[[cn]])) {
+                        x_df[[cn]][is.na(x_df[[cn]])] <- fold_meds[[cn]]
+                    }
+                }
+            }
+            fit_obj <- caret::rfFuncs$fit(x_df, y, first, last, ...)
+            attr(fit_obj, "pandora_rfe_pp") <- pp_obj
+            attr(fit_obj, "pandora_rfe_meds") <- fold_meds
+            fit_obj
+        }
+        rfe_funcs$pred <- function(object, x) {
+            x_df <- as.data.frame(x)
+            pp_obj <- attr(object, "pandora_rfe_pp")
+            fold_meds <- attr(object, "pandora_rfe_meds")
+            if (!is.null(pp_obj)) {
+                x_df <- tryCatch(stats::predict(pp_obj, x_df), error = function(e) x_df)
+            }
+            if (anyNA(x_df) && !is.null(fold_meds)) {
+                for (cn in intersect(names(x_df), names(fold_meds))) {
+                    if (is.numeric(x_df[[cn]]) && anyNA(x_df[[cn]])) {
+                        x_df[[cn]][is.na(x_df[[cn]])] <- fold_meds[[cn]]
+                    }
+                }
+            }
+            caret::rfFuncs$pred(object, x_df)
+        }
+    }
 
     # Set up RFE control
     rfeControl <- caret::rfeControl(
         method = "repeatedcv",
-        number = 10,
+        number = k_folds,
         repeats = 5,
-        functions = caret::rfFuncs, 
+        functions = rfe_funcs,
         returnResamp = "all",
         saveDetails = TRUE,
         allowParallel = TRUE
     )
 
-
-    # Separate predictor variables and outcome variable
-    data_x <- data[,!(names(data) %in% outcomeColumn)]
-    data_y <- data[,c(outcomeColumn)]
-
-    # subset_size_seq <- generateRFESizes(data_x)
-
+    # Avoid evaluating 1..20000 subsets on high-dimensional omics datasets
+    subset_sizes <- if (ncol(data_x) <= 50) {
+        seq_len(ncol(data_x))
+    } else if (exists("generateRFESizes", mode = "function")) {
+        generateRFESizes(data_x)
+    } else {
+        unique(as.integer(round(seq(1, ncol(data_x), length.out = 25))))
+    }
 
     # Set up training arguments
-    train_args <- list(data_x, base::as.factor(base::make.names(data_y)), sizes = c(1:ncol(data_x)), rfeControl = rfeControl)
+    train_args <- list(x = data_x, y = data_y, sizes = subset_sizes, rfeControl = rfeControl)
 
-    model.execution <- tryCatch( garbage <- R.utils::captureOutput(results$modelData <- R.utils::withTimeout(do.call(caret::rfe, train_args), 
-        timeout=model_details$process_timeout,
-        onTimeout = "error") ), error = function(e){ return(e) } )
+    model.execution <- tryCatch(
+        garbage <- R.utils::captureOutput(
+            results$modelData <- R.utils::withTimeout(
+                do.call(caret::rfe, train_args),
+                elapsed = model_details$process_timeout,
+                cpu = Inf,
+                onTimeout = "error"
+            )
+        ),
+        error = function(e){ return(e) }
+    )
 
-    # Suppress warnings temporarily
     options(warn = -1)
-
     if(!inherits(model.execution, "error") && !inherits(results$modelData, 'try-error') && !is.null(results$modelData)){
         results$status <- TRUE
     }else{
@@ -422,12 +569,9 @@ recursiveFeatureElimination <- function(data, model_details, outcomeColumn){
             message <- base::geterrmessage()
             model.execution$message <- message
         }
-        # cat(paste0("===> ERROR: caretTrainModel: ",model.execution$message," \r\n"))
-        results$modelData <- model.execution$message
+        results$modelData <- if (inherits(model.execution, "condition")) conditionMessage(model.execution) else as.character(model.execution)
     }
-
-    # Restore default warning reporting
-    options(warn=0)
+    options(warn = old_warn)
 
     if(results$status == TRUE){
         results$modelPredictors <- caret::predictors(results$modelData)

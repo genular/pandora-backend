@@ -1,8 +1,47 @@
 # Helper function to normalize scores with NA handling
 #' @keywords internal
 normalize <- function(x) {
-    if (max(x) == min(x)) return(rep(0.5, length(x)))  # Middle ground if no range
-    (x - min(x)) / (max(x) - min(x))
+    x <- as.numeric(x)
+    valid <- is.finite(x)
+    if (!any(valid)) return(rep(NA_real_, length(x)))
+    rng <- range(x[valid])
+    if (rng[2] == rng[1]) {
+        out <- rep(NA_real_, length(x))
+        out[valid] <- 0.5
+        return(out)
+    }
+    (x - rng[1]) / (rng[2] - rng[1])
+}
+
+#' @title Safe ggplot2 theme resolver
+#' @description Resolves a ggplot2 theme name against an explicit allowlist instead of eval(parse(...))
+#' @param theme_name character
+#' @param default character
+#' @return ggplot2 theme object
+safe_ggplot_theme <- function(theme_name, default = "theme_gray") {
+    allowed <- list(
+        theme_gray = ggplot2::theme_gray,
+        theme_grey = ggplot2::theme_grey,
+        theme_bw = ggplot2::theme_bw,
+        theme_linedraw = ggplot2::theme_linedraw,
+        theme_light = ggplot2::theme_light,
+        theme_dark = ggplot2::theme_dark,
+        theme_minimal = ggplot2::theme_minimal,
+        theme_classic = ggplot2::theme_classic,
+        theme_void = ggplot2::theme_void
+    )
+    key <- if (is.character(theme_name) && length(theme_name) == 1 && !is.na(theme_name) && theme_name %in% names(allowed)) {
+        theme_name
+    } else {
+        default
+    }
+    allowed[[key]]()
+}
+
+#' @title Null/empty coalescing helper
+#' @keywords internal
+`%||%` <- function(a, b) {
+    if (is.null(a)) b else a
 }
 
 #' @title Checks process is running
@@ -347,13 +386,27 @@ all.is.numeric <- function(x, extras=c('.','NA'))
 }
 
 #' @title Round dataframe
-#' @description Round only numeric dataframe
-#' @param x
-#' @param extras
-#' @return boolean
+#' @description Round only numeric columns of a data.frame or numeric matrix
+#' @param df data.frame or matrix
+#' @param digits integer
+#' @return data.frame or matrix (or NULL if input is NULL)
 round_df <- function(df, digits) {
+  if (is.null(df)) {
+    return(NULL)
+  }
+  if (is.matrix(df)) {
+    if (is.numeric(df)) {
+      return(round(df, digits = digits))
+    }
+    df <- as.data.frame(df, stringsAsFactors = FALSE)
+  }
+  if (!is.data.frame(df) || ncol(df) == 0) {
+    return(df)
+  }
   nums <- vapply(df, is.numeric, FUN.VALUE = logical(1))
-  df[,nums] <- round(df[,nums], digits = digits)
+  if (any(nums)) {
+    df[, nums] <- lapply(df[, nums, drop = FALSE], round, digits = digits)
+  }
   return(df)
 }
 
@@ -446,73 +499,102 @@ getPreviouslySavedResponse <- function(plot_unique_hash, response_data, check_co
 #' @param time_out
 #' @return boolean
 executeSystemCommand <- function(cmd_string, time_out = 300){
+    old_warn <- getOption("warn")
+    on.exit(options(warn = old_warn), add = TRUE)
+
     input_args <- list(
         cmd_string,
-        timeout=time_out
+        timeout = time_out
     )
 
     cmd_out <- FALSE
     cmd_out_status <- FALSE
 
-    process.execution <- tryCatch( garbage <- R.utils::captureOutput(cmd_out <- R.utils::withTimeout(
-        do.call(system, input_args), 
-        timeout=time_out - 2, 
-        onTimeout = "error") ), 
-        error = function(e){ return(e) } )
+    process.execution <- tryCatch(
+        garbage <- R.utils::captureOutput(
+            cmd_out <- R.utils::withTimeout(
+                do.call(system, input_args),
+                elapsed = max(1, time_out - 2),
+                cpu = Inf,
+                onTimeout = "error"
+            )
+        ),
+        error = function(e) { return(e) }
+    )
 
     options(warn = -1)
-    if(!inherits(process.execution, "error") && !inherits(cmd_out, 'try-error')){
-        cmd_out_status <- TRUE
-    }else{
-        if(inherits(cmd_out, 'try-error')){
+    if (!inherits(process.execution, "error") && !inherits(cmd_out, "try-error")) {
+        cmd_out_status <- if (is.numeric(cmd_out) && length(cmd_out) == 1L) (cmd_out == 0) else TRUE
+    } else {
+        if (inherits(cmd_out, "try-error")) {
             message <- base::geterrmessage()
             process.execution$message <- message
         }
         cmd_out <- process.execution$message
     }
 
-    if(cmd_out != FALSE){
+    if (!isFALSE(cmd_out) && !identical(cmd_out, 0L) && !identical(cmd_out, 0)) {
         print(cmd_out)
     }
 
-    # Restore default warning reporting
-    options(warn=0)
     return(cmd_out_status)
 }
 
-convertSVGtoPNG <- function(tmp_path) {
-    tmp_path_png <- stringr::str_replace(tmp_path, ".svg", ".png")
-    command <- paste0(which_cmd("rsvg-convert"), " ", tmp_path, " -f png --dpi-x 300 --dpi-y 300 -o ", tmp_path_png)
-    
+convertSVGtoPNG <- function(tmp_path, dpi = 150) {
+    if (is.null(tmp_path) || isFALSE(tmp_path) || is.na(tmp_path) || !file.exists(tmp_path)) {
+        return(NULL)
+    }
+    tmp_path_png <- sub("\\.svg$", ".png", tmp_path, ignore.case = TRUE)
+    rsvg_bin <- Sys.which("rsvg-convert")
+    if (!nzchar(rsvg_bin)) {
+        message("==> Error during SVG to PNG conversion: rsvg-convert not found on PATH")
+        return(NULL)
+    }
+    dpi_val <- suppressWarnings(as.integer(dpi))
+    if (length(dpi_val) != 1L || is.na(dpi_val) || dpi_val < 36L || dpi_val > 600L) {
+        dpi_val <- 150L
+    }
+    command <- paste(
+        shQuote(unname(rsvg_bin)),
+        shQuote(tmp_path),
+        sprintf("-f png --dpi-x %d --dpi-y %d -o", dpi_val, dpi_val),
+        shQuote(tmp_path_png)
+    )
+
     png_data <- tryCatch({
-        # Execute command and check output
         cmd_out <- executeSystemCommand(command, 1000)
-        
-        if (cmd_out == FALSE) {
+
+        if (isFALSE(cmd_out) || !file.exists(tmp_path_png)) {
             stop("SVG conversion command failed.")
         }
-        
-        # Read and encode the PNG data if command succeeds
-        as.character(RCurl::base64Encode(readBin(tmp_path_png, "raw", n = file.info(tmp_path_png)$size), "txt"))
-        
+
+        png_size <- file.info(tmp_path_png)$size
+        if (is.na(png_size) || png_size <= 0) {
+            stop("Generated PNG file is empty.")
+        }
+
+        png_encoded <- as.character(RCurl::base64Encode(readBin(tmp_path_png, "raw", n = png_size), "txt"))
+        attributes(png_encoded) <- NULL
+        png_encoded
     }, error = function(e) {
-        # Log error if desired
         message("==> Error during SVG to PNG conversion: ", e$message)
-        NULL  # Return NULL if any error occurs
-    }, warning = function(w) {
-        # Log warning if desired
-        message("==> Warning during SVG to PNG conversion: ", w$message)
-        NULL  # Return NULL if any warning occurs
+        NULL
     })
-    
+
     return(png_data)
 }
 
 ## This function is used to generated SVG string from path
 ## TODO: optimize SVG using svgo package
 optimizeSVGFile <- function(tmp_path){
+    if (is.null(tmp_path) || isFALSE(tmp_path) || is.na(tmp_path) || !file.exists(tmp_path)) {
+        return(FALSE)
+    }
 
     size_bytes <- file.info(tmp_path)$size
+    if (is.na(size_bytes) || size_bytes <= 0) {
+        return(FALSE)
+    }
     size_mb <- ceiling(size_bytes / 1000000)
 
     # Read the raw data from the file
@@ -608,34 +690,45 @@ loadDataFromFileSystem <- function(selectedFilePath, header = T, sep = ',', stri
     return(dataset)
 }
 
-#' @title convert_to_numeric 
-#' @description It then calculates the percentage of numeric values (`num_perc`) by dividing `num_count` by the total length of the column. 
-## If `num_perc` is greater than 10%, the column is converted to numeric using `as.numeric()` and the original data frame is modified. 
-convert_to_numeric <- function(data) {
-  # Validate input
+#' @title convert_to_numeric
+#' @description Computes the percentage of non-missing values that parse cleanly as numeric (`num_perc`).
+#' If `num_perc >= threshold` (default 0.85), converts character columns to numeric without destroying
+#' mixed categorical columns.
+convert_to_numeric <- function(data, threshold = 0.85, excludeColumns = character(0)) {
+    # Validate input
     if (!is.data.frame(data)) {
         print(paste0("=====> ERROR: The input 'data' must be a dataframe."))
-        return(dataset)
+        return(data)
     }
+    if (nrow(data) == 0 || ncol(data) == 0) {
+        return(data)
+    }
+
+    missing_tokens <- c("", "na", "nan", "null", "n/a", ".")
 
     # Loop over columns
     for (col in names(data)) {
-        # Only convert if column is not already numeric
-        if (!is.numeric(data[[col]])) {
-            # Attempt to convert to numeric and suppress warnings
-            numeric_attempt <- suppressWarnings(as.numeric(data[[col]]))
+        if (col %in% excludeColumns) {
+            next
+        }
+        col_vals <- data[[col]]
+        # Only attempt conversion on character columns (do not coerce numeric, logical, Date, POSIXt, etc.)
+        if (is.character(col_vals)) {
+            trimmed <- trimws(col_vals)
+            non_missing_mask <- !is.na(trimmed) & !(tolower(trimmed) %in% missing_tokens)
+            non_missing_count <- sum(non_missing_mask)
+            if (non_missing_count == 0) {
+                next
+            }
+            numeric_non_missing <- suppressWarnings(as.numeric(trimmed[non_missing_mask]))
+            num_count <- sum(!is.na(numeric_non_missing))
+            num_perc <- num_count / non_missing_count
 
-            # Count number of successfully converted numeric values
-            num_count <- sum(!is.na(numeric_attempt))
-
-            # Calculate percentage of numeric values
-            num_perc <- num_count / length(data[[col]])
-
-            # Convert column to numeric if more than 10% is numeric
-            if (num_perc > 0.10) {
-                cat("=====> INFO: Converting column '", col, "' to numeric. Percentage of numeric values: ", num_perc * 100, "%\n", sep="")
-                # Use the already converted values to avoid re-conversion
-                data[[col]] <- numeric_attempt
+            if (is.finite(num_perc) && num_perc >= threshold) {
+                cat("=====> INFO: Converting column '", col, "' to numeric. Non-missing numeric percentage: ", round(num_perc * 100, 2), "%\n", sep = "")
+                out_vec <- rep(NA_real_, length(col_vals))
+                out_vec[non_missing_mask] <- numeric_non_missing
+                data[[col]] <- out_vec
             }
         }
     }

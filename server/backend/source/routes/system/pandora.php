@@ -159,13 +159,59 @@ $app->get('/backend/system/pandora/header/{selectedFiles:.*}/suggest/{userInput:
         if (isset($fileDetails["details"]["header"])) {
             if (is_array($fileDetails["details"]["header"]["formatted"])) {
                 $message = $fileDetails["details"]["header"]["formatted"];
-                if (trim($userInput) !== "") {
-                    usort($message, function ($a, $b) use ($userInput) {
-                        similar_text($userInput, $a["original"], $percentA);
-                        similar_text($userInput, $b["original"], $percentB);
+                $query = trim((string)$userInput);
+                if ($query !== "") {
+                    $queryLower = strtolower($query);
+                    $exactMatches = [];
+                    $prefixMatches = [];
+                    $substringMatches = [];
+                    $otherEntries = [];
 
-                        return $percentA === $percentB ? 0 : ($percentA > $percentB ? -1 : 1);
+                    foreach ($message as $idx => $item) {
+                        $col = isset($item["original"]) ? (string)$item["original"] : "";
+                        $pos = stripos($col, $query);
+                        if ($pos === 0 && strlen($col) === strlen($query)) {
+                            $exactMatches[] = $item;
+                        } elseif ($pos === 0) {
+                            $prefixMatches[] = ["item" => $item, "len" => strlen($col), "idx" => $idx];
+                        } elseif ($pos !== false) {
+                            $substringMatches[] = ["item" => $item, "pos" => $pos, "len" => strlen($col), "idx" => $idx];
+                        } else {
+                            $otherEntries[] = ["item" => $item, "col" => strtolower($col), "idx" => $idx];
+                        }
+                    }
+
+                    usort($prefixMatches, function ($a, $b) {
+                        return ($a["len"] <=> $b["len"]) ?: ($a["idx"] <=> $b["idx"]);
                     });
+                    usort($substringMatches, function ($a, $b) {
+                        return ($a["pos"] <=> $b["pos"]) ?: ($a["len"] <=> $b["len"]) ?: ($a["idx"] <=> $b["idx"]);
+                    });
+
+                    $ranked = array_merge(
+                        $exactMatches,
+                        array_column($prefixMatches, "item"),
+                        array_column($substringMatches, "item")
+                    );
+
+                    if (count($ranked) < 50 && !empty($otherEntries)) {
+                        foreach ($otherEntries as &$entry) {
+                            $percent = 0.0;
+                            similar_text($queryLower, $entry["col"], $percent);
+                            $entry["score"] = $percent;
+                        }
+                        unset($entry);
+                        usort($otherEntries, function ($a, $b) {
+                            if ($a["score"] === $b["score"]) {
+                                return $a["idx"] <=> $b["idx"];
+                            }
+                            return $a["score"] > $b["score"] ? -1 : 1;
+                        });
+                        $needed = 50 - count($ranked);
+                        $ranked = array_merge($ranked, array_column(array_slice($otherEntries, 0, $needed), "item"));
+                    }
+
+                    $message = $ranked;
                 }
                 $message = array_slice($message, 0, 50);
                 $message = array_values($message);
@@ -305,8 +351,9 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
                 $resamples = $DatasetIntersection->generateDataPresets($tempFilePath, $selectedOutcome, $allSelectedFeatures, $submitData["extraction"], $backwardSelection, $isImpute);
 
 
-                // If we didn't do multi-set intersection or impute check if some of the columns contain Invalid data
-                if ($isImpute === false && $submitData["extraction"] === false && count($resamples["info"]["invalidColumns"]) > 0) {
+                // If we didn't do multi-set intersection, check if some selected feature columns contain invalid non-numeric text
+                // (Under imputation, missing tokens are allowed, while genuine non-numeric text columns are still flagged)
+                if ($submitData["extraction"] === false && count($resamples["info"]["invalidColumns"]) > 0) {
                     foreach ($resamples["info"]["invalidColumns"] as $invalidColumn) {
                         $originalColumnKey = array_search($invalidColumn, array_column($submitData["selectedFeatures"], 'remapped'));
                         if (isset($submitData["selectedFeatures"][$originalColumnKey])) {
@@ -376,7 +423,9 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
             } else {
                 array_push($queue_message, ["msg_info" => "no_resamples"]);
             }
-            // @unlink($tempFilePath);
+            if (file_exists($tempFilePath)) {
+                @unlink($tempFilePath);
+            }
         } else {
             $success = false;
             array_push($queue_message, ["msg_info" => "queue_exists"]);
@@ -479,8 +528,6 @@ $app->post('/backend/system/pandora/dataset-queue', function (Request $request, 
  * @return Response JSON response indicating whether the cancellation was successful.
  */
 $app->post('/backend/system/pandora/dataset-queue/cancel', function (Request $request, Response $response, array $args) {
-    $success = true;
-
     $DatasetQueue = $this->get('PANDORA\Dataset\DatasetQueue');
 
     $user_details = $request->getAttribute('user');
@@ -490,14 +537,127 @@ $app->post('/backend/system/pandora/dataset-queue/cancel', function (Request $re
     $submitData = array();
 
     if (isset($post['submitData'])) {
-        $submitData = json_decode(base64_decode(urldecode($post['submitData'])), true);
+        $decoded = json_decode(base64_decode(urldecode($post['submitData'])), true);
+        if (is_array($decoded)) {
+            $submitData = $decoded;
+        }
     }
 
-    if (isset($submitData['queueID'])) {
-        $DatasetQueue->setProcessingStatus($submitData['queueID'], 2);
+    $queueID = isset($submitData['queueID']) ? intval($submitData['queueID']) : 0;
+    if ($queueID <= 0) {
+        return $response->withJson(["success" => false, "message" => "Invalid queue ID."], 400);
     }
 
-    return $response->withJson(["success" => $success]);
+    $queueDetails = $DatasetQueue->isOwner($user_id, $queueID);
+    if (!$queueDetails) {
+        return $response->withJson(["success" => false, "message" => "Queue not found or access denied."], 403);
+    }
+
+    $DatasetQueue->setProcessingStatus($queueID, 2);
+
+    return $response->withJson(["success" => true, "message" => "Task canceled."]);
+});
+
+/**
+ * Cooperatively pauses a queued or running dataset queue task.
+ *
+ * Writes the stop flag file monitored by cron/main.R (/tmp/stop_cron_analysis_<id>)
+ * and transitions active tasks (status 0, 1, 3, 4, 8) to status 7 (user paused).
+ */
+$app->post('/backend/system/pandora/dataset-queue/pause', function (Request $request, Response $response, array $args) {
+    $DatasetQueue = $this->get('PANDORA\Dataset\DatasetQueue');
+
+    $user_details = $request->getAttribute('user');
+    $user_id = $user_details['user_id'];
+
+    $post = $request->getParsedBody();
+    $submitData = array();
+
+    if (isset($post['submitData'])) {
+        $decoded = json_decode(base64_decode(urldecode($post['submitData'])), true);
+        if (is_array($decoded)) {
+            $submitData = $decoded;
+        }
+    }
+
+    $queueID = isset($submitData['queueID']) ? intval($submitData['queueID']) : 0;
+    if ($queueID <= 0) {
+        return $response->withJson(["success" => false, "message" => "Invalid queue ID."], 400);
+    }
+
+    $queueDetails = $DatasetQueue->isOwner($user_id, $queueID);
+    if (!$queueDetails) {
+        return $response->withJson(["success" => false, "message" => "Queue not found or access denied."], 403);
+    }
+
+    $currentStatus = isset($queueDetails['status']) ? intval($queueDetails['status']) : -1;
+    if ($currentStatus === 7) {
+        return $response->withJson(["success" => true, "message" => "Task is already paused."]);
+    }
+
+    if (!in_array($currentStatus, [0, 1, 3, 4, 8], true)) {
+        return $response->withJson(["success" => false, "message" => "Task cannot be paused in its current state."], 409);
+    }
+
+    $stopFlagPath = "/tmp/stop_cron_analysis_" . $queueID;
+    @touch($stopFlagPath);
+    @chmod($stopFlagPath, 0666);
+
+    $DatasetQueue->setProcessingStatus($queueID, 7);
+
+    return $response->withJson(["success" => true, "message" => "Task pause requested."]);
+});
+
+/**
+ * Resumes a previously paused dataset queue task.
+ *
+ * Removes any pending stop flag file (/tmp/stop_cron_analysis_<id>) and transitions
+ * status from 7 (user paused) to 8 (user resumed), which cron/main.R picks up via
+ * getProcessingEntries() (status IN (1, 3, 4, 8)).
+ */
+$app->post('/backend/system/pandora/dataset-queue/resume', function (Request $request, Response $response, array $args) {
+    $DatasetQueue = $this->get('PANDORA\Dataset\DatasetQueue');
+
+    $user_details = $request->getAttribute('user');
+    $user_id = $user_details['user_id'];
+
+    $post = $request->getParsedBody();
+    $submitData = array();
+
+    if (isset($post['submitData'])) {
+        $decoded = json_decode(base64_decode(urldecode($post['submitData'])), true);
+        if (is_array($decoded)) {
+            $submitData = $decoded;
+        }
+    }
+
+    $queueID = isset($submitData['queueID']) ? intval($submitData['queueID']) : 0;
+    if ($queueID <= 0) {
+        return $response->withJson(["success" => false, "message" => "Invalid queue ID."], 400);
+    }
+
+    $queueDetails = $DatasetQueue->isOwner($user_id, $queueID);
+    if (!$queueDetails) {
+        return $response->withJson(["success" => false, "message" => "Queue not found or access denied."], 403);
+    }
+
+    $currentStatus = isset($queueDetails['status']) ? intval($queueDetails['status']) : -1;
+    if ($currentStatus === 8) {
+        return $response->withJson(["success" => true, "message" => "Task resumed."]);
+    }
+
+    if ($currentStatus !== 7) {
+        return $response->withJson(["success" => false, "message" => "Only paused tasks can be resumed."], 409);
+    }
+
+    $stopFlagPath = "/tmp/stop_cron_analysis_" . $queueID;
+    if (file_exists($stopFlagPath)) {
+        @unlink($stopFlagPath);
+    }
+
+    $DatasetQueue->setProcessingStatus($queueID, 8);
+
+    return $response->withJson(["success" => true, "message" => "Task resumed."]);
 });
 
 /**

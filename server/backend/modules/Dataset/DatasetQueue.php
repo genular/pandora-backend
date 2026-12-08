@@ -252,7 +252,7 @@ class DatasetQueue {
 	                dataset_queue.extraction AS queueExtraction,
 	                dataset_queue.sparsity AS sparsity,
 	                users.username  AS username,
-	                COUNT(dataset_resamples.id) AS resamplesTotal,
+	                COUNT(DISTINCT dataset_resamples.id) AS resamplesTotal,
 	                COUNT(models.id) AS modelsTotal,
 	                SUM(CASE WHEN models.status > 0 THEN 1 ELSE 0 END) AS modelsSuccess
 

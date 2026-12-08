@@ -26,11 +26,13 @@ $app->get('/backend/queue/list', function (Request $request, Response $response,
 	$filters = [];
 	$queueID = $request->getQueryParam('queueID', null);
 	// Only numeric filters are supported
-	preg_match_all('!\d+!', $queueID, $matches);
-	if (count($matches[0]) > 0) {
-		$filters = array(
-			"dataset_queue.id" => $matches[0],
-		);
+	if ($queueID !== null && $queueID !== '') {
+		preg_match_all('!\d+!', (string) $queueID, $matches);
+		if (count($matches[0]) > 0) {
+			$filters = array(
+				"dataset_queue.id" => $matches[0],
+			);
+		}
 	}
 
 	$DatasetQueue = $this->get('PANDORA\Dataset\DatasetQueue');
@@ -170,14 +172,14 @@ $app->get('/backend/queue/exploration/list', function (Request $request, Respons
 			$modelsList = $Models->getDatasetResamplesModels($resamplesListIDs, $user_id);
 
 			$modelsListIDs = array_column($modelsList, 'modelID');
-			list($modelsPerformace, $modelsPerformaceVariables) = $ModelsPerformance->getPerformaceVariables($modelsListIDs, "modelID", "MAX", $measurements, $selectedOutcomeOptionsIDs);
+			list($modelsPerformace, $modelsPerformaceVariables) = $ModelsPerformance->getPerformaceVariables($modelsListIDs, "modelID", "AVG", $measurements, $selectedOutcomeOptionsIDs);
 
 			$modelsList = $Models->assignMesurmentsToModels($modelsList, $modelsPerformace, $modelsPerformaceVariables);
 
 			$modelsListNameIDs = array_column($modelsList, 'modelName');
 
 			$ModelsPackages = $this->get('PANDORA\Models\ModelsPackages');
-			$modelPackagesDetails = $ModelsPackages->getPackages(1, null, $modelsListNameIDs);
+			$modelPackagesDetails = !empty($modelsListNameIDs) ? $ModelsPackages->getPackages(1, null, $modelsListNameIDs) : [];
 
 			$modelsList = $Models->assignPackageDetailsToModels($modelsList, $modelPackagesDetails);
 			// Custom sorting function using usort
@@ -214,20 +216,24 @@ $app->get('/backend/queue/exploration/list', function (Request $request, Respons
 			        'TrainlogLoss',
 			        'TrainprAUC'
 			    ];
+			    $lowerIsBetter = ['TrainlogLoss', 'RMSE', 'MAE'];
 			    
 			    foreach ($metrics as $metric) {
-			        // Assign -INF if metric is missing to ensure models with missing metrics are ranked lower
-			        $aMetric = isset($a['performance'][$metric]) ? $a['performance'][$metric] : -INF;
-			        $bMetric = isset($b['performance'][$metric]) ? $b['performance'][$metric] : -INF;
+			        $ascending = in_array($metric, $lowerIsBetter, true);
+			        // Rank models with missing metrics lower in either sort direction
+			        $defaultMissing = $ascending ? INF : -INF;
+			        $aMetric = isset($a['performance'][$metric]) ? $a['performance'][$metric] : $defaultMissing;
+			        $bMetric = isset($b['performance'][$metric]) ? $b['performance'][$metric] : $defaultMissing;
 
-			        // Compare the current metric, prioritizing higher values
 			        if ($aMetric != $bMetric) {
+			            if ($ascending) {
+			                return $aMetric > $bMetric ? 1 : -1;
+			            }
 			            return $aMetric < $bMetric ? 1 : -1;
 			        }
 			    }
 
 			    // If all compared metrics are equal or missing, sort by modelID as a last resort
-			    // This ensures a consistent order even if performance metrics are the same
 			    return $a['modelID'] - $b['modelID'];
 			});
 

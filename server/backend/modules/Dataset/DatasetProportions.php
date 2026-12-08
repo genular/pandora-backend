@@ -139,9 +139,7 @@ class DatasetProportions {
 			if (!isset($td[$dValue["resampleID"]][$dValue["original"]][$dValue["dataset"]][$dValue["value_type"]][$class_original])) {
 				$td[$dValue["resampleID"]][$dValue["original"]][$dValue["dataset"]][$dValue["value_type"]][$class_original] = $dValue["value"];
 			} else {
-				var_dump("proportions error");
-				var_dump($dValue);
-				exit;
+				$this->logger->addWarning("==> WARNING: Duplicate proportion entry skipped in mergeProportions: " . json_encode($dValue));
 			}
 		}
 
@@ -173,6 +171,9 @@ class DatasetProportions {
 	 * @return [type]        [description]
 	 */
 	public function getDatasetResamplesProportions($drids) {
+		if (!is_array($drids) || count($drids) === 0) {
+			return [];
+		}
 
 		$drids = join(',', array_map('intval', $drids));
 
@@ -242,7 +243,7 @@ class DatasetProportions {
 			$this->table_name,
 			[
 				"class_name",
-				"result" => Medoo::raw('SUM(<result>)'),
+				"result" => Medoo::raw('MAX(<result>)'),
 			],
 			[
 				"measurement_type" => 6,
@@ -250,7 +251,6 @@ class DatasetProportions {
 				"drid" => $resampleIDs,
 				'GROUP' => [
 					'class_name',
-					'proportion_class_name',
 				],
 			]
 		);

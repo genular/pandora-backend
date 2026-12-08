@@ -6,13 +6,17 @@ roc_training_single <- function(modelData, settings, resampleID, outcome_mapping
     class_mapping <- setNames(modelData$info$outcome_mapping$class_original, modelData$info$outcome_mapping$class_remapped)
 
     # Extract observed class labels from the model data
-    observed <- modelData$training$raw$data$pred$obs
+    pred_df <- modelData$training$raw$data$pred
+    if (is.null(pred_df) || nrow(pred_df) == 0 || is.null(pred_df$obs)) {
+        return(list(roc_data = NULL, auc_labels = NULL))
+    }
+    observed <- as.character(pred_df$obs)
 
-    # Get the internal class names in desired order
-    classes <- sort(unique(observed), decreasing = TRUE)
+    # Use character vector so class_mapping[classes] indexes by NAME (never factor integer codes!)
+    classes <- sort(unique(observed[!is.na(observed)]), decreasing = TRUE)
 
     # Classes defined in outcome_mappings
-    defined_classes <- unique(outcome_mappings$class_remapped)
+    defined_classes <- unique(as.character(outcome_mappings$class_remapped))
 
     roc_list <- list()
 
@@ -20,39 +24,43 @@ roc_training_single <- function(modelData, settings, resampleID, outcome_mapping
     for (class in classes) {
         if (class %in% defined_classes) {
             cat(paste0("===> INFO: Calculating ROC TRAINING for class: ", class, "\n"))
-            binary_observed <- ifelse(observed == class, 1, 0)
-
-            if (length(unique(binary_observed)) == 1) {
-                cat(paste("Skipping ROC for class due to insufficient data:", class, "\n"))
-                next  # Skip this iteration if binary conversion failed to produce two classes
-            }
-
-            if (is.null(modelData$training$raw$data$pred[[class]])) {
+            if (is.null(pred_df[[class]])) {
                 cat(paste("Skipping ROC for class due to missing column in pred data:", class, "\n"))
                 next
             }
+            probs <- suppressWarnings(as.numeric(pred_df[[class]]))
+            valid_mask <- !is.na(observed) & is.finite(probs)
+            binary_observed <- ifelse(observed[valid_mask] == class, 1L, 0L)
 
-            # Compute ROC curve using pROC
-            roc_obj <- pROC::roc(binary_observed, modelData$training$raw$data$pred[[class]])
-            # Store ROC object for later use
-            roc_list[[class]] <- roc_obj
+            if (length(unique(binary_observed)) < 2) {
+                cat(paste("Skipping ROC for class due to insufficient data:", class, "\n"))
+                next
+            }
+
+            # Explicit levels = c(0, 1) and direction = "<" prevents pROC flipping AUC < 0.5
+            roc_obj <- tryCatch(
+                pROC::roc(response = binary_observed, predictor = probs[valid_mask], levels = c(0L, 1L), direction = "<", quiet = TRUE),
+                error = function(e) NULL
+            )
+            if (!is.null(roc_obj)) {
+                roc_list[[class]] <- roc_obj
+            }
         }
     }
 
     # Initialize an empty data frame for ROC data
-    roc_data <- data.frame(FPR = numeric(), TPR = numeric(), Thresholds = numeric(), Class = factor())
+    roc_data <- data.frame(FPR = numeric(), TPR = numeric(), Thresholds = numeric(), Class = character(), stringsAsFactors = FALSE)
 
     # Extract and bind data for each class
     for (class in names(roc_list)) {
         roc_item <- roc_list[[class]]
-        # Create a temporary data frame with ROC data for the current class
         tmp_data <- data.frame(
             FPR = 1 - roc_item$specificities,
             TPR = roc_item$sensitivities,
             Thresholds = roc_item$thresholds,
-            Class = class  # Use the internal class name directly
+            Class = class,
+            stringsAsFactors = FALSE
         )
-        # Bind this temporary data frame to the main ROC data frame
         roc_data <- rbind(roc_data, tmp_data)
     }
 
@@ -60,118 +68,108 @@ roc_training_single <- function(modelData, settings, resampleID, outcome_mapping
         return(list(roc_data = NULL, auc_labels = NULL))
     }
 
-    # Map internal class names to external readable names and set factor levels
-    class_levels <- class_mapping[classes]
-    # Remove NA values in case some classes don't have mappings
-    class_levels <- class_levels[!is.na(class_levels)]
-    classes <- classes[classes %in% names(class_levels)]
+    # Keep only classes present in roc_data and mapped in class_mapping
+    present_classes <- classes[classes %in% names(roc_list)]
+    class_levels <- unname(class_mapping[present_classes])
+    valid_map <- !is.na(class_levels)
+    present_classes <- present_classes[valid_map]
+    class_levels <- class_levels[valid_map]
+    if (length(present_classes) == 0) {
+        present_classes <- names(roc_list)
+        class_levels <- present_classes
+    }
 
-    # Set the Class factor with levels in desired order
-    roc_data$Class <- factor(roc_data$Class, levels = classes, labels = class_levels)
-
-    # Order roc_data by Class
-    roc_data <- roc_data[order(roc_data$Class), ]
+    roc_data$Class <- factor(as.character(roc_data$Class), levels = present_classes, labels = class_levels)
+    roc_data <- roc_data[order(roc_data$Class, roc_data$FPR, roc_data$TPR), , drop = FALSE]
 
     # Calculate AUC values and map names to external class names
-    auc_values <- sapply(roc_list, function(roc_obj) as.numeric(pROC::auc(roc_obj)))
-    auc_class_names <- class_mapping[names(auc_values)]
-    names(auc_values) <- auc_class_names
-
-    # Ensure auc_values are ordered according to class_levels
-    auc_values_ordered <- auc_values[class_levels]
-
-    # Remove any NA values in auc_values_ordered
-    valid_indices <- !is.na(auc_values_ordered)
-    auc_values_ordered <- auc_values_ordered[valid_indices]
-    class_levels_ordered <- class_levels[valid_indices]
-
-    # Generate AUC labels in the format "Class - (AUC)"
-    auc_labels <- sprintf("%s - (%.2f)", class_levels_ordered, auc_values_ordered)
-
-    # Optionally, name the labels by their class for easier referencing in plots
-    names(auc_labels) <- class_levels_ordered
+    auc_values <- vapply(present_classes, function(cl) as.numeric(pROC::auc(roc_list[[cl]])), numeric(1))
+    auc_labels <- sprintf("%s - (%.2f)", class_levels, auc_values)
+    names(auc_labels) <- class_levels
 
     return(list(roc_data = roc_data, auc_labels = auc_labels))
 }
 
-roc_training_multi <- function(modelData, settings, resampleID, outcome_mappings){
+roc_training_multi <- function(modelData, settings, resampleID, outcome_mappings, selected_classes = NULL){
 
-    class_mapping <- setNames(modelData$info$outcome_mapping$class_original, modelData$info$outcome_mapping$class_remapped)
-    observed <- modelData$training$raw$data$pred$obs
-    classes <- sort(unique(observed), decreasing = TRUE)
+    class_mapping <- setNames(as.character(modelData$info$outcome_mapping$class_original), as.character(modelData$info$outcome_mapping$class_remapped))
+    pred_df <- modelData$training$raw$data$pred
+    if (is.null(pred_df) || nrow(pred_df) == 0 || is.null(pred_df$obs)) {
+        return(list(roc_data = NULL))
+    }
+    observed <- as.character(pred_df$obs)
+    classes <- sort(unique(observed[!is.na(observed)]), decreasing = TRUE)
 
-    # Classes defined in outcome_mappings
-    defined_classes <- unique(outcome_mappings$class_remapped)
+    defined_classes <- unique(as.character(outcome_mappings$class_remapped))
+    target_classes <- classes[classes %in% defined_classes]
+    if (length(target_classes) < 2) {
+        return(list(roc_data = NULL))
+    }
+    filter_subset <- if (!is.null(selected_classes) && length(selected_classes) > 0L && length(selected_classes) < length(defined_classes)) {
+        as.character(selected_classes)
+    } else {
+        NULL
+    }
 
-    # Initialize an empty data frame for ROC data
-    roc_data <- data.frame(FPR = numeric(), TPR = numeric(), Class = factor(), Comparison = factor(), Thresholds = numeric())
-    auc_values <- list()  # Use a list to store AUC values for easier handling
+    roc_data <- data.frame(FPR = numeric(), TPR = numeric(), Class = character(), Comparison = character(), Thresholds = numeric(), stringsAsFactors = FALSE)
+    auc_values <- list()
 
-    # Loop through each class and compute ROC against each other class
-    for (primary_class in classes) {
-
-        if (primary_class %in% defined_classes) {
-            for (comparison_class in classes) {
-                if (primary_class != comparison_class) {
-                    binary_observed <- ifelse(observed == primary_class, 1, 0)
-
-                    if (length(unique(binary_observed)) == 1) {
-                        print(paste("Skipping ROC for class due to insufficient data:", primary_class))
-                        next  # Skip this iteration if binary conversion failed to produce two classes
-                    }
-
-                    if (is.null(modelData$training$raw$data$pred[[comparison_class]])) {
-                        print(paste("Skipping ROC for class due to missing column in pred data:", comparison_class))
-                        next
-                    }
-
-                    binary_predicted <- modelData$training$raw$data$pred[[comparison_class]]
-                    
-                    # Compute ROC curve using pROC
-                    roc_obj <- pROC::roc(binary_observed, binary_predicted)
-                    
-                    # Create a temporary data frame with ROC data
-                    tmp_data <- data.frame(
-                        FPR = 1 - roc_obj$specificities,
-                        TPR = roc_obj$sensitivities,
-                        Thresholds = roc_obj$thresholds,
-                        Class = class_mapping[primary_class],
-                        Comparison = class_mapping[comparison_class]  # New field for comparison class
-                    )
-                    
-                    # Bind this temporary data frame to the main ROC data frame
-                    roc_data <- rbind(roc_data, tmp_data)
-                    
-                    # Store AUC value in the list with an appropriate label
-                    auc_values[[paste(class_mapping[primary_class], "vs", class_mapping[comparison_class])]] <- pROC::auc(roc_obj)
-                }
+    # True One-vs-One pairwise ROC curves: restrict to samples in {primary_class, comparison_class}
+    # and score using primary_class predicted probability with fixed direction = "<".
+    for (idx1 in seq_len(length(target_classes) - 1L)) {
+        for (idx2 in seq(idx1 + 1L, length(target_classes))) {
+            primary_class <- target_classes[idx1]
+            comparison_class <- target_classes[idx2]
+            if (!is.null(filter_subset) && !any(c(primary_class, comparison_class) %in% filter_subset)) {
+                next
             }
+
+            if (is.null(pred_df[[primary_class]])) {
+                next
+            }
+            pair_mask <- observed %in% c(primary_class, comparison_class)
+            probs_pair <- suppressWarnings(as.numeric(pred_df[[primary_class]][pair_mask]))
+            obs_pair <- observed[pair_mask]
+            valid_mask <- is.finite(probs_pair)
+            binary_observed <- ifelse(obs_pair[valid_mask] == primary_class, 1L, 0L)
+
+            if (length(unique(binary_observed)) < 2) {
+                next
+            }
+
+            roc_obj <- tryCatch(
+                pROC::roc(response = binary_observed, predictor = probs_pair[valid_mask], levels = c(0L, 1L), direction = "<", quiet = TRUE),
+                error = function(e) NULL
+            )
+            if (is.null(roc_obj)) next
+
+            p_label <- if (!is.na(class_mapping[primary_class])) unname(class_mapping[primary_class]) else primary_class
+            c_label <- if (!is.na(class_mapping[comparison_class])) unname(class_mapping[comparison_class]) else comparison_class
+            pair_key <- paste(p_label, "vs", c_label)
+
+            tmp_data <- data.frame(
+                FPR = 1 - roc_obj$specificities,
+                TPR = roc_obj$sensitivities,
+                Thresholds = roc_obj$thresholds,
+                Class = p_label,
+                Comparison = pair_key,
+                stringsAsFactors = FALSE
+            )
+            roc_data <- rbind(roc_data, tmp_data)
+            auc_values[[pair_key]] <- as.numeric(pROC::auc(roc_obj))
         }
     }
 
-    if(nrow(roc_data) < 1){
+    if (nrow(roc_data) < 1) {
         return(list(roc_data = NULL))
     }
 
-    # Assuming 'Class' and 'Comparison' are already in the desired format but need pairing
-    roc_data$Comparison <- with(roc_data, paste(Class, "vs", Comparison))
-
-    # Now adjust the creation of AUC labels to match this new pairing format
-    auc_labels <- sapply(names(auc_values), function(name) {
+    auc_labels_vec <- vapply(names(auc_values), function(name) {
         sprintf("%s - (%.2f)", name, auc_values[[name]])
-    })
+    }, character(1))
 
-    # Create a dataframe for AUC labels
-    auc_labels <- data.frame(
-        Label = auc_labels,
-        ClassComparison = names(auc_values)
-    )
-
-    roc_data$Comparison <- as.character(roc_data$Comparison)
-    auc_labels$ClassComparison <- as.character(auc_labels$ClassComparison)
-
-    # Merge AUC labels into the roc_data
-    roc_data <- base::merge(roc_data, auc_labels, by.x = "Comparison", by.y = "ClassComparison", all.x = TRUE)
+    roc_data$Label <- unname(auc_labels_vec[roc_data$Comparison])
+    roc_data <- roc_data[order(roc_data$Comparison, roc_data$FPR, roc_data$TPR), , drop = FALSE]
 
     return(list(roc_data = roc_data))
 }

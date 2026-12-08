@@ -63,6 +63,17 @@ class DatasetIntersection {
     }
 
     /**
+     * Check whether a raw CSV cell represents a missing-value token (matching R/pandas NA tokens).
+     */
+    public function isMissingToken($value): bool {
+        if ($value === null) {
+            return true;
+        }
+        $trimmed = strtolower(trim((string) $value));
+        return in_array($trimmed, ["", "na", "nan", "n/a", "null", "#n/a", "nil"], true);
+    }
+
+    /**
      * Create new Resample Dataset from Intersect Calculation
      * Creates new CSV files from original file and keeps only columns and samples for specific intersection
      * @param  [type] $queueID            [description]
@@ -92,11 +103,12 @@ class DatasetIntersection {
 
                 // Loop all created intersections
                 foreach ($queueValue["data"] as $resampleGroupDataKey => $resampleGroupDataValue) {
-                    if (!isset($datasets[$resampleGroupDataKey])) {
+                    $datasetWriterKey = $queueKey . '_' . $resampleGroupDataKey;
+                    if (!isset($datasets[$datasetWriterKey])) {
                         $filename = 'genSysFile_queue_' . $queueID . '_group_' . $queueKey . '_resample_' . $resampleGroupDataKey . '.csv';
                         $queuesGenerated[$queueKey]["data"][$resampleGroupDataKey]["resamplePath"] = $this->temp_dir . '/' . $filename;
 
-                        $datasets[$resampleGroupDataKey] = array(
+                        $datasets[$datasetWriterKey] = array(
                             "header" => false,
                             "writer" => Writer::createFromPath($queuesGenerated[$queueKey]["data"][$resampleGroupDataKey]["resamplePath"], 'w+'),
                         );
@@ -130,16 +142,16 @@ class DatasetIntersection {
 
                         if (($range[0] <= $recordID) && ($recordID <= $range[1])) {
 
-                            if ($datasets[$resampleGroupDataKey]["header"] === false) {
-                                $datasets[$resampleGroupDataKey]["header"] = true;
-                                $datasets[$resampleGroupDataKey]["writer"]->setFlushThreshold(1);
-                                $datasets[$resampleGroupDataKey]["writer"]->insertOne(array_keys($recordCopy));
+                            if ($datasets[$datasetWriterKey]["header"] === false) {
+                                $datasets[$datasetWriterKey]["header"] = true;
+                                $datasets[$datasetWriterKey]["writer"]->setFlushThreshold(1);
+                                $datasets[$datasetWriterKey]["writer"]->insertOne(array_keys($recordCopy));
                             }
 
                             try {
-                                $datasets[$resampleGroupDataKey]["writer"]->insertOne(array_values($recordCopy));
-                            } catch (CannotInsertRecord $e) {
-                                $this->logger->addInfo("==> ERROR => PANDORA\Dataset\DatasetIntersection CannotInsertRecord " . $queueID . ": " . json_encode($e->getData()));
+                                $datasets[$datasetWriterKey]["writer"]->insertOne(array_values($recordCopy));
+                            } catch (\Exception $e) {
+                                $this->logger->addInfo("==> ERROR => PANDORA\Dataset\DatasetIntersection CannotInsertRecord " . $queueID . ": " . $e->getMessage());
                             }
                         }
                     }
@@ -156,7 +168,7 @@ class DatasetIntersection {
      * @return [type]         [description]
      */
     public function removeEmptyOutcomeValues(array $record): bool {
-        if (isset($record[$this->outcomeColumn]) && trim($record[$this->outcomeColumn]) === "") {
+        if (!isset($record[$this->outcomeColumn]) || $this->isMissingToken($record[$this->outcomeColumn])) {
             return (bool) false;
         }
         return (bool) true;
@@ -197,6 +209,7 @@ class DatasetIntersection {
         $data = [];
         $headerMapping = [];
         $allowNAValues = false;
+        $this->selectedFeatures = [];
 
         $reader = Reader::createFromPath($filePath, 'r');
         // $delimiter = $this->Helpers->detectDelimiter($filePath);
@@ -251,23 +264,24 @@ class DatasetIntersection {
                         $headerMapping[$recordID] = array_search($recordID, $dataHeader);
                     }
                     $isNumeric = is_numeric($recordValue);
+                    $isMissing = !$isNumeric && $this->isMissingToken($recordValue);
 
-                    if (!isset($samples[$sampleID][$recordID]) && $isNumeric === true || $allowNAValues === true) {
+                    // Under imputation ($allowNAValues === true), allow missing tokens in numeric features,
+                    // but still reject genuine non-numeric text values as invalidColumns!
+                    if (!isset($samples[$sampleID][$recordID]) && ($isNumeric === true || ($allowNAValues === true && $isMissing === true))) {
                         $samples[$sampleID][$recordID] = true;
                     }
 
                     if (!$isNumeric) {
                         $missingDatapoints++;
-                        if (!isset($invalidColumns[$recordID]) && ctype_alpha($recordValue) || $recordValue === "") {
-                            if($allowNAValues === false){
-                               $invalidColumns[$recordID] = true; 
-                            }
+                        if (($allowNAValues === false || $isMissing === false) && !isset($invalidColumns[$recordID])) {
+                            $invalidColumns[$recordID] = true;
                         }
                     }
                     $totalDatapoints++;
                 }
             }
-            if ($missingDatapoints > 0 || $totalDatapoints > 0) {
+            if ($totalDatapoints > 0) {
                 $sparsity = ($missingDatapoints / $totalDatapoints);
                 $sparsity = round($sparsity, 2);
             }

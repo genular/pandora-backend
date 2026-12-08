@@ -85,20 +85,49 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
             settings$preProcessDataset = NULL
         }
 
-        plot_unique_hash <- list(
-            clustering_plot = digest::digest(paste0(selectedFileID, "_",args$settings,"_editing_clustering_plot"), algo="md5", serialize=F), 
-            saveObjectHash = digest::digest(paste0(selectedFileID, "_",args$settings,"_editing_clustering_render_plot"), algo="md5", serialize=F)
-        )
-        
-        resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 3)
-        if(is.list(resp_check)){
-            print("==> Serving request response from cache")
-            return(resp_check)
+        force_refresh <- isTRUE(settings$forceRefresh) ||
+            isTRUE(if ("forceRefresh" %in% names(args)) args$forceRefresh else FALSE) ||
+            identical(tolower(trimws(as.character(if ("forceRefresh" %in% names(args)) args$forceRefresh else "")[1])), "true")
+        settings_for_hash <- settings
+        if (is.list(settings_for_hash)) {
+            settings_for_hash$forceRefresh <- NULL
         }
+        settings_hash_str <- jsonlite::toJSON(settings_for_hash, auto_unbox = TRUE, null = "null")
 
         ## 1st - Get JOB and his Info from database
         selectedFileDetails <- db.apps.getFileDetails(selectedFileID)
+        if (is.null(selectedFileDetails) || nrow(selectedFileDetails) == 0L) {
+            return(list(success = FALSE, message = response_data))
+        }
+        file_identity <- paste(c(
+            as.character(selectedFileDetails[1, ]$file_path),
+            if ("file_size" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$file_size) else "",
+            if ("updated" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$updated) else ""
+        ), collapse = "|")
+
+        plot_unique_hash <- list(
+            clustering_plot = digest::digest(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_clustering_plot_v2"), algo = "md5", serialize = FALSE),
+            saveObjectHash = digest::digest(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_clustering_render_plot_v2"), algo = "md5", serialize = FALSE)
+        )
+
+        if (isTRUE(force_refresh)) {
+            tmp_dir_clean <- tempdir(check = TRUE)
+            for (h_val in unlist(plot_unique_hash)) {
+                old_files <- list.files(tmp_dir_clean, full.names = TRUE, pattern = paste0("^", h_val))
+                if (length(old_files) > 0L) invisible(unlink(old_files))
+            }
+        } else {
+            resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 3)
+            if (is.list(resp_check)) {
+                print("==> Serving request response from cache")
+                return(resp_check)
+            }
+        }
+
         selectedFilePath <- downloadDataset(selectedFileDetails[1,]$file_path)
+        if (isFALSE(selectedFilePath) || is.na(selectedFilePath)) {
+            return(list(success = FALSE, message = response_data))
+        }
 
         fileHeader <- jsonlite::fromJSON(selectedFileDetails[1,]$details)
         fileHeader <- plyr::ldply (fileHeader$header$formatted, data.frame)
@@ -120,88 +149,91 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
             selectedRows <- fileHeader %>% arrange(unique_count) %>% slice(2:n()) %>% arrange(position) %>% select(remapped)
             settings$selectedRows <- tail(selectedRows$remapped, -1)
         }
-        settings$selectedRows <-  setdiff(settings$selectedRows, settings$selectedColumns)
+        settings$selectedRows <- setdiff(settings$selectedRows, settings$selectedColumns)
 
-        #print("===============> Selected columns")
-        #print(settings$selectedColumns)
-        #print("===============> Selected selectedRows")
-        #print(settings$selectedRows)
-        dataset <- dataset[, names(dataset) %in% c(settings$selectedRows, settings$selectedColumns)]
+        dataset <- dataset[, names(dataset) %in% c(settings$selectedRows, settings$selectedColumns), drop = FALSE]
 
         num_test <- dataset %>% select(where(is.numeric))
         for (groupVariable in settings$selectedColumns) {
             if(groupVariable %in% names(num_test)){
-                dataset[[groupVariable]] <-paste("g",dataset[[groupVariable]],sep="_")
+                dataset[[groupVariable]] <- ifelse(
+                    is.na(dataset[[groupVariable]]),
+                    NA_character_,
+                    paste("g", dataset[[groupVariable]], sep = "_")
+                )
             }
         }
 
         dataset_filtered <- dataset
-        print(paste("==> Selected Columns 4: ", length(settings$selectedColumns), " Dataset columns:",ncol(dataset_filtered)))
-        if(!is.null(settings$preProcessDataset) && length(settings$preProcessDataset) > 0){
-            ## Preprocess data except grouping variables
-
-            # if(settings$categoricalVariables == TRUE){
-            #     ## settings$preProcessDataset <- c("medianImpute")
-            # }
+        print(paste("==> Selected Columns 4: ", length(settings$selectedColumns), " Dataset columns:", ncol(dataset_filtered)))
+        if(!is.null(settings$preProcessDataset) && is.character(settings$preProcessDataset) && length(settings$preProcessDataset) > 0L){
             print(paste0("=====> Preprocessing dataset: ", paste(settings$preProcessDataset, collapse = ", ")))
 
-            ## Preprocess resample data
-            preProcessMapping <- preProcessResample(dataset_filtered, 
-                settings$preProcessDataset, 
-                settings$groupingVariables, 
-                settings$groupingVariables)
+            # Exclude annotation columns (settings$selectedColumns), not undefined settings$groupingVariables
+            preProcessMapping <- preProcessResample(
+                dataset_filtered,
+                settings$preProcessDataset,
+                settings$selectedColumns,
+                settings$selectedColumns
+            )
 
             dataset_filtered <- preProcessMapping$datasetData
 
-            print(paste("==> Selected Columns 4.1: ", length(settings$selectedColumns), " Dataset columns: ",ncol(dataset_filtered), " Dataset rows: ", nrow(dataset_filtered)))
+            print(paste("==> Selected Columns 4.1: ", length(settings$selectedColumns), " Dataset columns: ", ncol(dataset_filtered), " Dataset rows: ", nrow(dataset_filtered)))
         }
 
-        if(settings$removeNA == TRUE){
+        if(isTRUE(settings$removeNA)){
             dataset_filtered <- na.omit(dataset_filtered)
         }
 
-        if (settings$datasetAnalysisGrouped == TRUE) {
-
+        if (isTRUE(settings$datasetAnalysisGrouped)) {
             group_column <- settings$datasetAnalysisGroupedColumn
-            # Ensure the grouping column exists in the dataset
-            if (!(group_column %in% colnames(dataset_filtered))) {
+            if (is.null(group_column) || !(group_column %in% colnames(dataset_filtered))) {
                 print(paste0("Error: Column '", group_column, "' does not exist in dataset_filtered."))
-            }else{
+            } else {
                 print(paste0("Grouping dataset by column '", group_column, "'"))
                 dataset_filtered <- dataset_filtered %>%
                     group_by(across(all_of(group_column))) %>%
-                    summarise(across(everything(), ~ mean(.x, na.rm = TRUE)), .groups = 'drop')
-    
+                    summarise(across(where(is.numeric), ~ mean(.x, na.rm = TRUE)), .groups = 'drop')
+
                 dataset_filtered <- as.data.frame(dataset_filtered)
+                settings$selectedColumns <- group_column
                 settings$scale <- "row"
             }
         }
 
 
-        input_args <- c(list(data=dataset_filtered, 
-                            fileHeader=fileHeader,
-                            selectedColumns=settings$selectedColumns,
-                            selectedRows=settings$selectedRows,
-                            removeNA=settings$removeNA,
-                            scale=settings$scale,
-                            displayNumbers=settings$displayNumbers,
-                            displayLegend=settings$displayLegend,
-                            displayColnames=settings$displayColnames,
-                            displayRownames=settings$displayRownames,
-                            plotWidth=settings$plotWidth,
-                            plotRatio=settings$plotRatio,
-                            clustDistance=settings$clustDistance,
-                            clustLinkage=settings$clustLinkage,
-                            clustOrdering=settings$clustOrdering,
-                            fontSizeGeneral=settings$fontSizeGeneral,
-                            fontSizeRow=settings$fontSizeRow,
-                            fontSizeCol=settings$fontSizeCol,
-                            fontSizeNumbers=settings$fontSizeNumbers))
+        input_args <- list(
+            data = dataset_filtered,
+            fileHeader = fileHeader,
+            selectedColumns = settings$selectedColumns,
+            selectedRows = settings$selectedRows,
+            removeNA = settings$removeNA,
+            scale = settings$scale,
+            displayNumbers = settings$displayNumbers,
+            displayLegend = settings$displayLegend,
+            displayColnames = settings$displayColnames,
+            displayRownames = settings$displayRownames,
+            plotWidth = settings$plotWidth,
+            plotRatio = settings$plotRatio,
+            clustDistance = settings$clustDistance,
+            clustLinkage = settings$clustLinkage,
+            clustOrdering = settings$clustOrdering,
+            fontSizeGeneral = settings$fontSizeGeneral,
+            fontSizeRow = settings$fontSizeRow,
+            fontSizeCol = settings$fontSizeCol,
+            fontSizeNumbers = settings$fontSizeNumbers
+        )
 
         clustering_out <- FALSE
         clustering_out_status <- FALSE
 
-        process.execution <- tryCatch( garbage <- R.utils::captureOutput(clustering_out <- R.utils::withTimeout(do.call(plot.heatmap, input_args), timeout=300, onTimeout = "error") ), error = function(e){ return(e) } )
+        process.execution <- tryCatch(
+            garbage <- R.utils::captureOutput(
+                clustering_out <- R.utils::withTimeout(do.call(plot.heatmap, input_args), elapsed = 300, cpu = Inf, onTimeout = "error")
+            ),
+            error = function(e) { return(e) }
+        )
         if(!inherits(process.execution, "error") && !inherits(clustering_out, 'try-error') && !is.null(clustering_out)){
             clustering_out_status <- TRUE
         }else{
@@ -212,16 +244,28 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
             clustering_out <- process.execution$message
         }
 
-        if(clustering_out_status == TRUE){
+        if(isTRUE(clustering_out_status)){
             print("===> Plotting clustering plot")
-            tmp_path <- tempfile(pattern =  plot_unique_hash[["clustering_plot"]], tmpdir = tempdir(), fileext = ".svg")
-            svg(tmp_path, width = 24, height = 24, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-                print(clustering_out)
-            dev.off()        
+            raw_w_cm <- suppressWarnings(as.numeric(settings$plotWidth))
+            if (length(raw_w_cm) != 1L || is.na(raw_w_cm) || !is.finite(raw_w_cm) || raw_w_cm <= 0) raw_w_cm <- 25
+            raw_ratio <- suppressWarnings(as.numeric(settings$plotRatio))
+            if (length(raw_ratio) != 1L || is.na(raw_ratio) || !is.finite(raw_ratio) || raw_ratio <= 0) raw_ratio <- 0.8
+            raw_ratio <- min(2.0, max(0.4, raw_ratio))
 
-            response_data$clustering_plot = optimizeSVGFile(tmp_path)
-            response_data$clustering_plot_png = convertSVGtoPNG(tmp_path)
+            svg_width <- min(16, max(8, raw_w_cm / 2.54))
+            svg_height <- min(16, max(6, svg_width * raw_ratio))
 
+            tmp_path <- tempfile(pattern = plot_unique_hash[["clustering_plot"]], tmpdir = tempdir(), fileext = ".svg")
+            svg(tmp_path, width = svg_width, height = svg_height, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+            on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+            grid::grid.newpage()
+            grid::pushViewport(grid::viewport(width = 0.96, height = 0.96))
+            grid::grid.draw(clustering_out$gtable)
+            grid::popViewport()
+            grDevices::dev.off()
+
+            response_data$clustering_plot <- optimizeSVGFile(tmp_path)
+            response_data$clustering_plot_png <- convertSVGtoPNG(tmp_path)
         }else{
             print("===> Error while plot.heatmap")
             print("=============> Columns used in clustering")
@@ -231,14 +275,14 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
             print(clustering_out)
         }
 
-        ## save data for latter use
+        ## save data for latter use (use if/else, never ifelse(), so full objects aren't truncated to length 1!)
         tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = tempdir(), fileext = ".Rdata")
         processingData <- list(
-            input_args = ifelse(exists("input_args"), input_args, FALSE),
-            clustering_out = ifelse(exists("clustering_out"), clustering_out, FALSE),
-            settings = ifelse(exists("settings"), settings, FALSE),
-            dataset = ifelse(exists("dataset"), dataset, FALSE),
-            dataset_filtered_processed = ifelse(exists("dataset_filtered"), dataset_filtered, FALSE)
+            input_args = if (exists("input_args")) input_args else FALSE,
+            clustering_out = if (exists("clustering_out")) clustering_out else FALSE,
+            settings = if (exists("settings")) settings else FALSE,
+            dataset = if (exists("dataset")) dataset else FALSE,
+            dataset_filtered_processed = if (exists("dataset_filtered")) dataset_filtered else FALSE
         )
         saveCachedList(tmp_path, processingData)
         response_data$saveObjectHash = substr(basename(tmp_path), 1, nchar(basename(tmp_path))-6)

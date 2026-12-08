@@ -36,6 +36,9 @@ class ModelsPerformance {
 	 * @return [type]           [description]
 	 */
 	public function deleteByModelIDs($modelIDs) {
+		if (empty($modelIDs)) {
+			return 0;
+		}
 		$data = $this->database->delete($this->table_name, [
 			"AND" => [
 				"mid" => $modelIDs,
@@ -61,18 +64,57 @@ class ModelsPerformance {
 	 *               - The first element is an associative array mapping each ID (based on $groupColumn) to its aggregated performance variables.
 	 *               - The second element is an array of unique performance variable names that were retrieved.
 	 */
-	public function getPerformaceVariables($ids, $groupColumn = "queueID", $aggregateFunc = "MAX", $measurements, $selectedOutcomeOptionsIDs = 0) {
+	public function getPerformaceVariables($ids, $groupColumn = "queueID", $aggregateFunc = "MAX", $measurements = [], $selectedOutcomeOptionsIDs = [0]) {
+
+		if (!is_array($ids) || count($ids) === 0) {
+			return [[], []];
+		}
 
 		$ids = join(',', array_map('intval', $ids));
 
 		$grouppings = Array("queueID" => "dataset_queue.id", "resampleID" => "dataset_resamples.id", "modelID" => "models.id");
+		if (!isset($grouppings[$groupColumn])) {
+			$groupColumn = "queueID";
+		}
 
+		$allowedAggs = ["MAX", "MIN", "AVG", "SUM", "COUNT"];
+		$aggUpper = strtoupper((string) $aggregateFunc);
+		if (!in_array($aggUpper, $allowedAggs, true)) {
+			$aggUpper = "MAX";
+		}
+
+		// Normalize outcome class filter: default to Overall (drm_id = 0) when omitted/empty,
+		// and prefer explicit non-zero class IDs if 0 was left alongside specific classes.
+		if (!is_array($selectedOutcomeOptionsIDs)) {
+			$selectedOutcomeOptionsIDs = ($selectedOutcomeOptionsIDs !== null && $selectedOutcomeOptionsIDs !== '')
+				? [$selectedOutcomeOptionsIDs]
+				: [0];
+		}
+		$cleanOutcomeIDs = array_values(array_unique(array_map('intval', $selectedOutcomeOptionsIDs)));
+		$nonZeroOutcomeIDs = array_values(array_filter($cleanOutcomeIDs, function ($v) {
+			return $v > 0;
+		}));
+		$effectiveOutcomeIDs = count($nonZeroOutcomeIDs) > 0 ? $nonZeroOutcomeIDs : [0];
+		$outcomeClassIds = join(',', $effectiveOutcomeIDs);
+
+		// When picking the best metric across models ("MAX"), invert to MIN() for lower-is-better loss metrics
+		if ($aggUpper === "MAX") {
+			$aggExpr = "CASE WHEN models_performance_variables.value IN ('TrainlogLoss', 'PredictLogLoss', 'RMSE', 'TrainRMSE', 'MAE', 'TrainMAE') "
+				. "THEN MIN(ROUND(models_performance.prefValue, 4)) "
+				. "ELSE MAX(ROUND(models_performance.prefValue, 4)) END";
+		} elseif ($aggUpper === "AVG") {
+			$aggExpr = "ROUND(AVG(ROUND(models_performance.prefValue, 4)), 4)";
+		} else {
+			$aggExpr = $aggUpper . "(ROUND(models_performance.prefValue, 4))";
+		}
+
+		$params = [];
 		$sql = "SELECT
 					dataset_queue.id AS queueID,
 					dataset_resamples.id AS resampleID,
 					models.id AS modelID,
 
-					" . $aggregateFunc . "(ROUND(models_performance.prefValue, 4))  AS prefValue,
+					" . $aggExpr . "  AS prefValue,
 					models_performance_variables.value      AS prefName
 				FROM dataset_queue
 				    LEFT JOIN dataset_resamples
@@ -83,22 +125,27 @@ class ModelsPerformance {
 				    	ON models.id = models_performance.mid
 				    INNER JOIN models_performance_variables
 				    	ON models_performance.mpvid = models_performance_variables.id
-				WHERE " . $grouppings[$groupColumn] . " IN (" . $ids . ")";
+				WHERE " . $grouppings[$groupColumn] . " IN (" . $ids . ")
+				  AND models_performance.prefValue IS NOT NULL
+				  AND models_performance.prefValue != ''
+				  AND models_performance.prefValue != 'NULL'
+				  AND models_performance.drm_id IN (" . $outcomeClassIds . ")";
 
-			if(is_array($measurements) && count($measurements) > 0) {
-				$sql = $sql . " AND models_performance_variables.value IN ('" . join("','", $measurements) . "')";
+			if (is_array($measurements) && count($measurements) > 0) {
+				$placeholders = [];
+				$idx = 0;
+				foreach ($measurements as $m) {
+					$key = ":measurement_" . $idx++;
+					$placeholders[] = $key;
+					$params[$key] = (string) $m;
+				}
+				$sql .= " AND models_performance_variables.value IN (" . join(',', $placeholders) . ")";
 			}
 
-			
-			if(is_array($selectedOutcomeOptionsIDs) && count($selectedOutcomeOptionsIDs) > 0) {
-				$outcomeClassIds = join(',', array_map('intval', $selectedOutcomeOptionsIDs));
-				$sql = $sql . " AND models_performance.drm_id IN (" . $outcomeClassIds . ")";
-			}
-
-			$sql = $sql." GROUP BY
+			$sql .= " GROUP BY
 					" . $grouppings[$groupColumn] . ", models_performance_variables.value;";
 
-		$details = $this->database->query($sql)->fetchAll(\PDO::FETCH_ASSOC);
+		$details = $this->database->query($sql, $params)->fetchAll(\PDO::FETCH_ASSOC);
 		$details = $this->Helpers->castArrayValues($details);
 
 		$performace = [];

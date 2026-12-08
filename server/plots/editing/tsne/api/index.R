@@ -45,8 +45,12 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             settings$colorVariables = NULL
         }
 
-        if(is_var_empty(settings$preProcessDataset, "preProcessDataset") == TRUE){
+        if(is_var_empty(settings$preProcessDataset, "preProcessDataset") == TRUE || is.logical(settings$preProcessDataset)){
             settings$preProcessDataset = NULL
+        }
+
+        if(is_var_empty(settings$seed, "seed") == TRUE){
+            settings$seed <- 1337
         }
 
         if(is_var_empty(settings$fontSize, "fontSize") == TRUE){
@@ -73,15 +77,13 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             settings$clusterType <- "Louvain"
         }
 
-        ## Louvain Specific START (immunaut)
+        ## Louvain Specific START (immunaut) - default 4x3 grid for responsive clustering
         if(is_var_empty(settings$resolution_increments) == TRUE){
-            settings$resolution_increments <-  c(0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5)
-            #settings$resolution_increments <- c(0.01, 0.1, 0.2, 0.3, 0.4)
+            settings$resolution_increments <- c(0.05, 0.1, 0.2, 0.4)
         }
 
         if(is_var_empty(settings$min_modularities) == TRUE){
-            settings$min_modularities <- c(0.4, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9)
-            #settings$min_modularities <- c(0.5, 0.6, 0.7, 0.8) 
+            settings$min_modularities <- c(0.4, 0.6, 0.8)
         }
 
         if(is_var_empty(settings$target_clusters_range) == TRUE){
@@ -103,7 +105,7 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         }
 
         if(is_var_empty(settings$selectedPackages) == TRUE){
-            settings$selectedPackages <- c("rf", "RRF", "RRFglobal", "gcvEarth", "cforest", "nb")
+            settings$selectedPackages <- c("rf", "ranger", "rpart", "glmnet", "naive_bayes", "lda")
         }
 
         if(is_var_empty(settings$trainingTimeout) == TRUE){
@@ -137,6 +139,11 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         }
         if(is_var_empty(settings$max_iter, "max_iter") == TRUE){
             settings$max_iter <- NULL
+        }
+        if(is.null(settings$autoTune) || length(settings$autoTune) == 0L){
+            settings$autoTune <- TRUE
+        } else {
+            settings$autoTune <- isTRUE(settings$autoTune)
         }
         if(is_var_empty(settings$theta, "theta") == TRUE){
             settings$theta <- NULL
@@ -195,7 +202,7 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
 
 
         if(is_var_empty(settings$datasetAnalysisSortColumn, "datasetAnalysisSortColumn") == TRUE){
-            settings$datasetAnalysisSortColumn = "cluster"
+            settings$datasetAnalysisSortColumn = "pandora_cluster"
         }
 
         if(is_var_empty(settings$datasetAnalysisClustOrdering, "datasetAnalysisClustOrdering") == TRUE){
@@ -211,23 +218,44 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         }
 
 
+        force_refresh <- isTRUE(settings$forceRefresh) ||
+            isTRUE(if ("forceRefresh" %in% names(args)) args$forceRefresh else FALSE) ||
+            identical(tolower(trimws(as.character(if ("forceRefresh" %in% names(args)) args$forceRefresh else "")[1])), "true")
+        settings_for_hash <- settings
+        if (is.list(settings_for_hash)) {
+            settings_for_hash$forceRefresh <- NULL
+        }
+        settings_hash_str <- jsonlite::toJSON(settings_for_hash, auto_unbox = TRUE, null = "null")
+
+        ## 1st - Get JOB and his Info from database (include file identity in cache key)
+        selectedFileDetails <- db.apps.getFileDetails(selectedFileID)
+        if (is.null(selectedFileDetails) || nrow(selectedFileDetails) == 0L) {
+            return(list(success = FALSE, message = FALSE, details = FALSE))
+        }
+        file_identity <- paste(c(
+            as.character(selectedFileDetails[1, ]$file_path),
+            if ("file_size" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$file_size) else "",
+            if ("updated" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$updated) else ""
+        ), collapse = "|")
+        cache_key_base <- paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_v2")
+
         plot_unique_hash <- list(
             tsne_plot = list(
-                main_plot = digest::digest(paste0(selectedFileID, "_",args$settings,"_tsne_plot_main"), algo="md5", serialize=F)
+                main_plot = digest::digest(paste0(cache_key_base, "_tsne_plot_main"), algo="md5", serialize=F)
             ),
 
-            tsne_cluster_plot = digest::digest(paste0(selectedFileID, "_",args$settings,"_tsne_cluster_plot"), algo="md5", serialize=F),
-            tsne_cluster_heatmap_plot = digest::digest(paste0(selectedFileID, "_",args$settings,"_tsne_cluster_heatmap_plot"), algo="md5", serialize=F),
-            cluster_features_means = digest::digest(paste0(selectedFileID, "_",args$settings,"_cluster_features_means"), algo="md5", serialize=F),
-            cluster_features_means_separated = digest::digest(paste0(selectedFileID, "_",args$settings,"_cluster_features_means_separated"), algo="md5", serialize=F),
-            saveObjectHash = digest::digest(paste0(selectedFileID, "_",args$settings,"_editing_tsne_render_plot"), algo="md5", serialize=F),
-            saveDatasetHash = digest::digest(paste0(selectedFileID, "_",args$settings,"_editing_tsne_dataset_export"), algo="md5", serialize=F)
+            tsne_cluster_plot = digest::digest(paste0(cache_key_base, "_tsne_cluster_plot"), algo="md5", serialize=F),
+            tsne_cluster_heatmap_plot = digest::digest(paste0(cache_key_base, "_tsne_cluster_heatmap_plot"), algo="md5", serialize=F),
+            cluster_features_means = digest::digest(paste0(cache_key_base, "_cluster_features_means"), algo="md5", serialize=F),
+            cluster_features_means_separated = digest::digest(paste0(cache_key_base, "_cluster_features_means_separated"), algo="md5", serialize=F),
+            saveObjectHash = digest::digest(paste0(cache_key_base, "_editing_tsne_render_plot"), algo="md5", serialize=F),
+            saveDatasetHash = digest::digest(paste0(cache_key_base, "_editing_tsne_dataset_export"), algo="md5", serialize=F)
         )
 
         if(!is.null(settings$groupingVariables)){
             for(groupVariable in settings$groupingVariables){
 
-                unique_hash <- paste0(selectedFileID, "_",args$settings,"_tsne_plot_",groupVariable)
+                unique_hash <- paste0(cache_key_base, "_tsne_plot_", groupVariable)
                 plot_unique_hash$tsne_plot[[groupVariable]] <- digest::digest(unique_hash, algo="md5", serialize=F)
 
                 res.data$tsne_plot[[groupVariable]] <- list(name = NULL, svg = NULL, png = NULL, colorby = list())
@@ -243,16 +271,21 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             }
         }
 
-        resp_check <- getPreviouslySavedResponse(plot_unique_hash, res.data, 5)
-        if(is.list(resp_check)){
-            print("==> Serving request response from cache")
-            ## return(resp_check)
+        resp_cache_path <- file.path(tempdir(check = TRUE), paste0("tsne_resp_", digest::digest(cache_key_base, algo = "md5", serialize = FALSE), ".rds"))
+        if (isTRUE(force_refresh)) {
+            if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
+        } else if (file.exists(resp_cache_path)) {
+            resp_check <- tryCatch(readRDS(resp_cache_path), error = function(e) NULL)
+            if (is.list(resp_check) && isTRUE(resp_check$success)) {
+                print("==> Serving request response from cache")
+                return(resp_check)
+            }
         }
 
-        ## 1st - Get JOB and his Info from database
-        selectedFileDetails <- db.apps.getFileDetails(selectedFileID)
-        ## save(selectedFileDetails, file = "/tmp/testing.rds")
         selectedFilePath <- downloadDataset(selectedFileDetails[1,]$file_path)
+        if (isFALSE(selectedFilePath) || is.na(selectedFilePath)) {
+            return(list(success = FALSE, message = FALSE, details = FALSE))
+        }
 
         fileHeader <- jsonlite::fromJSON(selectedFileDetails[1,]$details)
         fileHeader <- plyr::ldply (fileHeader$header$formatted, data.frame)
@@ -267,30 +300,33 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             settings$groupingVariables <- settings$groupingVariables$remapped
         }
 
-        # If no columns are selected, select by cut of size
+        # If no columns are selected, select by cutoff size
         if(is_null(settings$selectedColumns)) {
-            selectedColumns <- fileHeader %>% arrange(unique_count) %>% arrange(position) %>% select(remapped)
-            settings$selectedColumns <- tail(selectedColumns$remapped, n=settings$cutOffColumnSize)
+            cutoff_n <- max(2L, as.integer(settings$cutOffColumnSize))
+            selectedColumns <- fileHeader %>%
+                arrange(desc(unique_count), position) %>%
+                slice_head(n = cutoff_n) %>%
+                arrange(position) %>%
+                select(remapped)
+            settings$selectedColumns <- selectedColumns$remapped
         }
 
-        # Remove grouping variables from selectedColumns and excludedColumns
+        # Remove grouping variables from selectedColumns, excludedColumns, and colorVariables
         if(!is_null(settings$groupingVariables)) {
-            if(is_null(settings$selectedColumns)) {
-                settings$selectedColumns <-  setdiff(settings$selectedColumns, settings$groupingVariables)
+            if(!is_null(settings$selectedColumns)) {
+                settings$selectedColumns <- setdiff(settings$selectedColumns, settings$groupingVariables)
             }
-            if(is_null(settings$excludedColumns)) {
-                settings$excludedColumns <-  setdiff(settings$excludedColumns, settings$groupingVariables)
+            if(!is_null(settings$excludedColumns)) {
+                settings$excludedColumns <- setdiff(settings$excludedColumns, settings$groupingVariables)
             }
-            if(is_null(settings$colorVariables)) {
-                settings$colorVariables <-  setdiff(settings$colorVariables, settings$groupingVariables)
+            if(!is_null(settings$colorVariables)) {
+                settings$colorVariables <- setdiff(settings$colorVariables, settings$groupingVariables)
             }
         }
 
         # Remove any excluded columns from selected columns
         if(!is_null(settings$excludedColumns)) {
-            ## Remove excluded from selected columns
-            settings$selectedColumns <-  setdiff(settings$selectedColumns, settings$excludedColumns)
-            # settings$selectedColumns <- settings$selectedColumns[settings$selectedColumns %!in% settings$excludedColumns]
+            settings$selectedColumns <- setdiff(settings$selectedColumns, settings$excludedColumns)
         }
 
 
@@ -300,10 +336,12 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         dataset <- loadDataFromFileSystem(selectedFilePath, header = T, sep = ',', stringsAsFactors = FALSE, data.table = FALSE, retype = FALSE)
         message("==> Completed Step 4: Dataset loaded in ", Sys.time() - step_time)
 
-        # Filtering dataset
+        # Filtering dataset (retain selectedColumns, groupingVariables, AND colorVariables)
         message("==> Step 5: Filtering dataset")
         step_time <- Sys.time()
-        dataset_filtered <- dataset[, names(dataset) %in% c(settings$selectedColumns, settings$groupingVariables)]
+        keep_cols <- unique(c(settings$selectedColumns, settings$groupingVariables, settings$colorVariables))
+        dataset_filtered <- dataset[, names(dataset) %in% keep_cols, drop = FALSE]
+        kept_rows <- seq_len(nrow(dataset))
         message("==> Completed Step 5: Dataset filtered in ", Sys.time() - step_time)
         print(paste("==> Selected Columns 1: ", length(settings$selectedColumns), 
                     " Dataset columns: ", ncol(dataset_filtered), 
@@ -313,11 +351,11 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         # Casting non-numeric values to NA
         message("==> Step 6: Casting non-numeric values to NA")
         step_time <- Sys.time()
-        vars_to_cast <- c(settings$colorVariables, settings$groupingVariables)
-        if (is.null(vars_to_cast)){
+        vars_to_cast <- unique(c(settings$colorVariables, settings$groupingVariables))
+        if (is.null(vars_to_cast) || length(vars_to_cast) == 0L){
             vars_to_cast <- character(0)
         } else {
-            print(paste("==> Casting to NA: ", vars_to_cast))
+            print(paste("==> Preserving non-numeric columns: ", paste(vars_to_cast, collapse = ", ")))
         }
         dataset_filtered <- castAllStringsToNA(dataset_filtered, vars_to_cast)
         message("==> Completed Step 6: Casting values in ", Sys.time() - step_time)
@@ -328,7 +366,11 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         num_test <- dataset_filtered %>% select(where(is.numeric))
         for (groupVariable in settings$groupingVariables) {
             if (groupVariable %in% names(num_test)) {
-                dataset_filtered[[groupVariable]] <- paste("g", dataset_filtered[[groupVariable]], sep="_")
+                dataset_filtered[[groupVariable]] <- ifelse(
+                    is.na(dataset_filtered[[groupVariable]]),
+                    NA_character_,
+                    paste("g", dataset_filtered[[groupVariable]], sep = "_")
+                )
             }
         }
         message("==> Completed Step 7: Numeric check and modification in ", Sys.time() - step_time)
@@ -336,16 +378,17 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
 
         print(paste("==> Selected Columns: ", length(settings$selectedColumns), " Dataset columns:",ncol(dataset_filtered)))
 
-        # Preprocessing dataset
-        if (!is.null(settings$preProcessDataset) && length(settings$preProcessDataset) > 0) {
+        # Preprocessing dataset (exclude grouping variables and color-only variables)
+        if (!is.null(settings$preProcessDataset) && is.character(settings$preProcessDataset) && length(settings$preProcessDataset) > 0L) {
             message("==> Step 9: Preprocessing dataset")
             step_time <- Sys.time()
             
             print(paste0("=====> Preprocessing dataset: ", paste(settings$preProcessDataset, collapse = ", ")))
+            exclude_pp <- unique(c(settings$groupingVariables, setdiff(settings$colorVariables, settings$selectedColumns)))
             preProcessMapping <- preProcessResample(dataset_filtered, 
                                                     settings$preProcessDataset, 
                                                     settings$groupingVariables, 
-                                                    settings$groupingVariables)
+                                                    exclude_pp)
             dataset_filtered <- preProcessMapping$datasetData
             print(paste("==> Selected Columns 4.1: ", length(settings$selectedColumns), 
                         " Dataset columns: ", ncol(dataset_filtered), 
@@ -354,25 +397,28 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             message("==> Completed Step 9: Preprocessing in ", Sys.time() - step_time)
         }
 
-        # Removing NA values
-        if (settings$removeNA == TRUE) {
+        # Removing NA values while tracking surviving row indices
+        if (isTRUE(settings$removeNA)) {
             message("==> Step 10: Removing NA values")
             step_time <- Sys.time()
             
-            print(paste0("=====> Removing NA Values"))
-            dataset_filtered <- na.omit(dataset_filtered)
+            print("=====> Removing NA Values")
+            cc_mask <- stats::complete.cases(dataset_filtered)
+            kept_rows <- kept_rows[cc_mask]
+            dataset_filtered <- dataset_filtered[cc_mask, , drop = FALSE]
             message("==> Completed Step 10: NA removal in ", Sys.time() - step_time)
         }
 
-        if(nrow(dataset_filtered) <= 2) {
-            print("==> No enough rows to proceed with PCA analysis")
+        if(nrow(dataset_filtered) <= 2L) {
+            print("==> Not enough rows to proceed with t-SNE analysis")
             return (list(success = FALSE, message = FALSE, details = FALSE))
         }
+        dataset_aligned <- dataset[kept_rows, , drop = FALSE]
 
         # Setting seed and calculating t-SNE
         message("==> Step 13: Calculating t-SNE")
         step_time <- Sys.time()
-        set.seed(1337)
+        set.seed(settings$seed)
         tsne_calc <- calculate_tsne(dataset_filtered, settings, fileHeader)
         message("==> Completed Step 13: t-SNE calculation in ", Sys.time() - step_time)
 
@@ -481,9 +527,14 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
                         
                         coloringVariable <- fileHeader %>% filter(remapped %in% colorVariable)
                         coloringVariable <- coloringVariable$original
+                        if (length(coloringVariable) == 0L || !(coloringVariable[1] %in% colnames(tsne_calc$info.norm))) {
+                            print(paste("Warning: colorVariable", colorVariable, "not found in tsne_calc$info.norm"))
+                            next
+                        }
+                        coloringVariable <- coloringVariable[1]
                         
                         # Generate color-by plot for current grouping and color variables
-                        tmp_path_c <- plot_tsne_color_by(tsne_calc$info.norm, NULL, coloringVariable, settings, plot_unique_hash$tsne_plot[[paste0(groupVariable, colorVariable)]])
+                        tmp_path_c <- plot_tsne_color_by(tsne_calc$info.norm, groupingVariable, coloringVariable, settings, plot_unique_hash$tsne_plot[[paste0(groupVariable, colorVariable)]])
                         res.data$tsne_plot[[groupVariable]]$colorby[[colorVariable]]$name <- coloringVariable
                         res.data$tsne_plot[[groupVariable]]$colorby[[colorVariable]]$svg <- optimizeSVGFile(tmp_path_c)
                         res.data$tsne_plot[[groupVariable]]$colorby[[colorVariable]]$png <- convertSVGtoPNG(tmp_path_c)
@@ -499,51 +550,73 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         }
 
         print(paste0("===> Clustering using ", settings$clusterType))
-        set.seed(1337)
+        set.seed(settings$seed)
         clustering_time <- Sys.time()
 
-        if (settings$clusterType == "Louvain") {
-            message("==> Step 20: Louvain clustering")
-            tsne_clust <- list()
-            iteration <- 1
-            
+        run_louvain_grid <- function() {
+            in_range <- list()
+            all_candidates <- list()
+            min_target <- min(settings$target_clusters_range)
+            max_target <- max(settings$target_clusters_range)
+
             for (res_increment in settings$resolution_increments) {
                 for (min_modularity in settings$min_modularities) {
                     loop_time <- Sys.time()
-                    tmp <- cluster_tsne_knn_louvain(tsne_calc$info.norm, tsne_calc$tsne.norm, settings, res_increment, min_modularity)
+                    tmp <- tryCatch(
+                        cluster_tsne_knn_louvain(tsne_calc$info.norm, tsne_calc$tsne.norm, settings, res_increment, min_modularity),
+                        error = function(e) {
+                            message("===> WARNING: Louvain iteration failed: ", conditionMessage(e))
+                            NULL
+                        }
+                    )
+                    if (is.null(tmp)) next
+                    all_candidates[[length(all_candidates) + 1L]] <- tmp
 
-                    if (tmp$num_clusters < min(settings$target_clusters_range) || tmp$num_clusters > max(settings$target_clusters_range)) {
+                    if (tmp$num_clusters < min_target || tmp$num_clusters > max_target) {
                         message("===> INFO: Skipping cluster with ", tmp$num_clusters, " clusters")
                         next
                     }
-                    
-                    tsne_clust[[iteration]] <- tmp
-                    iteration <- iteration + 1
+
+                    in_range[[length(in_range) + 1L]] <- tmp
                     message("==> Completed Louvain clustering iteration in ", Sys.time() - loop_time)
                 }
             }
 
-            # Selecting the best cluster
+            # Fallback to closest clustering(s) if no run hit target_clusters_range
+            if (length(in_range) == 0L && length(all_candidates) > 0L) {
+                message("===> WARNING: No Louvain runs landed in target_clusters_range [", min_target, ", ", max_target, "]; falling back to closest candidate(s).")
+                dists <- vapply(all_candidates, function(cand) {
+                    k <- cand$num_clusters
+                    if (k < min_target) min_target - k else if (k > max_target) k - max_target else 0
+                }, numeric(1))
+                in_range <- all_candidates[dists == min(dists)]
+            }
+
+            if (length(in_range) == 0L) {
+                stop("No valid Louvain clustering results produced.")
+            }
+
             select_time <- Sys.time()
-            if (settings$pickBestClusterMethod == "Modularity") {
-                tsne_clust <- pick_best_cluster_modularity(tsne_clust)
+            selected <- if (settings$pickBestClusterMethod == "Modularity") {
+                pick_best_cluster_modularity(in_range)
             } else if (settings$pickBestClusterMethod == "Silhouette") {
-                tsne_clust <- pick_best_cluster_silhouette(tsne_clust)
+                pick_best_cluster_silhouette(in_range)
             } else if (settings$pickBestClusterMethod == "Overall") {
-                tsne_clust <- pick_best_cluster_overall(tsne_clust, tsne_calc)
+                pick_best_cluster_overall(in_range, tsne_calc)
             } else if (settings$pickBestClusterMethod == "SIMON") {
                 if (is.null(settings$selectedColumnsSIMON)) {
                     settings$selectedColumnsSIMON <- settings$selectedColumns
                     print(paste0("===> SIMON: Using selectedColumns: ", paste(settings$selectedColumnsSIMON, collapse = ", ")))
                 }
-                best_cluster <- pick_best_cluster_simon(dataset, tsne_clust, tsne_calc, settings)
-                tsne_clust <- best_cluster$tsne_clust
+                pick_best_cluster_simon(dataset_aligned, in_range, tsne_calc, settings)$tsne_clust
             } else {
-                tsne_clust <- pick_best_cluster_modularity(tsne_clust)
+                pick_best_cluster_modularity(in_range)
             }
             message("==> Completed best cluster selection in ", Sys.time() - select_time)
+            return(selected)
+        }
 
-        } else if (settings$clusterType == "Hierarchical") {
+        if (settings$clusterType == "Hierarchical") {
             message("==> Step 20: Hierarchical clustering")
             cluster_time <- Sys.time()
             tsne_clust <- cluster_tsne_hierarchical(tsne_calc$info.norm, tsne_calc$tsne.norm, settings)
@@ -562,54 +635,21 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             message("==> Completed Density clustering in ", Sys.time() - cluster_time)
 
         } else {
-            message("==> Step 20: Default clustering method (similar to Louvain)")
-            tsne_clust <- list()
-            iteration <- 1
-
-            for (res_increment in settings$resolution_increments) {
-                for (min_modularity in settings$min_modularities) {
-                    loop_time <- Sys.time()
-                    tmp <- cluster_tsne_knn_louvain(tsne_calc$info.norm, tsne_calc$tsne.norm, settings, res_increment, min_modularity)
-
-                    if (tmp$num_clusters < min(settings$target_clusters_range) || tmp$num_clusters > max(settings$target_clusters_range)) {
-                        message("===> INFO: Skipping cluster with ", tmp$num_clusters, " clusters")
-                        next
-                    }
-                    
-                    tsne_clust[[iteration]] <- tmp
-                    iteration <- iteration + 1
-                    message("==> Completed Louvain-like clustering iteration in ", Sys.time() - loop_time)
-                }
-            }
-
-            # Selecting the best cluster
-            select_time <- Sys.time()
-            if (settings$pickBestClusterMethod == "Modularity") {
-                tsne_clust <- pick_best_cluster_modularity(tsne_clust)
-            } else if (settings$pickBestClusterMethod == "Silhouette") {
-                tsne_clust <- pick_best_cluster_silhouette(tsne_clust)
-            } else if (settings$pickBestClusterMethod == "Overall") {
-                tsne_clust <- pick_best_cluster_overall(tsne_clust, tsne_calc)
-            } else if (settings$pickBestClusterMethod == "SIMON") {
-                if (is.null(settings$selectedColumnsSIMON)) {
-                    settings$selectedColumnsSIMON <- settings$selectedColumns
-                    print(paste0("===> SIMON: Using selectedColumns: ", paste(settings$selectedColumnsSIMON, collapse = ", ")))
-                }
-                best_cluster <- pick_best_cluster_simon(dataset, tsne_clust, tsne_calc, settings)
-                tsne_clust <- best_cluster$tsne_clust
-            } else {
-                tsne_clust <- pick_best_cluster_modularity(tsne_clust)
-            }
-            message("==> Completed best cluster selection in ", Sys.time() - select_time)
+            message("==> Step 20: Louvain clustering")
+            tsne_clust <- run_louvain_grid()
         }
 
         message("==> Completed Step 20: Clustering in ", Sys.time() - clustering_time)
 
 
-        res.data$avg_silhouette_score <- round(tsne_clust$avg_silhouette_score, 2)
+        res.data$avg_silhouette_score <- if (is.numeric(tsne_clust$avg_silhouette_score) && is.finite(tsne_clust$avg_silhouette_score)) {
+            round(tsne_clust$avg_silhouette_score, 2)
+        } else {
+            NA
+        }
 
-        ## Get clusters from tsne_clust$info.norm[["cluster"]] and add it to original dataset in "dataset" variable
-        dataset_with_clusters <- dataset
+        ## Attach pandora_cluster strictly to the surviving (aligned) rows even after na.omit()
+        dataset_with_clusters <- dataset_aligned
         if(nrow(dataset_with_clusters) == nrow(tsne_clust$info.norm)){
             dataset_with_clusters$pandora_cluster <- tsne_clust$info.norm$pandora_cluster
         }
@@ -618,7 +658,7 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         # Renaming column names to their original values
         message("==> Step 21: Renaming column names to originals")
         rename_time <- Sys.time()
-        names(dataset_with_clusters) <- plyr::mapvalues(names(dataset_with_clusters), from = fileHeader$remapped, to = fileHeader$original)
+        names(dataset_with_clusters) <- plyr::mapvalues(names(dataset_with_clusters), from = fileHeader$remapped, to = fileHeader$original, warn_missing = FALSE)
         message("==> Completed Step 21: Column renaming in ", Sys.time() - rename_time)
 
         # Removing outliers from dataset with clusters
@@ -645,8 +685,8 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         # Generating cluster heatmap
         message("==> Step 25: Generating cluster heatmap")
         heatmap_time <- Sys.time()
-        tmp_path <- cluster_heatmap(data_for_heatmap, settings, plot_unique_hash$tsne_cluster_heatmap_plot)
-        if (tmp_path != FALSE) {
+        tmp_path <- cluster_heatmap(data_for_heatmap, settings, plot_unique_hash$tsne_cluster_heatmap_plot, fileHeader = fileHeader)
+        if (!isFALSE(tmp_path) && !is.null(tmp_path)) {
             res.data$tsne_cluster_heatmap_plot <- optimizeSVGFile(tmp_path)
             res.data$tsne_cluster_heatmap_plot_png <- convertSVGtoPNG(tmp_path)
         }
@@ -655,8 +695,8 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         # Plotting cluster feature means
         message("==> Step 26: Plotting cluster feature means")
         feature_means_time <- Sys.time()
-        tmp_path <- plot_cluster_features_means(data_for_heatmap, settings, plot_unique_hash$cluster_features_means)
-        if (tmp_path != FALSE) {
+        tmp_path <- plot_cluster_features_means(data_for_heatmap, settings, plot_unique_hash$cluster_features_means, fileHeader = fileHeader)
+        if (!isFALSE(tmp_path) && !is.null(tmp_path)) {
             res.data$cluster_features_means <- optimizeSVGFile(tmp_path)
             res.data$cluster_features_means_png <- convertSVGtoPNG(tmp_path)
         }
@@ -665,8 +705,8 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         # Plotting separated cluster feature means
         message("==> Step 27: Plotting separated cluster feature means")
         separated_means_time <- Sys.time()
-        tmp_path <- plot_cluster_features_means_separated(data_for_heatmap, settings, plot_unique_hash$cluster_features_means_separated)
-        if (tmp_path != FALSE) {
+        tmp_path <- plot_cluster_features_means_separated(data_for_heatmap, settings, plot_unique_hash$cluster_features_means_separated, fileHeader = fileHeader)
+        if (!isFALSE(tmp_path) && !is.null(tmp_path)) {
             res.data$cluster_features_means_separated <- optimizeSVGFile(tmp_path)
             res.data$cluster_features_means_separated_png <- convertSVGtoPNG(tmp_path)
         }
@@ -708,6 +748,9 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         saveCachedList(tmp_path, dataset_with_clusters, type = "csv")
         res.data$saveDatasetHash = substr(basename(tmp_path), 1, nchar(basename(tmp_path))-4)
 
-        return (list(success = TRUE, message = res.data))
+        final_response <- list(success = TRUE, message = res.data)
+        tryCatch(saveRDS(final_response, resp_cache_path), error = function(e) NULL)
+
+        return(final_response)
     }
 )

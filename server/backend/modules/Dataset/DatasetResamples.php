@@ -102,7 +102,7 @@ class DatasetResamples {
 		$model_processing_time_limit = 300;
 		if(isset($submitData["modelProcessingTimeLimit"])){
 			$submitData["modelProcessingTimeLimit"] = (int) $submitData["modelProcessingTimeLimit"];
-			if($submitData["modelProcessingTimeLimit"] > 1){
+			if($submitData["modelProcessingTimeLimit"] >= 1){
 				// Convert minutes to seconds
 				$model_processing_time_limit = round($submitData["modelProcessingTimeLimit"] * 60);
 			}
@@ -193,10 +193,10 @@ class DatasetResamples {
 				       LEFT JOIN (SELECT models.drid          AS drid,
 				                         Count(*)             AS modelsTotal,
 				                         Sum(processing_time) AS model_processing_time,
-				                         Count(CASE
-				                                 WHEN models.status > 0 THEN 1
-				                                 ELSE 0
-				                               END)           AS models_success
+				                         SUM(CASE
+				                               WHEN models.status > 0 THEN 1
+				                               ELSE 0
+				                             END)             AS models_success
 				                  FROM   models
 				                  GROUP  BY models.drid) models
 				              ON dataset_resamples.id = models.drid

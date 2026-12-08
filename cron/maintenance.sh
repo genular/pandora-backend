@@ -13,17 +13,23 @@ if [ -f "$LOG_FILE" ]; then
     fi
 fi
 
-# Set default directories and check existence, set to alternate if they don't exist
-APP_DIR_BACKEND="/var/www/genular/pandora-backend"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_DIR_BACKEND="$(cd "$SCRIPT_DIR/.." && pwd)"
 if [ ! -d "$APP_DIR_BACKEND" ]; then
-    APP_DIR_BACKEND="/mnt/genular/pandora-backend"
-    echo "===> MAINTENANCE $(date) - Default backend directory not found. Using $APP_DIR_BACKEND instead."
+    APP_DIR_BACKEND="/var/www/genular/pandora-backend"
+    if [ ! -d "$APP_DIR_BACKEND" ]; then
+        APP_DIR_BACKEND="/mnt/genular/pandora-backend"
+        echo "===> MAINTENANCE $(date) - Default backend directory not found. Using $APP_DIR_BACKEND instead."
+    fi
 fi
 
-APP_DIR_FRONTEND="/var/www/genular/pandora"
+APP_DIR_FRONTEND="$(cd "$APP_DIR_BACKEND/.." && pwd)/pandora-frontend"
 if [ ! -d "$APP_DIR_FRONTEND" ]; then
-    APP_DIR_FRONTEND="/mnt/genular/pandora"
-    echo "===> MAINTENANCE $(date) - Default frontend directory not found. Using $APP_DIR_FRONTEND instead."
+    APP_DIR_FRONTEND="/var/www/genular/pandora"
+    if [ ! -d "$APP_DIR_FRONTEND" ]; then
+        APP_DIR_FRONTEND="/mnt/genular/pandora"
+        echo "===> MAINTENANCE $(date) - Default frontend directory not found. Using $APP_DIR_FRONTEND instead."
+    fi
 fi
 
 # Remove hs_err files from backend directory if it exists

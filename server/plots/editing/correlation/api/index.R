@@ -75,20 +75,49 @@ pandora$handle$plots$editing$correlation$renderPlot <- expression(
             settings$preProcessDataset = NULL
         }
 
+        force_refresh <- isTRUE(settings$forceRefresh) ||
+            isTRUE(if ("forceRefresh" %in% names(args)) args$forceRefresh else FALSE) ||
+            identical(tolower(trimws(as.character(if ("forceRefresh" %in% names(args)) args$forceRefresh else "")[1])), "true")
+        settings_for_hash <- settings
+        if (is.list(settings_for_hash)) {
+            settings_for_hash$forceRefresh <- NULL
+        }
+        settings_hash_str <- jsonlite::toJSON(settings_for_hash, auto_unbox = TRUE, null = "null")
+
+        ## 1st - Get JOB and his Info from database (include file identity in cache key)
+        selectedFileDetails <- db.apps.getFileDetails(selectedFileID)
+        if (is.null(selectedFileDetails) || nrow(selectedFileDetails) == 0L) {
+            return(list(success = FALSE, message = response_data))
+        }
+        file_identity <- paste(c(
+            as.character(selectedFileDetails[1, ]$file_path),
+            if ("file_size" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$file_size) else "",
+            if ("updated" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$updated) else ""
+        ), collapse = "|")
+
         plot_unique_hash <- list(
-            correlation_plot = digest::digest(paste0(selectedFileID, "_",args$settings,"_editing_correlation_plot"), algo="md5", serialize=F), 
-            saveObjectHash = digest::digest(paste0(selectedFileID, "_",args$settings,"_editing_correlation_render_plot"), algo="md5", serialize=F)
+            correlation_plot = digest::digest(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_correlation_plot_v2"), algo = "md5", serialize = FALSE),
+            saveObjectHash = digest::digest(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_correlation_render_plot_v2"), algo = "md5", serialize = FALSE)
         )
-        
-        resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 3)
-        if(is.list(resp_check)){
-            print("==> Serving request response from cache")
-            # return(resp_check)
+
+        if (isTRUE(force_refresh)) {
+            tmp_dir_clean <- tempdir(check = TRUE)
+            for (h_val in unlist(plot_unique_hash)) {
+                old_files <- list.files(tmp_dir_clean, full.names = TRUE, pattern = paste0("^", h_val))
+                if (length(old_files) > 0L) invisible(unlink(old_files))
+            }
+        } else {
+            resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 3)
+            if (is.list(resp_check)) {
+                print("==> Serving request response from cache")
+                return(resp_check)
+            }
         }
 
-        ## 1st - Get JOB and his Info from database
-        selectedFileDetails <- db.apps.getFileDetails(selectedFileID)
         selectedFilePath <- downloadDataset(selectedFileDetails[1,]$file_path)
+        if (isFALSE(selectedFilePath) || is.na(selectedFilePath)) {
+            return(list(success = FALSE, message = response_data))
+        }
 
 
         fileHeader <- jsonlite::fromJSON(selectedFileDetails[1,]$details)
@@ -102,32 +131,39 @@ pandora$handle$plots$editing$correlation$renderPlot <- expression(
         dataset <- loadDataFromFileSystem(selectedFilePath)
 
         if(is_null(settings$selectedColumns)) {
-            selectedColumns <- fileHeader %>% arrange(unique_count) %>% arrange(position) %>% select(remapped)
-            settings$selectedColumns <- tail(selectedColumns$remapped, n=settings$cutOffColumnSize)
+            cutoff_n <- max(2L, as.integer(settings$cutOffColumnSize))
+            selectedColumns <- fileHeader %>%
+                arrange(desc(unique_count), position) %>%
+                slice_head(n = cutoff_n) %>%
+                arrange(position) %>%
+                select(remapped)
+            settings$selectedColumns <- selectedColumns$remapped
         }
 
-        ## Remove all columns expect selected features
-        dataset <- dataset %>% select(all_of(settings$selectedColumns)) 
+        ## Remove all columns except selected features
+        keep_cols <- intersect(as.character(settings$selectedColumns), names(dataset))
+        dataset <- dataset[, keep_cols, drop = FALSE]
 
         remapping_header <- fileHeader %>%
-                            filter(remapped %in% settings$selectedColumns) %>%
+                            filter(remapped %in% keep_cols) %>%
                             select(remapped, original)
 
-        ## Rename remapped columns to original ones
-        dataset <- dataset %>% rename_(.dots=with(remapping_header, setNames(as.list(as.character(remapped)), original)))
+        ## Rename remapped columns to original ones (dplyr::rename_ is defunct in dplyr 1.2+)
+        if (nrow(remapping_header) > 0L) {
+            names(dataset) <- plyr::mapvalues(
+                names(dataset),
+                from = as.character(remapping_header$remapped),
+                to = as.character(remapping_header$original),
+                warn_missing = FALSE
+            )
+            names(dataset) <- make.unique(names(dataset))
+        }
 
-        ## Drop all non numeric columns
         dataset_filtered <- dataset
-        print(paste("==> Selected Columns 4: ", length(settings$selectedColumns), " Dataset columns:",ncol(dataset_filtered)))
-        if(!is.null(settings$preProcessDataset) && length(settings$preProcessDataset) > 0){
-            ## Preprocess data except grouping variables
-
-            # if(settings$categoricalVariables == TRUE){
-            #     ## settings$preProcessDataset <- c("medianImpute")
-            # }
+        print(paste("==> Selected Columns 4: ", length(settings$selectedColumns), " Dataset columns:", ncol(dataset_filtered)))
+        if(!is.null(settings$preProcessDataset) && is.character(settings$preProcessDataset) && length(settings$preProcessDataset) > 0L){
             print(paste0("=====> Preprocessing dataset: ", paste(settings$preProcessDataset, collapse = ", ")))
 
-            ## Preprocess resample data
             preProcessMapping <- preProcessResample(dataset_filtered, 
                 settings$preProcessDataset, 
                 NULL, 
@@ -135,17 +171,17 @@ pandora$handle$plots$editing$correlation$renderPlot <- expression(
 
             dataset_filtered <- preProcessMapping$datasetData
 
-            print(paste("==> Selected Columns 4.1: ", length(settings$selectedColumns), " Dataset columns: ",ncol(dataset_filtered), " Dataset rows: ", nrow(dataset_filtered)))
+            print(paste("==> Selected Columns 4.1: ", length(settings$selectedColumns), " Dataset columns: ", ncol(dataset_filtered), " Dataset rows: ", nrow(dataset_filtered)))
         }
 
-        print(paste("==> Selected Columns 4.2: Dropping all non numeric columns"))
-        numeric_columns <- names(select_if(dataset_filtered, is.numeric))
-
-        dropped_columns <- setdiff(settings$selectedColumns, numeric_columns)
-        if(length(dropped_columns) > 0){
+        print("==> Selected Columns 4.2: Dropping all non numeric columns")
+        num_mask <- vapply(dataset_filtered, is.numeric, logical(1))
+        numeric_columns <- colnames(dataset_filtered)[num_mask]
+        dropped_columns <- setdiff(colnames(dataset_filtered), numeric_columns)
+        if (length(dropped_columns) > 0L) {
             print(paste("==> Dropping non numeric columns: ", paste(dropped_columns, collapse = ", ")))
-            dataset_filtered <- dataset_filtered %>% select(all_of(numeric_columns))
         }
+        dataset_filtered <- dataset_filtered[, numeric_columns, drop = FALSE]
 
         ### DEFINE ALL RETURN VARIABLES 
         data <- NULL
@@ -153,76 +189,150 @@ pandora$handle$plots$editing$correlation$renderPlot <- expression(
         input_args <- NULL
         corrplot_out <- NULL
 
-
-        if(ncol(dataset_filtered) <= 1){
+        if (ncol(dataset_filtered) <= 1L) {
             error_check <- TRUE
-            # Not enough numerical columns found in database.
-        }else{
+        } else {
             error_check <- FALSE
         }
 
-        if(error_check == FALSE){
+        if (error_check == FALSE) {
+            cor_method <- if (!is.null(settings$correlation_method) && nzchar(settings$correlation_method)) settings$correlation_method else "pearson"
+            na_action <- if (!is.null(settings$na_action) && nzchar(settings$na_action)) settings$na_action else "pairwise.complete.obs"
+            sig_enabled <- isTRUE(settings$significance$enable)
+            adj_p_enabled <- isTRUE(settings$significance$adjust_p_value)
+            ci_enabled <- isTRUE(settings$confidence$enable)
+            conf_lvl <- if (!is.null(settings$confidence$level$value)) as.numeric(settings$confidence$level$value) else 0.95
 
-            ## save(dataset_filtered, file = "/tmp/dataset_filtered")
-            data <- cor(dataset_filtered, use = settings$na_action, method = settings$correlation_method)
-            #save(data, file = "/tmp/data")
-            if(settings$significance$enable == TRUE){
+            data <- stats::cor(dataset_filtered, use = na_action, method = cor_method)
+
+            if (sig_enabled || ci_enabled) {
                 print("==> Info: significance enable corTest")
-                p.mat <- corTest(data, settings$confidence$level$value)
+                # Pass RAW numeric observations (never the correlation matrix!) with matching method
+                p.mat <- corTest(dataset_filtered, conf.level = conf_lvl, method = cor_method)
 
-                if(settings$significance$adjust_p_value == TRUE){
-                    print("==> Info: Adjusting p-values")
-                    pAdj <- p.adjust(p.mat[[1]], method = "BH")
-                    p.mat[[1]] <- matrix(pAdj, ncol = dim(p.mat[[1]])[1])
+                if (sig_enabled && adj_p_enabled) {
+                    print("==> Info: Adjusting p-values (upper triangle BH)")
+                    p.mat[[1]] <- adjustCorPMatrix(p.mat[[1]], method = "BH")
                 }
             }
 
-            colors_num <- ifelse(ncol(data) > nrow(data), ncol(data), nrow(data))
-            colors_num <- (as.numeric(colors_num) * 5)
-    
-            args <- list(data,
-                            number.cex= 7/ncol(dataset_filtered),
-                            tl.cex=settings$text_size$value,
-                            cl.cex=settings$text_size$value,
-                            mar=c(0,0,1,0),
-                            order = if(settings$reorder_correlation == "manual") "original" else settings$reorder_correlation, 
-                            hclust.method = settings$reorder_correlation_hclust$method, 
-                            addrect = settings$reorder_correlation_hclust$number_of_rectangles,
-                            is.corr=TRUE,
+            has_valid_ci <- !is.null(p.mat) && any(is.finite(p.mat[[2]][upper.tri(p.mat[[2]])]))
+            plot_order <- if (identical(settings$reorder_correlation, "manual")) "original" else settings$reorder_correlation
+            n_rect <- suppressWarnings(as.integer(settings$reorder_correlation_hclust$number_of_rectangles))
+            safe_addrect <- if (identical(plot_order, "hclust") && !is.na(n_rect) && n_rect >= 1L) min(n_rect, ncol(data)) else NULL
 
-                            sig.level = if(settings$significance$enable == TRUE) settings$significance$level$value else NULL,
-                            insig = if(settings$significance$enable == TRUE) settings$significance$insignificant_action else NULL,
-
-                            p.mat = if(settings$significance$enable == TRUE) p.mat[[1]] else NULL,
-                            lowCI.mat = if(settings$significance$enable == TRUE) p.mat[[2]] else NULL,
-                            uppCI.mat = if(settings$significance$enable == TRUE) p.mat[[3]] else NULL,
-
-                            plotCI = if(settings$confidence$enable == TRUE) settings$confidence$ploting_method else "n",
-                            tl.col = "black",
-                            addgrid.col="transparent",
-                            col=grDevices::colorRampPalette(rev(RColorBrewer::brewer.pal(11, "RdBu")))(colors_num)
-                        )
-
-            if(settings$confidence$enable == TRUE) {
-                input_args <- c(list(type = settings$plot_type), args)
-            } else if(settings$plot_method == "mixed") {
-                input_args <- c(list(lower = settings$plot_method_mixed$lower_method,
-                                             upper = settings$plot_method_mixed$upper_method),
-                                        args)
+            n_vars <- ncol(data)
+            max_lbl_len <- max(c(1L, nchar(colnames(data))), na.rm = TRUE)
+            raw_text_size <- if (is.list(settings$text_size)) settings$text_size$value else settings$text_size
+            user_text_size <- suppressWarnings(as.numeric(raw_text_size))
+            auto_tl_cex <- min(1.05, max(0.32, min(14 / max(n_vars, 12), 18 / max(max_lbl_len, 14))))
+            tl_cex <- if (length(user_text_size) == 1L && !is.na(user_text_size) && is.finite(user_text_size) && user_text_size > 0) {
+                min(1.8, max(0.28, if (abs(user_text_size - 0.4) < 1e-6) auto_tl_cex else user_text_size))
             } else {
-                input_args <- c(list(method = settings$plot_method, type = settings$plot_type), args)
+                auto_tl_cex
+            }
+            number_cex <- min(0.95, max(0.28, 6.5 / max(n_vars, 6)))
+
+            colors_num <- max(3L, as.integer(max(ncol(data), nrow(data)) * 5))
+            cor_palette <- grDevices::colorRampPalette(rev(RColorBrewer::brewer.pal(11, "RdBu")))(colors_num)
+            plot_mar <- c(1.5, 1.5, 2.5, 1.5)
+            sig_level_val <- if (sig_enabled) {
+                lv <- if (is.list(settings$significance$level)) settings$significance$level$value else settings$significance$level
+                as.numeric(lv)
+            } else {
+                0.05
+            }
+            insig_action <- if (sig_enabled) settings$significance$insignificant_action else "pch"
+            p_mat_arg <- if (sig_enabled) p.mat[[1]] else NULL
+
+            use_mixed <- !(ci_enabled && has_valid_ci) && identical(settings$plot_method, "mixed")
+            plot_fn <- if (use_mixed) corrplot::corrplot.mixed else corrplot::corrplot
+
+            if (use_mixed) {
+                lower_m <- if (!is.null(settings$plot_method_mixed$lower_method) && nzchar(settings$plot_method_mixed$lower_method)) {
+                    settings$plot_method_mixed$lower_method
+                } else {
+                    "number"
+                }
+                upper_m <- if (!is.null(settings$plot_method_mixed$upper_method) && nzchar(settings$plot_method_mixed$upper_method)) {
+                    settings$plot_method_mixed$upper_method
+                } else {
+                    "circle"
+                }
+                input_args <- list(
+                    corr = data,
+                    lower = lower_m,
+                    upper = upper_m,
+                    lower.col = cor_palette,
+                    upper.col = cor_palette,
+                    number.cex = number_cex,
+                    tl.cex = tl_cex,
+                    cl.cex = tl_cex,
+                    tl.srt = 45,
+                    tl.col = "black",
+                    mar = plot_mar,
+                    order = plot_order,
+                    hclust.method = settings$reorder_correlation_hclust$method,
+                    sig.level = sig_level_val,
+                    insig = insig_action,
+                    p.mat = p_mat_arg,
+                    plotCI = "n",
+                    addgrid.col = "transparent"
+                )
+                if (!is.null(safe_addrect)) {
+                    input_args$addrect <- safe_addrect
+                }
+            } else {
+                args <- list(
+                    data,
+                    number.cex = number_cex,
+                    tl.cex = tl_cex,
+                    cl.cex = tl_cex,
+                    tl.srt = 45,
+                    mar = plot_mar,
+                    order = plot_order,
+                    hclust.method = settings$reorder_correlation_hclust$method,
+                    addrect = safe_addrect,
+                    is.corr = TRUE,
+
+                    sig.level = sig_level_val,
+                    insig = insig_action,
+
+                    p.mat = p_mat_arg,
+                    lowCI.mat = if (ci_enabled && has_valid_ci) p.mat[[2]] else NULL,
+                    uppCI.mat = if (ci_enabled && has_valid_ci) p.mat[[3]] else NULL,
+
+                    plotCI = if (ci_enabled && has_valid_ci) settings$confidence$ploting_method else "n",
+                    tl.col = "black",
+                    addgrid.col = "transparent",
+                    col = cor_palette
+                )
+
+                if (ci_enabled && has_valid_ci) {
+                    input_args <- c(list(type = settings$plot_type), args)
+                } else {
+                    input_args <- c(list(method = settings$plot_method, type = settings$plot_type), args)
+                }
             }
 
+            svg_dim <- min(15, max(9.5, 6.5 + n_vars * 0.22 + max_lbl_len * 0.06))
             tmp_path <- tempfile(pattern = plot_unique_hash[["correlation_plot"]], tmpdir = tempdir(), fileext = ".svg")
-            svg(tmp_path, width = 12, height = 12, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+            svg(tmp_path, width = svg_dim, height = svg_dim, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+            on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
 
             corrplot_out <- FALSE
-            process.execution <- tryCatch( garbage <- R.utils::captureOutput(corrplot_out <- R.utils::withTimeout(do.call(corrplot, input_args), timeout=300, onTimeout = "error") ), error = function(e){ return(e) } )
-                print(corrplot_out)
-            dev.off()
+            process.execution <- tryCatch(
+                garbage <- R.utils::captureOutput(
+                    corrplot_out <- R.utils::withTimeout(do.call(plot_fn, input_args), elapsed = 300, cpu = Inf, onTimeout = "error")
+                ),
+                error = function(e) { return(e) }
+            )
+            grDevices::dev.off()
 
-            response_data$correlation_plot = optimizeSVGFile(tmp_path)
-            response_data$correlation_plot_png =  convertSVGtoPNG(tmp_path)
+            if (!inherits(process.execution, "error") && file.exists(tmp_path)) {
+                response_data$correlation_plot <- optimizeSVGFile(tmp_path)
+                response_data$correlation_plot_png <- convertSVGtoPNG(tmp_path)
+            }
         }
 
         ## save data for latter use

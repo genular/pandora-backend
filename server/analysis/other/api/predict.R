@@ -41,46 +41,47 @@ pandora$handle$analysis$other$predict$catboost$submit <- expression(
             )
         }
 
-        ## Get JOB and his Info from database
+        ## Get JOB and its Info from database
         resampleDetails <- db.apps.getFeatureSetData(resampleID)
+        if (is.null(resampleDetails) || length(resampleDetails) == 0L) {
+            return(list(status = FALSE, message = "Resample not found"))
+        }
 
         dataset <- resampleDetails[[1]]
-        data = list(training = "",testing = "")
+        data <- list(training = "", testing = "")
 
         filePathTraining <- downloadDataset(dataset$remotePathTrain)
         filePathTesting <- downloadDataset(dataset$remotePathTest)
+        if (isFALSE(filePathTraining) || is.na(filePathTraining) || isFALSE(filePathTesting) || is.na(filePathTesting)) {
+            return(list(status = FALSE, message = "Cannot locate and load training/testing files"))
+        }
 
         ## Download dataset if not downloaded already
-        data$training <- loadDataFromFileSystem(filePathTraining)
-        data$testing <- loadDataFromFileSystem(filePathTesting)
+        data$training <- loadDataFromFileSystem(filePathTraining, retype = FALSE)
+        data$testing <- loadDataFromFileSystem(filePathTesting, retype = FALSE)
 
         ## Coerce data to a standard data.frame
-        data$training <- base::as.data.frame(data$training, stringsAsFactors = TRUE)
-        data$testing <- base::as.data.frame(data$testing, stringsAsFactors = TRUE)
+        data$training <- base::as.data.frame(data$training, stringsAsFactors = FALSE)
+        data$testing <- base::as.data.frame(data$testing, stringsAsFactors = FALSE)
 
-        ## Remove all columns expect selected features and outcome
-        data$training <- data$training[, base::names(data$training) %in% c(dataset$features$remapped, dataset$outcome$remapped)]
-        data$testing <- data$testing[, base::names(data$testing) %in% c(dataset$features$remapped, dataset$outcome$remapped)]
+        ## Remove all columns except selected features and outcome (preserve data.frame with drop = FALSE)
+        outcome_col <- as.character(dataset$outcome$remapped[1])
+        keep_cols <- c(as.character(dataset$features$remapped), outcome_col)
+        data$training <- data$training[, base::names(data$training) %in% keep_cols, drop = FALSE]
+        data$testing <- data$testing[, base::names(data$testing) %in% keep_cols, drop = FALSE]
 
-        modelData = list(training = data$training, testing = data$testing)
+        modelData <- list(training = data$training, testing = data$testing)
 
+        cat(paste0("===> INFO: Setting factors for datasets on: ", outcome_col, " column. \n"))
 
-        cat(paste0("===> INFO: Setting factors for datasets on: ",dataset$outcome$remapped," column. \n"))
-
-        ## Establish factors for outcome column
-        ## Specify library ("base") since some other libraries overwrite as.factor functions like h2o
-        modelData$training[[dataset$outcome$remapped]] <- base::as.factor(modelData$training[[dataset$outcome$remapped]])
-        modelData$training[[dataset$outcome$remapped]] <- base::factor(
-            modelData$training[[dataset$outcome$remapped]], levels = base::levels(modelData$training[[dataset$outcome$remapped]])
-        )
-        modelData$testing[[dataset$outcome$remapped]] <- base::as.factor(modelData$testing[[dataset$outcome$remapped]])
-        modelData$testing[[dataset$outcome$remapped]] <- base::factor(
-            modelData$testing[[dataset$outcome$remapped]], levels = base::levels(modelData$testing[[dataset$outcome$remapped]])
-        )
+        ## Establish identical factor levels from training on BOTH training and testing outcome columns
+        train_levels <- base::sort(base::unique(base::as.character(modelData$training[[outcome_col]])))
+        modelData$training[[outcome_col]] <- base::factor(base::as.character(modelData$training[[outcome_col]]), levels = train_levels)
+        modelData$testing[[outcome_col]] <- base::factor(base::as.character(modelData$testing[[outcome_col]]), levels = train_levels)
 
         JOB_DIR <- initilizeDatasetDirectory(dataset)
         
-        model_details = list(
+        model_details <- list(
             internal_id = "catboost.caret",
             interface = "matrix",
             prob = TRUE,
@@ -90,7 +91,8 @@ pandora$handle$analysis$other$predict$catboost$submit <- expression(
             model_specific_args = list(logging_level = 'Info', train_dir = JOB_DIR, save_snapshot = FALSE, allow_writing_files = FALSE, thread_count = 1)
         )
 
-        trainModel <- caretTrainModel(modelData$training, model_details, "classification", dataset$outcome$remapped, NULL, dataset$resampleID, JOB_DIR)
+        # Pass dataset$preProcess so preprocessing is fitted inside resampling folds (leak-free Option B)
+        trainModel <- caretTrainModel(modelData$training, model_details, "classification", outcome_col, dataset$preProcess, dataset$resampleID, JOB_DIR)
         
         ## Define results variables
         results_auc <- NULL

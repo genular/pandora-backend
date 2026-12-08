@@ -20,6 +20,10 @@ initilizeDatasetDirectory <- function(dataset){
 #' @param useCache
 #' @return string Path to the local file or FALSE if file doesn't exists
 downloadDataset <- function(file_from, useCache = TRUE) {
+    if (is.null(file_from) || length(file_from) != 1 || is.na(file_from) || !nzchar(as.character(file_from))) {
+        cat("===> ERROR: Invalid or empty remote file path passed to downloadDataset\r\n")
+        return(FALSE)
+    }
     ## Location to temporary directory where to download files
     temp_directory <- paste0(TEMP_DIR, "/downloads")
     ## Path to the downloaded file
@@ -45,16 +49,18 @@ downloadDataset <- function(file_from, useCache = TRUE) {
     ## Check if file exists in S3 compatible object storage
     if (!checkFileExists(file_from)) {
         cat(paste0("===> ERROR: Cannot locate remote file: ", file_from, " \r\n"))
-        return(NA)  # Exit function if the file does not exist remotely
+        return(FALSE)  # Exit function if the file does not exist remotely
     }
 
     ## Download requested file
     downloadFile(file_from, file_to)
-    Sys.sleep(2)
+    if (!file.exists(file_to)) {
+        Sys.sleep(1)
+    }
 
     if (!file.exists(file_to)) {
         cat(paste0("===> ERROR: Cannot locate downloaded gzipped file: ", file_to, " \r\n"))
-        return(NA)
+        return(FALSE)
     }
 
     ## Extract the file
@@ -70,7 +76,7 @@ downloadDataset <- function(file_from, useCache = TRUE) {
     }
 
     cat(paste0("===> ERROR: Cannot locate extracted file: ", file_path_local, " nor ", file_path_local_dup, " \r\n"))
-    return(NA)
+    return(FALSE)
 }
 
 
@@ -86,7 +92,11 @@ compressPath <- function(filepath_local){
 
     file.rename(filepath_local, renamed_path)
 
-    try(system(paste0(which_cmd("tar"), " -zcvf " , renamed_path , ".tar.gz -C " , dirname(renamed_path) , " " , basename(renamed_path)), wait = TRUE))
+    tar_bin <- unname(Sys.which("tar"))
+    if (!nzchar(tar_bin)) {
+        tar_bin <- which_cmd("tar")
+    }
+    try(system(paste(shQuote(tar_bin), "-zcvf", shQuote(gzipped_path), "-C", shQuote(dirname(renamed_path)), shQuote(basename(renamed_path))), wait = TRUE))
 
     if(!file.exists(gzipped_path)){
         cat(paste0("===> ERROR: compressPath archive does not exists: ",filepath_local," => ",gzipped_path," \r\n"))

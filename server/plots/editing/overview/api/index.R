@@ -20,22 +20,51 @@ pandora$handle$plots$editing$overview$getAvaliableColumns <- expression(
             settings <- jsonlite::fromJSON(args$settings)
         }
 
-        plot_unique_hash <- list(
-            columns = digest::digest(paste0(selectedFileID, "_",args$settings,"_editing_overview_getAvaliableColumns_columns"), algo="md5", serialize=F), 
-            summary = digest::digest(paste0(selectedFileID, "_",args$settings,"_editing_overview_getAvaliableColumns_summary"), algo="md5", serialize=F), 
-            saveObjectHash = digest::digest(paste0(selectedFileID, "_",args$settings,"_editing_overview_getAvaliableColumns_hash"), algo="md5", serialize=F)
-        )
-
-        resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 3)
-        if(is.list(resp_check)){
-            # return(resp_check)
+        force_refresh <- isTRUE(settings$forceRefresh) ||
+            isTRUE(if ("forceRefresh" %in% names(args)) args$forceRefresh else FALSE) ||
+            identical(tolower(trimws(as.character(if ("forceRefresh" %in% names(args)) args$forceRefresh else "")[1])), "true")
+        settings_for_hash <- settings
+        if (is.list(settings_for_hash)) {
+            settings_for_hash$forceRefresh <- NULL
         }
+        settings_hash_str <- jsonlite::toJSON(settings_for_hash, auto_unbox = TRUE, null = "null")
 
-        # Step 2 - Retrieve File Details
+        # Step 2 - Retrieve File Details (include file identity in cache key)
         message("==> Step 2: Retrieving file details")
         step_time <- Sys.time()
         selectedFileDetails <- db.apps.getFileDetails(selectedFileID)
+        if (is.null(selectedFileDetails) || nrow(selectedFileDetails) == 0L) {
+            return(list(success = FALSE, message = response_data))
+        }
+        file_identity <- paste(c(
+            as.character(selectedFileDetails[1, ]$file_path),
+            if ("file_size" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$file_size) else "",
+            if ("updated" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$updated) else ""
+        ), collapse = "|")
+
+        plot_unique_hash <- list(
+            columns = digest::digest(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_overview_getAvaliableColumns_columns_v2"), algo = "md5", serialize = FALSE),
+            saveObjectHash = digest::digest(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_overview_getAvaliableColumns_hash_v2"), algo = "md5", serialize = FALSE)
+        )
+
+        if (isTRUE(force_refresh)) {
+            tmp_dir_clean <- tempdir(check = TRUE)
+            for (h_val in unlist(plot_unique_hash)) {
+                old_files <- list.files(tmp_dir_clean, full.names = TRUE, pattern = paste0("^", h_val))
+                if (length(old_files) > 0L) invisible(unlink(old_files))
+            }
+        } else {
+            resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 2)
+            if (is.list(resp_check)) {
+                message("==> Serving getAvaliableColumns from cache")
+                return(resp_check)
+            }
+        }
+
         selectedFilePath <- downloadDataset(selectedFileDetails[1,]$file_path)
+        if (isFALSE(selectedFilePath) || is.na(selectedFilePath)) {
+            return(list(success = FALSE, message = response_data))
+        }
         message("==> Completed Step 2: File details retrieved in ", Sys.time() - step_time)
 
 
@@ -61,31 +90,36 @@ pandora$handle$plots$editing$overview$getAvaliableColumns <- expression(
         message("==> Completed Step 4: Dataset loaded in ", Sys.time() - step_time)
 
 
-       # Step 5 - Filter Columns
+        # Step 5 - Filter Columns (preserve data.frame with drop = FALSE & guard all-NA columns)
         message("==> Step 5: Filtering columns")
         step_time <- Sys.time()
-        col_check <- dataset[, sapply(dataset, is.numeric)]
-        valid_numeric <- names(col_check)
-        col_check <- col_check[, !apply(col_check, MARGIN = 2, function(x) max(x, na.rm = TRUE) == min(x, na.rm = TRUE))]
-        valid_zv <- names(col_check)
+        num_mask <- vapply(dataset, is.numeric, logical(1))
+        col_check <- dataset[, num_mask, drop = FALSE]
+        valid_numeric <- colnames(col_check)
+        if (ncol(col_check) > 0L) {
+            non_zv_mask <- vapply(col_check, function(x) {
+                xf <- x[is.finite(x)]
+                length(xf) >= 2L && max(xf) != min(xf)
+            }, logical(1))
+            valid_zv <- colnames(col_check)[non_zv_mask]
+        } else {
+            valid_zv <- character(0)
+        }
         
-        col_check <- sapply(seq(1, ncol(dataset)), function(i) {
+        col_10p_mask <- vapply(seq_len(ncol(dataset)), function(i) {
             unique_values_count <- length(unique(dataset[, i]))
             total_values_count <- nrow(dataset)
             unique_values_count < total_values_count / 10 || 
             (unique_values_count >= 2 && unique_values_count <= 5 && total_values_count <= 25)
-        })
-        valid_10p <- names(dataset[, col_check, drop = FALSE])
+        }, logical(1))
+        valid_10p <- colnames(dataset)[col_10p_mask]
         message("==> Completed Step 5: Columns filtered in ", Sys.time() - step_time)
 
 
-        # Step 6 - Calculate NA Percentage
+        # Step 6 - Calculate NA Percentage (vectorized named lookup aligned by match())
         message("==> Step 6: Calculating NA percentage")
         step_time <- Sys.time()
-        na_percentage <- purrr::map(dataset, ~mean(is.na(.)))
-        na_percentage <- data.frame(t(sapply(unlist(na_percentage), c)))
-        na_percentage <- reshape2::melt(na_percentage)
-        na_percentage$value <- round(na_percentage$value, digits = 2)
+        na_pct_vec <- round(vapply(dataset, function(col) mean(is.na(col)), numeric(1)), digits = 2)
         message("==> Completed Step 6: NA percentage calculated in ", Sys.time() - step_time)
 
         # Step 7 - Prepare Response Data
@@ -96,7 +130,7 @@ pandora$handle$plots$editing$overview$getAvaliableColumns <- expression(
                 valid_numeric = if_else(remapped %in% valid_numeric, 1, 0),
                 valid_zv = if_else(remapped %in% valid_zv, 1, 0),
                 valid_10p = if_else(remapped %in% valid_10p, 1, 0),
-                na_percentage = na_percentage[na_percentage$variable == remapped, ]$value
+                na_percentage = unname(na_pct_vec[match(remapped, names(na_pct_vec))])
             ) %>% arrange(desc(valid_10p))
         message("==> Completed Step 7: Response data prepared in ", Sys.time() - step_time)
 
@@ -146,31 +180,61 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
         settings$colorPalette <- if(is_var_empty(settings$colorPalette)) "RdPu" else settings$colorPalette
         settings$aspect_ratio <- if(is_var_empty(settings$aspect_ratio)) 1 else settings$aspect_ratio
 
-        # Step 2 - Generate unique hashes for caching
-        message("==> Step 2: Generating unique hashes")
+        force_refresh <- isTRUE(settings$forceRefresh) ||
+            isTRUE(if ("forceRefresh" %in% names(args)) args$forceRefresh else FALSE) ||
+            identical(tolower(trimws(as.character(if ("forceRefresh" %in% names(args)) args$forceRefresh else "")[1])), "true")
+        settings_for_hash <- settings
+        if (is.list(settings_for_hash)) {
+            settings_for_hash$forceRefresh <- NULL
+        }
+        settings_hash_str <- jsonlite::toJSON(settings_for_hash, auto_unbox = TRUE, null = "null")
+
+        # Step 2 - Retrieve file details (include file identity in cache key)
+        message("==> Step 2: Retrieving file details")
         step_time <- Sys.time()
+        selectedFileDetails <- db.apps.getFileDetails(selectedFileID)
+        if (is.null(selectedFileDetails) || nrow(selectedFileDetails) == 0L) {
+            return(list(success = FALSE, message = response_data))
+        }
+        file_identity <- paste(c(
+            as.character(selectedFileDetails[1, ]$file_path),
+            if ("file_size" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$file_size) else "",
+            if ("updated" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$updated) else ""
+        ), collapse = "|")
+
+        # Generate unique hashes for caching
         plot_unique_hash <- list(
-            table_plot = digest::digest(paste0(selectedFileID, "_",args$settings,"_table_plot"), algo="md5", serialize=F), 
-            distribution_plot = digest::digest(paste0(selectedFileID, "_",args$settings,"_distribution_plot"), algo="md5", serialize=F),
-            saveObjectHash = digest::digest(paste0(selectedFileID, "_",args$settings,"_editing_overview_render_plot"), algo="md5", serialize=F)
+            table_plot = digest::digest(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_table_plot_v2"), algo = "md5", serialize = FALSE),
+            distribution_plot = digest::digest(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_distribution_plot_v2"), algo = "md5", serialize = FALSE),
+            saveObjectHash = digest::digest(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_overview_render_plot_v2"), algo = "md5", serialize = FALSE)
         )
         message("==> Completed Step 2: Hash generation took ", Sys.time() - step_time)
 
-        # Step 3 - Check cached response
+        # Step 3 - Check cached response (bypass when forceRefresh is truthy)
         message("==> Step 3: Checking cache")
         step_time <- Sys.time()
-        resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 5)
-        if(is.list(resp_check)){
-            message("==> Serving request from cache")
-            return(resp_check)
+        if (isTRUE(force_refresh)) {
+            tmp_dir_clean <- tempdir(check = TRUE)
+            for (h_val in unlist(plot_unique_hash)) {
+                old_files <- list.files(tmp_dir_clean, full.names = TRUE, pattern = paste0("^", h_val))
+                if (length(old_files) > 0L) invisible(unlink(old_files))
+            }
+        } else {
+            resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 5)
+            if (is.list(resp_check)) {
+                message("==> Serving request from cache")
+                return(resp_check)
+            }
         }
         message("==> Completed Step 3: Cache check took ", Sys.time() - step_time)
 
-        # Step 4 - Get file details
-        message("==> Step 4: Retrieving file details")
+        # Step 4 - Download dataset
+        message("==> Step 4: Downloading dataset")
         step_time <- Sys.time()
-        selectedFileDetails <- db.apps.getFileDetails(selectedFileID)
         selectedFilePath <- downloadDataset(selectedFileDetails[1,]$file_path)
+        if (isFALSE(selectedFilePath) || is.na(selectedFilePath)) {
+            return(list(success = FALSE, message = response_data))
+        }
         message("==> Completed Step 4: File details retrieval took ", Sys.time() - step_time)
 
         # Step 5 - Process file header
@@ -196,19 +260,36 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
             settings$groupingVariable <- fileHeader %>% filter(remapped %in% settings$groupingVariable) %>% pull(remapped)
         }
         if(is_null(settings$selectedColumns)) {
-            selectedColumns <- fileHeader %>% arrange(unique_count) %>% slice(settings$cutOffColumnSize) %>% arrange(position) %>% select(remapped)
-            settings$selectedColumns <- tail(selectedColumns$remapped, settings$cutOffColumnSize)
+            cutoff_n <- max(2L, as.integer(settings$cutOffColumnSize))
+            candidateHeader <- if (!is_null(settings$groupingVariable)) {
+                fileHeader %>% filter(!(remapped %in% settings$groupingVariable))
+            } else {
+                fileHeader
+            }
+            selectedColumns <- candidateHeader %>%
+                arrange(desc(unique_count), position) %>%
+                slice_head(n = cutoff_n) %>%
+                arrange(position) %>%
+                select(remapped)
+            settings$selectedColumns <- selectedColumns$remapped
         }
         message("==> Completed Step 7: Columns and grouping preparation took ", Sys.time() - step_time)
 
-        # Step 8 - Filter and preprocess dataset
+        # Step 8 - Filter and preprocess dataset (fix preProcessedData -> preProcessDataset & exclude groupingVariable)
         message("==> Step 8: Filtering and preprocessing dataset")
         step_time <- Sys.time()
-        dataset_filtered <- dataset[, names(dataset) %in% c(settings$selectedColumns, settings$groupingVariable)]
-        if(!is.null(settings$preProcessedData)){
-            preProcessedData <- preProcessData(dataset_filtered, NULL , NULL, methods = c("medianImpute", "center", "scale"))
-            if(!is.null(preProcessedData$processedMat)){
-                dataset_filtered <- preProcessedData$processedMat
+        dataset_filtered <- dataset[, names(dataset) %in% c(settings$selectedColumns, settings$groupingVariable), drop = FALSE]
+        if (!is.null(settings$preProcessDataset) && length(settings$preProcessDataset) > 0L) {
+            if (is.character(settings$preProcessDataset)) {
+                pp_res <- preProcessResample(dataset_filtered, settings$preProcessDataset, settings$groupingVariable, settings$groupingVariable)
+                if (!is.null(pp_res$datasetData)) {
+                    dataset_filtered <- pp_res$datasetData
+                }
+            } else if (isTRUE(settings$preProcessDataset)) {
+                pp_res <- preProcessResample(dataset_filtered, c("medianImpute", "center", "scale"), settings$groupingVariable, settings$groupingVariable)
+                if (!is.null(pp_res$datasetData)) {
+                    dataset_filtered <- pp_res$datasetData
+                }
             }
         }
         message("==> Completed Step 8: Dataset filtering/preprocessing took ", Sys.time() - step_time)

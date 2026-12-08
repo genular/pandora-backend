@@ -15,52 +15,64 @@ pandora$handle$plots$distribution$renderPlot <- expression(
             resampleID <- as.numeric(args$resampleID)
         }
 
-       if("remoteDataset" %in% names(args)){
-            remoteDataset <- args$remoteDataset
+        if("remoteDataset" %in% names(args)){
+            remoteDataset <- as.character(args$remoteDataset)
         }
 
-        plot_unique_hash <- list(histogram = digest::digest(paste0(resampleID, "_histogram_distribution"), algo="md5", serialize=F), 
-            density = digest::digest(paste0(resampleID, "_density_distribution"), algo="md5", serialize=F), 
-            boxplot = digest::digest(paste0(resampleID, "_boxplot_distribution"), algo="md5", serialize=F)
+        # Include remoteDataset in cache hash so training/testing/resample plots never collide!
+        plot_unique_hash <- list(
+            histogram = digest::digest(paste0(resampleID, "_", remoteDataset, "_histogram_distribution"), algo="md5", serialize=F), 
+            density = digest::digest(paste0(resampleID, "_", remoteDataset, "_density_distribution"), algo="md5", serialize=F), 
+            boxplot = digest::digest(paste0(resampleID, "_", remoteDataset, "_boxplot_distribution"), algo="md5", serialize=F)
         )
 
         tmp_dir <- tempdir(check = TRUE)
-        tmp_check_count <- 0
+        tmp_check_count <- 0L
         for (name in names(plot_unique_hash)) {
-            cachedFiles <- list.files(tmp_dir, full.names = TRUE, pattern=paste0(plot_unique_hash[[name]], ".*")) 
+            cachedFiles <- list.files(tmp_dir, full.names = TRUE, pattern = paste0("^", plot_unique_hash[[name]], ".*\\.(svg|png)$"))
 
             for(cachedFile in cachedFiles){
-                cachedFileExtension <- tools::file_ext(cachedFile)
+                cachedFileExtension <- tolower(tools::file_ext(cachedFile))
 
-                ## Check if some files where found in tmpdir that match our unique hash
-                if(identical(cachedFile, character(0)) == FALSE){
-                    if(file.exists(cachedFile) == TRUE){
-                        raw_file <- readBin(cachedFile, "raw", n = file.info(cachedFile)$size)
-                        encoded_file <- RCurl::base64Encode(raw_file, "txt")
+                if(file.exists(cachedFile)){
+                    fsize <- file.info(cachedFile)$size
+                    if (is.na(fsize) || fsize <= 0) next
+                    raw_file <- readBin(cachedFile, "raw", n = fsize)
+                    encoded_file <- as.character(RCurl::base64Encode(raw_file, "txt"))
+                    attributes(encoded_file) <- NULL
 
-                        if(cachedFileExtension == "svg"){
-                            response_data[[name]] = as.character(encoded_file)    
-                        }else if(cachedFileExtension == "png"){
-                            response_data[[paste0(name, "_png")]] = as.character(encoded_file)
-                        }
-                        
-                        tmp_check_count <- tmp_check_count + 1
+                    if(cachedFileExtension == "svg"){
+                        response_data[[name]] <- encoded_file
+                        tmp_check_count <- tmp_check_count + 1L
+                    }else if(cachedFileExtension == "png"){
+                        response_data[[paste0(name, "_png")]] <- encoded_file
+                        tmp_check_count <- tmp_check_count + 1L
                     }
                 }
             }
         }
         
-        if(tmp_check_count == 6){
+        if(tmp_check_count >= 6L && !any(vapply(response_data, is.null, logical(1)))){
             return (list(success = TRUE, message = response_data))
         }
 
         resampleDetails <- db.apps.getFeatureSetData(resampleID)
+        if (is.null(resampleDetails) || length(resampleDetails) == 0L) {
+            return(list(success = FALSE, message = response_data))
+        }
+        if (!is.null(resampleDetails[[1]]$resampleChildID)) {
+            childID <- resampleDetails[[1]]$resampleChildID
+            childDetails <- db.apps.getFeatureSetData(childID)
+            if (!is.null(childDetails) && length(childDetails) > 0L) {
+                resampleDetails <- childDetails
+                resampleID <- childID
+            }
+        }
         resampleMappings <- db.apps.getDatasetResamplesMappings(resampleID)
-
 
         remotePathMain <- resampleDetails[[1]]$remotePathMain
         remotePathTrain <- resampleDetails[[1]]$remotePathTrain
-        remotePathTest <-resampleDetails[[1]]$remotePathTest
+        remotePathTest <- resampleDetails[[1]]$remotePathTest
 
         remotePath <- remotePathMain
         if(remoteDataset == "distributionTraining"){
@@ -71,106 +83,110 @@ pandora$handle$plots$distribution$renderPlot <- expression(
             remotePath <- remotePathMain
         }
 
-
         datasetPath <- downloadDataset(remotePath)
+        if (isFALSE(datasetPath) || is.na(datasetPath)) {
+            return(list(success = FALSE, message = response_data))
+        }
 
-        data <- loadDataFromFileSystem(datasetPath)
-        ## Remove all other than necessary selectedColumns
-        data <- data[, names(data) %in% c(resampleDetails[[1]]$features$remapped, resampleDetails[[1]]$outcome$remapped)]
+        outcome_col <- as.character(resampleDetails[[1]]$outcome$remapped[1])
+        outcome_label <- as.character(resampleDetails[[1]]$outcome$original[1])
+        feat_remapped <- as.character(resampleDetails[[1]]$features$remapped)
+        feat_original <- as.character(resampleDetails[[1]]$features$original)
 
-        print("Remapping outcome column values")
-        data[[resampleDetails[[1]]$outcome$remapped]] <- plyr::mapvalues(data[[resampleDetails[[1]]$outcome$remapped]], 
-                               from=resampleMappings$class_remapped, 
-                               to=resampleMappings$class_original)
-        
+        data <- loadDataFromFileSystem(datasetPath, retype = FALSE)
+        ## Keep only selected features and outcome (preserve data.frame with drop = FALSE)
+        keep_cols <- intersect(c(feat_remapped, outcome_col), names(data))
+        if (!(outcome_col %in% keep_cols) || length(setdiff(keep_cols, outcome_col)) == 0L) {
+            return(list(success = FALSE, message = response_data))
+        }
+        data <- data[, keep_cols, drop = FALSE]
+
+        # Only training/testing split CSVs contain remapped outcome codes; main resample CSV already has original labels
+        if (remoteDataset %in% c("distributionTraining", "distributionTesting") &&
+            is.data.frame(resampleMappings) && nrow(resampleMappings) > 0L) {
+            if ("class_column" %in% names(resampleMappings)) {
+                outcome_map <- resampleMappings[as.character(resampleMappings$class_column) == outcome_col, , drop = FALSE]
+            } else {
+                outcome_map <- resampleMappings
+            }
+            if (nrow(outcome_map) > 0L) {
+                print("Remapping outcome column values")
+                data[[outcome_col]] <- plyr::mapvalues(
+                    as.character(data[[outcome_col]]),
+                    from = as.character(outcome_map$class_remapped),
+                    to = as.character(outcome_map$class_original),
+                    warn_missing = FALSE
+                )
+            }
+        }
+        data[[outcome_col]] <- as.factor(data[[outcome_col]])
 
         print("Melting data")
-        data_plot <- reshape2::melt(data, id.vars=resampleDetails[[1]]$outcome$remapped)
+        data_plot <- reshape2::melt(data, id.vars = outcome_col)
+        data_plot$value <- suppressWarnings(as.numeric(data_plot$value))
 
         print("Renaming variables")
-        print(unique(data_plot$variable))
+        data_plot$variable <- plyr::mapvalues(
+            data_plot$variable,
+            from = feat_remapped,
+            to = feat_original,
+            warn_missing = FALSE
+        )
 
-        data_plot$variable <- plyr::mapvalues(data_plot$variable, 
-                               from=resampleDetails[[1]]$features$remapped, 
-                               to=resampleDetails[[1]]$features$original)
-
-        print("Plotting variables 1")
-        print(unique(data_plot$variable))
-        print(resampleDetails[[1]]$outcome$remapped)
-
-        ## 1. Histogram and density plots with multiple groups
-        ## 1.1 Overlaid histograms
+        ## 1.1 Overlaid histograms (data-adaptive bins = 30 instead of fixed binwidth = 0.5, free scales)
         tmp_path <- tempfile(pattern = plot_unique_hash[["histogram"]], tmpdir = tempdir(), fileext = ".svg")
-        tempdir(check = TRUE)
         svg(tmp_path, width = 12, height = 12, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-            plot <- ggplot(data_plot, aes_string(x="value", fill=resampleDetails[[1]]$outcome$remapped)) +
-                      geom_histogram(binwidth=.5, position="dodge") +
-                      facet_wrap(~variable, scales="free_y") +
-                      guides(fill=guide_legend(title=resampleDetails[[1]]$outcome$original)) + 
+        tryCatch({
+            p_hist <- ggplot(data_plot, aes(x = value, fill = .data[[outcome_col]])) +
+                      geom_histogram(bins = 30, position = "dodge", na.rm = TRUE) +
+                      facet_wrap(~variable, scales = "free") +
+                      guides(fill = guide_legend(title = outcome_label)) + 
                       ylab("Count") + 
                       xlab("Value")
+            suppressWarnings(print(p_hist))
+        }, finally = {
+            if (grDevices::dev.cur() > 1L) grDevices::dev.off()
+        })
 
-            print(plot)
-        dev.off()
+        response_data$histogram <- optimizeSVGFile(tmp_path)
+        response_data$histogram_png <- convertSVGtoPNG(tmp_path)
 
-        ## Optimize SVG using svgo package
-        tmp_path_png <- stringr::str_replace(tmp_path, ".svg", ".png")
-        png_cmd <- paste0(which_cmd("rsvg-convert")," ",tmp_path," -f png -o ",tmp_path_png)
-        convert_cmd <- paste0(which_cmd("svgo")," ",tmp_path," -o ",tmp_path, " && ", png_cmd)
-        system(convert_cmd, intern = TRUE, ignore.stdout = TRUE, ignore.stderr = TRUE, wait = TRUE)
-
-        response_data$histogram <- toString(RCurl::base64Encode(readBin(tmp_path, "raw", n = file.info(tmp_path)$size), "txt"))
-        response_data$histogram_png <- toString(RCurl::base64Encode(readBin(tmp_path_png, "raw", n = file.info(tmp_path_png)$size), "txt"))
-
-        print("Plotting variables 2")
         ## 1.2 Density plots
         tmp_path <- tempfile(pattern = plot_unique_hash[["density"]], tmpdir = tempdir(), fileext = ".svg")
-        tempdir(check = TRUE)
         svg(tmp_path, width = 12, height = 12, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-            plot <- ggplot(data_plot, aes_string(x="value", colour=resampleDetails[[1]]$outcome$remapped)) + 
-                      geom_density() + 
-                      facet_wrap(~variable, scales="free_y") +
-                      guides(fill=guide_legend(title=resampleDetails[[1]]$outcome$original)) + 
-                      labs(color = resampleDetails[[1]]$outcome$original) +
+        tryCatch({
+            p_dens <- ggplot(data_plot, aes(x = value, colour = .data[[outcome_col]])) + 
+                      geom_density(na.rm = TRUE) + 
+                      facet_wrap(~variable, scales = "free") +
+                      labs(color = outcome_label) +
                       ylab("Density") + 
                       xlab("Value")
-            print(plot)
-        dev.off()
+            suppressWarnings(print(p_dens))
+        }, finally = {
+            if (grDevices::dev.cur() > 1L) grDevices::dev.off()
+        })
 
-        ## Optimize SVG using svgo package
-        tmp_path_png <- stringr::str_replace(tmp_path, ".svg", ".png")
+        response_data$density <- optimizeSVGFile(tmp_path)
+        response_data$density_png <- convertSVGtoPNG(tmp_path)
 
-        png_cmd <- paste0(which_cmd("rsvg-convert")," ",tmp_path," -f png -o ",tmp_path_png)
-        convert_cmd <- paste0(which_cmd("svgo")," ",tmp_path," -o ",tmp_path, " && ", png_cmd)
-        system(convert_cmd, intern = TRUE, ignore.stdout = TRUE, ignore.stderr = TRUE, wait = TRUE)
-
-        response_data$density <- toString(RCurl::base64Encode(readBin(tmp_path, "raw", n = file.info(tmp_path)$size), "txt"))
-        response_data$density_png <- toString(RCurl::base64Encode(readBin(tmp_path_png, "raw", n = file.info(tmp_path_png)$size), "txt"))
-
-        print("Plotting variables 3")
         ## 1.3 Boxplot
         tmp_path <- tempfile(pattern = plot_unique_hash[["boxplot"]], tmpdir = tempdir(), fileext = ".svg")
-        tempdir(check = TRUE)
         svg(tmp_path, width = 12, height = 12, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-            plot <- ggplot(data_plot, aes_string(x=resampleDetails[[1]]$outcome$remapped, y="value", fill=resampleDetails[[1]]$outcome$remapped)) + 
-                      geom_boxplot() + 
-                      facet_wrap(~variable)+
-                      labs(fill = resampleDetails[[1]]$outcome$original) +
-                      theme(axis.text.x=element_blank(),
-                            axis.ticks.x=element_blank())
-            print(plot)
-        dev.off()
+        tryCatch({
+            p_box <- ggplot(data_plot, aes(x = .data[[outcome_col]], y = value, fill = .data[[outcome_col]])) + 
+                      geom_boxplot(na.rm = TRUE) + 
+                      facet_wrap(~variable, scales = "free") +
+                      labs(fill = outcome_label) +
+                      theme(axis.text.x = element_blank(),
+                            axis.ticks.x = element_blank())
+            suppressWarnings(print(p_box))
+        }, finally = {
+            if (grDevices::dev.cur() > 1L) grDevices::dev.off()
+        })
 
-        ## Optimize SVG using svgo package
-        tmp_path_png <- stringr::str_replace(tmp_path, ".svg", ".png")
-        png_cmd <- paste0(which_cmd("rsvg-convert")," ",tmp_path," -f png -o ",tmp_path_png)
-        convert_cmd <- paste0(which_cmd("svgo")," ",tmp_path," -o ",tmp_path, " && ", png_cmd)
-        system(convert_cmd, intern = TRUE, ignore.stdout = TRUE, ignore.stderr = TRUE, wait = TRUE)
+        response_data$boxplot <- optimizeSVGFile(tmp_path)
+        response_data$boxplot_png <- convertSVGtoPNG(tmp_path)
 
-        response_data$boxplot <- toString(RCurl::base64Encode(readBin(tmp_path, "raw", n = file.info(tmp_path)$size), "txt"))
-        response_data$boxplot_png <- toString(RCurl::base64Encode(readBin(tmp_path_png, "raw", n = file.info(tmp_path_png)$size), "txt"))
-
-    
         return (list(success = TRUE, message = response_data))
     }
 )

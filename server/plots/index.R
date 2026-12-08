@@ -24,6 +24,16 @@ source(paste0("server/", SERVER_NAME, "/distribution/main.R"))
 source(paste0("server/", SERVER_NAME, "/editing/main.R"))
 source(paste0("server/", SERVER_NAME, "/general/main.R"))
 
+# Pin core dplyr verbs in .GlobalEnv so dynamically attached packages (e.g. MASS::select,
+# stats::filter, plyr::summarise) cannot mask tidyverse calls in long-running Plumber sessions.
+select <- dplyr::select
+filter <- dplyr::filter
+mutate <- dplyr::mutate
+arrange <- dplyr::arrange
+rename <- dplyr::rename
+summarise <- dplyr::summarise
+summarize <- dplyr::summarize
+
 # Define a function to deploy the API with specified options, defaulting to localhost and port 8181.
 # This function checks for the plumber library and sets up the API routes and hooks.
 deployAPI <- function(pandora, options = list(host = "127.0.0.1", port = 8181)) {

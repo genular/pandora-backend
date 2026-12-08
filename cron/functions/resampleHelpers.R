@@ -3,18 +3,18 @@ loadGlobalDataset <- function(remotePathMain, resampleID){
     filepath_extracted <- downloadDataset(remotePathMain)
 
     ## If data is missing cancel processing! 
-    if(filepath_extracted == FALSE){
+    if(isFALSE(filepath_extracted) || is.na(filepath_extracted)){
         success <- FALSE
 
         message <- paste0("===> ERROR: Cannot download remote dataset data: ",remotePathMain," \r\n")
         cat(message)
 
         updateDatabaseField("dataset_resamples", "status", 6, "id", resampleID)
-        appendDatabaseFiled("dataset_resamples", "error", message)
+        appendDatabaseFiled("dataset_resamples", "error", message, "id", resampleID)
         return(success)
     }
 
-    globalDataset <- loadDataFromFileSystem(filepath_extracted)
+    globalDataset <- loadDataFromFileSystem(filepath_extracted, retype = FALSE)
 
     return(globalDataset)
 }
@@ -28,7 +28,7 @@ checkSelectedOutcomeColumns <- function(selectedOutcomeColumns, resampleID){
         cat(message)
 
         updateDatabaseField("dataset_resamples", "status", 6, "id", resampleID)
-        appendDatabaseFiled("dataset_resamples", "error", message)
+        appendDatabaseFiled("dataset_resamples", "error", message, "id", resampleID)
     }
 
     return(success)
@@ -58,145 +58,194 @@ checkSelectedOutcomeValues <- function(datasetData, selectedOutcomeColumns){
 }
 
 generateResampleMappings <- function(datasetData, selectedOutcomeColumns, outcome_and_classes, queueID, resampleID){
-    outcome_unique <- unique(datasetData[[selectedOutcomeColumns]])
+    outcome_vals <- as.character(datasetData[[selectedOutcomeColumns]])
+    outcome_unique <- unique(outcome_vals[!is.na(outcome_vals)])
+    if (length(outcome_unique) > 1L) {
+        outcome_unique <- stringr::str_sort(outcome_unique, numeric = TRUE)
+    }
     outcome_unique_count <- length(outcome_unique)
 
-    ## Remap outcome classes with A & B values
-    mappings <- matrix(ncol=4, nrow=outcome_unique_count)
+    ## Generate letters: LIMIT: 702 letters (A..Z, AA..ZZ)
+    outcome_remapping <- c(LETTERS, as.vector(sapply(LETTERS, function(x) paste0(x, LETTERS))))
 
-    ## Generate letters: LIMIT: 702 letters
-    outcome_remapping <- c(LETTERS, sapply(LETTERS, function(x) paste0(x, LETTERS)))
-    ## Convert "outcome" to characters and then do replacing
-    datasetData[[selectedOutcomeColumns]] <- as.character(datasetData[[selectedOutcomeColumns]])
-
-    m_count <- 1
-    remap_count <- 1
-    for(outcome_item in outcome_unique){
-        mappings[m_count, ][1] <- selectedOutcomeColumns
-        mappings[m_count, ][2] <- 2
-        mappings[m_count, ][3] <- outcome_item
-        mappings[m_count, ][4] <- outcome_remapping[remap_count]
-
-        datasetData[[selectedOutcomeColumns]][datasetData[[selectedOutcomeColumns]] == outcome_item] <- outcome_remapping[remap_count]
-        m_count <- m_count + 1
-        remap_count <- remap_count + 1
+    mapping_rows <- list()
+    if (outcome_unique_count > 0) {
+        mapping_rows[[1]] <- data.frame(
+            class_column = rep(as.character(selectedOutcomeColumns), outcome_unique_count),
+            class_type = rep("2", outcome_unique_count),
+            class_original = outcome_unique,
+            class_remapped = outcome_remapping[seq_len(outcome_unique_count)],
+            stringsAsFactors = FALSE
+        )
+        # Simultaneous remapping via match() avoids sequential collision (e.g. B->A then A->B)
+        idx <- match(outcome_vals, outcome_unique)
+        matched <- !is.na(idx)
+        outcome_vals[matched] <- outcome_remapping[idx[matched]]
+        datasetData[[selectedOutcomeColumns]] <- outcome_vals
     }
 
+    ## Extract any remaining non-numeric predictor columns safely (without recycled boolean indexing)
+    predictor_cols <- setdiff(names(datasetData), outcome_and_classes)
+    non_numeric_column_names <- if (length(predictor_cols) > 0) {
+        predictor_cols[!vapply(datasetData[, predictor_cols, drop = FALSE], is.numeric, logical(1))]
+    } else {
+        character(0)
+    }
 
-    ## Extract all non numeric column values and convert them to numeric
-    non_numeric_column_ids <- unlist(lapply(datasetData[, !names(datasetData) %in% outcome_and_classes] , is.numeric))  
-    non_numeric_column_names <- colnames(datasetData)[!non_numeric_column_ids]
+    if (length(non_numeric_column_names) > 0) {
+        for (column_name in non_numeric_column_names) {
+            col_vals <- as.character(datasetData[[column_name]])
+            column_unique <- unique(col_vals[!is.na(col_vals)])
+            if (length(column_unique) == 0) next
 
-    if(length(non_numeric_column_names) > 0){
-        for (column_name in non_numeric_column_names){
-            column_unique <- unique(datasetData[[column_name]])
-
-            ## Extend the matrix
-            mappings <- rbind(mappings, length(column_unique))
-
-            column_remapping <- seq(1, length(column_unique), by=1)
-            ## Convert "column" to characters and then do replacing
-            datasetData[[column_name]] <- as.character(datasetData[[column_name]])
-
-            remap_count <- 1
-            ##   class_column class_type class_original class_remapped
-            ## 1      column0          2       cyclists              A
-            ## 2      column0          2   noncyclists               B
-            ## 3      column0          2 wannabecyclist              C
-            for(column_item in column_unique){
-                ## class_column
-                mappings[m_count, ][1] <- column_name
-                ## class_type
-                mappings[m_count, ][2] <- 2
-                ## class_original
-                mappings[m_count, ][3] <- column_item
-                ## class_remapped
-                mappings[m_count, ][4] <- column_remapping[remap_count]
-
-                datasetData[[column_name]][datasetData[[column_name]] == column_item] <- column_remapping[remap_count]
-                m_count <- m_count + 1
-                remap_count <- remap_count + 1
-            }
+            column_remapping <- as.character(seq_len(length(column_unique)))
+            mapping_rows[[length(mapping_rows) + 1L]] <- data.frame(
+                class_column = rep(as.character(column_name), length(column_unique)),
+                class_type = rep("2", length(column_unique)),
+                class_original = column_unique,
+                class_remapped = column_remapping,
+                stringsAsFactors = FALSE
+            )
+            idx <- match(col_vals, column_unique)
+            matched <- !is.na(idx)
+            col_vals[matched] <- column_remapping[idx[matched]]
+            datasetData[[column_name]] <- col_vals
         }
     }
 
-    ## Convert it to data-frame
-    mappings <- as.data.frame(mappings)
-    colnames(mappings) <- c("class_column", "class_type", "class_original", "class_remapped")
+    mappings <- if (length(mapping_rows) > 0) {
+        do.call(base::rbind, mapping_rows)
+    } else {
+        data.frame(
+            class_column = character(0),
+            class_type = character(0),
+            class_original = character(0),
+            class_remapped = character(0),
+            stringsAsFactors = FALSE
+        )
+    }
+    rownames(mappings) <- NULL
 
-    query <- paste0("INSERT IGNORE INTO `dataset_resamples_mappings` 
-                        (`id`, `dqid`, `drid`, `class_column`, `class_type`, `class_original`, `class_remapped`, `created`) 
-                    VALUES", paste(sprintf("(NULL, '%s', '%s', '%s', '%s', '%s', '%s', NOW())", queueID, resampleID,
-        mappings$class_column, mappings$class_type, mappings$class_original, mappings$class_remapped), collapse = ","))
+    if (nrow(mappings) > 0) {
+        q_col <- vapply(mappings$class_column, function(v) as.character(DBI::dbQuoteString(databasePool, as.character(v))), character(1))
+        q_orig <- vapply(mappings$class_original, function(v) as.character(DBI::dbQuoteString(databasePool, as.character(v))), character(1))
+        q_remap <- vapply(mappings$class_remapped, function(v) as.character(DBI::dbQuoteString(databasePool, as.character(v))), character(1))
+        q_type <- suppressWarnings(as.integer(mappings$class_type))
 
-    results <- dbExecute(databasePool, query)
+        values_sql <- paste(
+            sprintf("(NULL, %d, %d, %s, %d, %s, %s, NOW())",
+                    as.integer(queueID), as.integer(resampleID),
+                    q_col, q_type, q_orig, q_remap),
+            collapse = ","
+        )
+        query <- paste0(
+            "INSERT IGNORE INTO `dataset_resamples_mappings` ",
+            "(`id`, `dqid`, `drid`, `class_column`, `class_type`, `class_original`, `class_remapped`, `created`) ",
+            "VALUES ", values_sql
+        )
+        dbExecute(databasePool, query)
+    }
 
     return(list(mappings = mappings, datasetData = datasetData))
-
 }
 
 ramapColumnValuesByMappings <- function(datasetData, resampleMappings, mapFrom = "class_original", mapTo = "class_remapped"){
-
-	for(i in 1:nrow(resampleMappings)) {
-	    mapping <- resampleMappings[i,]
-        ## Convert "column" to characters and then do replacing
-        datasetData[[mapping$class_column]] <- as.character(datasetData[[mapping$class_column]])
-        datasetData[[mapping$class_column]][datasetData[[mapping$class_column]] == mapping[[mapFrom]]] <- mapping[[mapTo]]
-	}
-
-	return(datasetData)
-
+    if (is.null(resampleMappings) || nrow(resampleMappings) == 0) {
+        return(datasetData)
+    }
+    for (col in unique(as.character(resampleMappings$class_column))) {
+        if (!col %in% names(datasetData)) next
+        sub_map <- resampleMappings[as.character(resampleMappings$class_column) == col, , drop = FALSE]
+        vals <- as.character(datasetData[[col]])
+        idx <- match(vals, as.character(sub_map[[mapFrom]]))
+        matched <- !is.na(idx)
+        vals[matched] <- as.character(sub_map[[mapTo]][idx[matched]])
+        datasetData[[col]] <- vals
+    }
+    return(datasetData)
 }
 
 
-preProcessResample <- function(datasetData, preProcess, selectedOutcomeColumns, outcome_and_classes){
-    # ==> 2 PREPROCCESING: Skewness and normalizing of the numeric predictors
+preProcessResample <- function(datasetData, preProcess, selectedOutcomeColumns, outcome_and_classes, corr_cutoff = 0.9){
+    # ==> 2 PREPROCESSING: Imputation, skewness, scaling, dimensionality reduction of numeric predictors
     preProcessMapping <- NULL
-    preProcessedData <- NULL
-    if(length(preProcess) > 0 ){
-        transformations <- paste(preProcess, sep=",", collapse = ",")
-        message <- paste0("===> INFO: Pre-processing transformation(s) (",transformations,") \r\n")
-        cat(message)
+    imputeParams <- NULL
+    transformParams <- NULL
 
-        impute_idx <- grepl("impute", tolower(preProcess), fixed = FALSE)
+    methods_clean <- normalizePreProcessMethods(preProcess)
+    if (length(methods_clean) > 0) {
+        transformations <- paste(methods_clean, collapse = ",")
+        cat(paste0("===> INFO: Pre-processing transformation(s) (", transformations, ") \r\n"))
 
-        methods_impute <- preProcess[impute_idx]
-        methods_no_impute <- preProcess[!impute_idx]
+        impute_idx <- grepl("impute", tolower(methods_clean), fixed = FALSE)
+        methods_impute <- methods_clean[impute_idx]
+        methods_no_impute <- methods_clean[!impute_idx]
 
-        message <- paste0("===> INFO: Pre-processing methods_impute: ",length(methods_impute)," methods_no_impute ",length(methods_no_impute),"\r\n")
-        cat(message)
+        cat(paste0("===> INFO: Pre-processing methods_impute: ", length(methods_impute), " methods_no_impute ", length(methods_no_impute), "\r\n"))
 
-        if(length(methods_impute) > 0){
-            preProcess <- methods_impute
-            preProcessedData <- preProcessData(datasetData, selectedOutcomeColumns, outcome_and_classes, preProcess)
-            datasetData <- preProcessedData$processedMat
-        }
-
-        if(length(methods_no_impute) > 0){
-            preProcess <- methods_no_impute
-            preProcessedData <- preProcessData(datasetData, selectedOutcomeColumns, outcome_and_classes, preProcess)
-        }
-
-        if(!is.null(preProcessedData)){
-            ## Final processed data-frame
-            datasetData <- preProcessedData$processedMat 
-
-            if("pca" %in% preProcess){
-                preProcessMapping <- preProcessedData$preprocessParams$rotation
-                ## res.var <- factoextra::get_pca_var(res.pca)
-                ## res.var$coord          # Coordinates
-                ## res.var$contrib        # Contributions to the PCs
-                ## res.var$cos2           # Quality of representation 
-                ## corrplot::corrplot(res.var$cos2, is.corr = FALSE)
-            }else if("ica" %in% preProcess){
-                ## TODO not implemented
-                ## preProcessMapping <- preProcessedData$processedMat
+        if (length(methods_impute) > 0) {
+            imputedRes <- preProcessData(datasetData, selectedOutcomeColumns, outcome_and_classes, methods_impute, corr_cutoff = corr_cutoff)
+            if (!is.null(imputedRes) && !is.null(imputedRes$processedMat)) {
+                datasetData <- imputedRes$processedMat
+                imputeParams <- imputedRes$preprocessParams
+            } else {
+                cat("===> WARNING: Could not apply imputation preprocessing transformations, continuing with un-imputed data..\r\n")
             }
-        }else{
-            message <- paste0("===> INFO: Could not apply preprocessing transformations, continuing without preprocessing.. \r\n")
-            cat(message)
+        }
+
+        if (length(methods_no_impute) > 0) {
+            transformRes <- preProcessData(datasetData, selectedOutcomeColumns, outcome_and_classes, methods_no_impute, corr_cutoff = corr_cutoff)
+            if (!is.null(transformRes) && !is.null(transformRes$processedMat)) {
+                datasetData <- transformRes$processedMat
+                transformParams <- transformRes$preprocessParams
+
+                if ("pca" %in% methods_no_impute && !is.null(transformParams$rotation)) {
+                    preProcessMapping <- transformParams$rotation
+                }
+            } else {
+                cat("===> WARNING: Could not apply non-impute preprocessing transformations, continuing without them..\r\n")
+            }
         }
     }
 
-    return(list(preProcessMapping = preProcessMapping, datasetData = datasetData))
+    return(list(
+        preProcessMapping = preProcessMapping,
+        imputeParams = imputeParams,
+        transformParams = transformParams,
+        excludeClasses = outcome_and_classes,
+        datasetData = datasetData
+    ))
+}
+
+#' @title Apply a previously fitted preProcessResample object to new/test data (zero leakage)
+#' @param newdata data.frame to transform using parameters fitted strictly on training data
+#' @param fit result object returned by preProcessResample()
+#' @param excludeClasses optional character vector of columns to leave untouched
+#' @return transformed data.frame
+applyPreProcessResample <- function(newdata, fit, excludeClasses = NULL) {
+    if (is.null(fit) || is.null(newdata) || !is.data.frame(newdata)) {
+        return(newdata)
+    }
+    ex_cols <- if (!is.null(excludeClasses)) excludeClasses else fit$excludeClasses
+    present_exclude <- if (!is.null(ex_cols)) intersect(as.character(ex_cols), names(newdata)) else character(0)
+    saved_exclude <- if (length(present_exclude) > 0) newdata[, present_exclude, drop = FALSE] else NULL
+
+    cur <- if (length(present_exclude) > 0) {
+        newdata[, !(names(newdata) %in% present_exclude), drop = FALSE]
+    } else {
+        newdata
+    }
+
+    if (!is.null(fit$imputeParams)) {
+        cur <- stats::predict(fit$imputeParams, newdata = cur)
+    }
+    if (!is.null(fit$transformParams)) {
+        cur <- stats::predict(fit$transformParams, newdata = cur)
+    }
+    if (!is.null(saved_exclude)) {
+        for (col in names(saved_exclude)) {
+            cur[[col]] <- saved_exclude[[col]]
+        }
+    }
+    cur
 }

@@ -50,6 +50,10 @@ source("cron/functions/postProcessModel.R")
 source("cron/functions/preProcessDataset.R")
 
 maximum_memory <- getUseableFreeMemory(basePoint = 1000, systemReserved = 2000000)
+max_mem_env <- suppressWarnings(as.numeric(Sys.getenv("PANDORA_MAX_MEM_MB", "")))
+if (!is.na(max_mem_env) && max_mem_env > 0) {
+    maximum_memory <- min(maximum_memory, max_mem_env)
+}
 ## options(warn=0)
 options(max.print=1000000)
 options(stringsAsFactors=FALSE)
@@ -75,6 +79,10 @@ if(cpu_cores > 1 && cpu_cores <= 5){
 }else{
     CORES <- cpu_cores
     cat(paste0("===> INFO: Adding CPU cores (3): ",CORES," \r\n"))
+}
+max_cores_env <- suppressWarnings(as.numeric(Sys.getenv("PANDORA_MAX_CORES", "")))
+if (!is.na(max_cores_env) && max_cores_env >= 1) {
+    CORES <- min(CORES, as.integer(max_cores_env))
 }
 
 cat(paste0("===> INFO: Starting PANDORA analysis with ",CORES," CPU cores and ",maximum_memory," MB allocated \r\n"))
@@ -141,23 +149,11 @@ if(length(serverData) < 1){
                 if(file.exists(UPTIME_PID)){
                     invisible(file.remove(UPTIME_PID))
                 }
+                file.create(UPTIME_PID)
             }else{
-                should_quit <- TRUE
-
-                ## Check for ghost processes that are not running anymore
-                if(length(process_list) == 1){
-                    ## Remove PID file
-                    if(file.exists(UPTIME_PID)){
-                        cat(paste0("======> INFO: Deleting UPTIME_PID file for ghost process. pid_time_diff: ",pid_time_diff," globalTimeLimit: ",globalTimeLimit," \r\n"))
-                        invisible(file.remove(UPTIME_PID))
-                        should_quit <- FALSE
-                        ghost_process <- TRUE
-                    }
-                }
-                if(should_quit == TRUE){
-                    cat(paste0("===> INFO: Quitting, found ",length(process_list)," running process \r\n"))
-                    quit()
-                }
+                # Another live cron_analysis process is running; quit safely without deleting its PID or killing it
+                cat(paste0("===> INFO: Quitting, found ", length(process_list), " running cron_analysis process(es) \r\n"))
+                quit(save = "no", status = 0)
             }
         }
     }
@@ -171,51 +167,77 @@ updateDatabaseField("dataset_queue", "status", queue_status, "id", serverData$qu
 ## If more than 1 server is started for specific dataset one must wait while 
 ## 1st one makes train and test partitions and save them into database, 
 ## so all other servers can use the same training and testing sets to process different algorithms
-generateData <- function(serverData){
-    ## 1st - Get JOB and his Info from database
-    datasets <- db.apps.getCronJobQueue(serverData)
+generateData <- function(serverData, failed_ids = integer(0), max_wait_retries = 120){
+    wait_retries <- 0L
+    repeat {
+        ## 1st - Get JOB and its Info from database
+        datasets <- db.apps.getCronJobQueue(serverData)
 
-    if(length(datasets) < 1){
-        cat(paste0("===> INFO: Nothing to analyze! No datasets found in database for queueID: ",serverData$queueID," \r\n"))
-        invisible(file.remove(UPTIME_PID))
-        quit()
-    }else{
-        cat(paste0("===> INFO: generateData Found ",length(datasets)," resamples for queueID: ",serverData$queueID," \r\n"))
-    }
-    ## Loop all datasets and make Train and Test Sets if initial server
-    for (d in 1:length(datasets)) {
-        datasets[[d]]$status <- TRUE
-        if(is.na(datasets[[d]]$remotePathMain) == TRUE){
-            cat(paste0("===> ERROR: remotePathMain missing for resampleID: ",datasets[[d]]$resampleID,", removing it from processing..\r\n"))
-            datasets[[d]]$status <- FALSE
-            next()
+        if(length(datasets) < 1){
+            cat(paste0("===> INFO: Nothing to analyze! No datasets found in database for queueID: ",serverData$queueID," \r\n"))
+            if (file.exists(UPTIME_PID)) invisible(file.remove(UPTIME_PID))
+            quit(save = "no", status = 0)
+        }else{
+            cat(paste0("===> INFO: generateData Found ",length(datasets)," resamples for queueID: ",serverData$queueID," \r\n"))
         }
-        # Download and make sets
-        if(serverData$internalServerID > 0 && is.na(datasets[[d]]$remotePathTrain) == TRUE){
-            ## WAIT
-            cat(paste0("===> INFO: Waiting for Tran and Test data to be generated for resampleID: ",datasets[[d]]$resampleID,"! Retrying in 60sec  \r\n"))
-            ## The time interval to suspend execution for, in seconds.
-            Sys.sleep(60)
-            datasets <- generateData(serverData)
-            break
-        }
-        if(serverData$internalServerID == 0 && is.na(datasets[[d]]$remotePathTrain) == TRUE){
-            cat(paste0("===> INFO: Generating Tran and Test data resampleID: ",datasets[[d]]$resampleID,"  \r\n"))
-            ## If there is no data generated generate it now!!
-            preProcessStatus <- preProcessDataset(datasets[[d]]);
-            if(preProcessStatus == FALSE){
-                cat(paste0("===> ERROR: Cannot preProcess resample: ",datasets[[d]]$resampleID,", removing it from processing..\r\n"))
+
+        needs_reload <- FALSE
+        ## Loop all datasets and make Train and Test Sets if initial server
+        for (d in seq_along(datasets)) {
+            rid <- as.integer(datasets[[d]]$resampleID)
+            datasets[[d]]$status <- TRUE
+            if (rid %in% failed_ids) {
                 datasets[[d]]$status <- FALSE
                 next()
-            }else{
-                datasets <- generateData(serverData)
+            }
+            if(is.null(datasets[[d]]$remotePathMain) || is.na(datasets[[d]]$remotePathMain)){
+                cat(paste0("===> ERROR: remotePathMain missing for resampleID: ",rid,", removing it from processing..\r\n"))
+                datasets[[d]]$status <- FALSE
+                failed_ids <- unique(c(failed_ids, rid))
+                next()
+            }
+            # Download and make sets
+            if(serverData$internalServerID > 0 && (is.null(datasets[[d]]$remotePathTrain) || is.na(datasets[[d]]$remotePathTrain))){
+                wait_retries <- wait_retries + 1L
+                if (wait_retries > max_wait_retries) {
+                    cat(paste0("===> ERROR: Timed out waiting for Train and Test data for resampleID: ", rid, "\r\n"))
+                    datasets[[d]]$status <- FALSE
+                    failed_ids <- unique(c(failed_ids, rid))
+                    next()
+                }
+                cat(paste0("===> INFO: Waiting for Train and Test data to be generated for resampleID: ",rid,"! Retrying in 60sec (", wait_retries, "/", max_wait_retries, ")\r\n"))
+                Sys.sleep(60)
+                needs_reload <- TRUE
                 break
             }
-        }else{
-            cat(paste0("===> INFO: Train and Test sets are already generated for: ",datasets[[d]]$resampleID,"! \r\n"))
+            if(serverData$internalServerID == 0 && (is.null(datasets[[d]]$remotePathTrain) || is.na(datasets[[d]]$remotePathTrain))){
+                cat(paste0("===> INFO: Generating Train and Test data resampleID: ",rid,"  \r\n"))
+                preProcessStatus <- tryCatch(
+                    preProcessDataset(datasets[[d]]),
+                    error = function(e) {
+                        cat(paste0("===> ERROR: preProcessDataset threw error for resampleID ", rid, ": ", conditionMessage(e), "\r\n"))
+                        updateDatabaseField("dataset_resamples", "status", 6, "id", rid)
+                        appendDatabaseFiled("dataset_resamples", "error", conditionMessage(e), "id", rid)
+                        FALSE
+                    }
+                )
+                if(isFALSE(preProcessStatus)){
+                    cat(paste0("===> ERROR: Cannot preProcess resample: ",rid,", removing it from processing..\r\n"))
+                    datasets[[d]]$status <- FALSE
+                    failed_ids <- unique(c(failed_ids, rid))
+                    next()
+                }else{
+                    needs_reload <- TRUE
+                    break
+                }
+            }else{
+                cat(paste0("===> INFO: Train and Test sets are already generated for: ",rid,"! \r\n"))
+            }
+        }
+        if (!needs_reload) {
+            return(datasets)
         }
     }
-    return (datasets);
 }
 ## Get data and generate data partitions if necessarily
 datasets <- generateData(serverData)
@@ -258,62 +280,87 @@ for (dataset in datasets) {
     filePathTraining <- downloadDataset(dataset$remotePathTrain)
     filePathTesting <- downloadDataset(dataset$remotePathTest)
 
-    if(filePathTraining == FALSE || filePathTraining == FALSE){
-        message <- paste0("===> ERROR: SKIPPING Dataset processing cannot locate downloaded Training or Testing files \r\n")
-        message <- paste0("===> ERROR: SKIPPING INFO: remotePathTrain: ",dataset$remotePathTrain," filePathTraining: ",filePathTraining,"\r\n")
-        message <- paste0("===> ERROR: SKIPPING INFO: remotePathTest: ",dataset$remotePathTest," filePathTraining: ",filePathTesting,"\r\n")
+    if(isFALSE(filePathTraining) || is.na(filePathTraining) || isFALSE(filePathTesting) || is.na(filePathTesting)){
+        message <- paste0(
+            "===> ERROR: SKIPPING Dataset processing cannot locate downloaded Training or Testing files \r\n",
+            "===> ERROR: SKIPPING INFO: remotePathTrain: ", dataset$remotePathTrain, " filePathTraining: ", filePathTraining, "\r\n",
+            "===> ERROR: SKIPPING INFO: remotePathTest: ", dataset$remotePathTest, " filePathTesting: ", filePathTesting, "\r\n"
+        )
         cat(message)
         updateDatabaseField("dataset_resamples", "status", 6, "id", dataset$resampleID)
         appendDatabaseFiled("dataset_resamples", "error", message, "id", dataset$resampleID)
-
+        skipped_datasets <- skipped_datasets + 1
         next()
     }
 
-    ## Don't try to make predictions if Training failed or we have less than 10 samples in testing dataset
-    if (is.null(dataset$samples_testing) || as.numeric(dataset$samples_testing) <= 10) {
-        message <- paste0("===> ERROR: SKIPPING Cannot make predictions on the model, not enough samples in test set (>=10) samples_testing: ",dataset$samples_testing," \r\n")
+    ## Align minimum testing partition size with PHP DatasetCalculations::validateSampleSize (>= 5)
+    n_test_samples <- suppressWarnings(as.numeric(dataset$samples_testing))
+    if (is.null(dataset$samples_testing) || length(n_test_samples) != 1 || is.na(n_test_samples) || n_test_samples < 5) {
+        message <- paste0("===> ERROR: SKIPPING Cannot make predictions on the model, not enough samples in test set (>=5 required), samples_testing: ",dataset$samples_testing," \r\n")
         cat(message)
         updateDatabaseField("dataset_resamples", "status", 6, "id", dataset$resampleID)
         appendDatabaseFiled("dataset_resamples", "error", message, "id", dataset$resampleID)
+        skipped_datasets <- skipped_datasets + 1
         next()
+    } else if (n_test_samples < 10) {
+        cat(paste0("===> WARNING: Small test set (samples_testing = ", n_test_samples, " < 10); test performance metrics may have high variance.\r\n"))
     }
 
     cat(paste0("===> INFO: Reading datasets: Training: ",dataset$remotePathTrain," Testing: ",dataset$remotePathTest," \n"))
 
-    data$training <- loadDataFromFileSystem(filePathTraining)
-    data$testing <- loadDataFromFileSystem(filePathTesting)
+    data$training <- loadDataFromFileSystem(filePathTraining, retype = FALSE)
+    data$testing <- loadDataFromFileSystem(filePathTesting, retype = FALSE)
 
-    ## if(length(dataset$fs_status$error) > 0 && nrow(dataset$fs_status$error) > 0){
-    ##     ## Mark Job as Error and quit
-    ##     db.apps.setStatusJobQueue(dataset$resampleID, 5, 0)
-    ##     cat(paste0("===> INFO: Errors in processing feature set, please correct them and resubmit the job! \r\n"))
-    ##     quit()
-    ## }
-    ## rm(dataset$fs_status)
     outcome_mapping <- getDatasetResamplesMappings(dataset$queueID, dataset$resampleID, dataset$outcome)
     
     ## Coerce data to a standard data.frame
     data$training <- base::as.data.frame(data$training)
     data$testing <- base::as.data.frame(data$testing)
 
-    if("pca" %!in% dataset$preProcess){
-        ## Remove all columns expect selected features and outcome
-        data$training <- data$training[, base::names(data$training) %in% c(dataset$features, dataset$outcome)]
-        data$testing <- data$testing[, base::names(data$testing) %in% c(dataset$features, dataset$outcome)]
+    ## Strictly keep ONLY selected predictor features and outcome column (never leak dataset$classes metadata, even with PCA/ICA!)
+    keep_cols <- intersect(c(dataset$features, dataset$outcome), intersect(base::names(data$training), base::names(data$testing)))
+    data$training <- data$training[, keep_cols, drop = FALSE]
+    data$testing <- data$testing[, keep_cols, drop = FALSE]
+
+    ## Ensure predictor columns are numeric and drop predictors that are 100% NA in training split (fitted on training only)
+    pred_cols <- setdiff(keep_cols, dataset$outcome)
+    if (length(pred_cols) > 0) {
+        data$training[pred_cols] <- lapply(data$training[, pred_cols, drop = FALSE], function(x) if (is.numeric(x)) x else suppressWarnings(as.numeric(as.character(x))))
+        data$testing[pred_cols] <- lapply(data$testing[, pred_cols, drop = FALSE], function(x) if (is.numeric(x)) x else suppressWarnings(as.numeric(as.character(x))))
+
+        all_na_train <- pred_cols[vapply(data$training[, pred_cols, drop = FALSE], function(x) all(is.na(x)), logical(1))]
+        if (length(all_na_train) > 0) {
+            cat(paste0("===> WARNING: Dropping ", length(all_na_train), " all-NA training predictor column(s): ", paste(all_na_train, collapse = ","), "\r\n"))
+            remain_cols <- setdiff(names(data$training), all_na_train)
+            data$training <- data$training[, remain_cols, drop = FALSE]
+            data$testing <- data$testing[, remain_cols, drop = FALSE]
+        }
+    }
+
+    if (ncol(data$training) < 2) {
+        message <- "===> ERROR: SKIPPING No valid predictor columns remain after filtering all-NA training columns.\r\n"
+        cat(message)
+        updateDatabaseField("dataset_resamples", "status", 6, "id", dataset$resampleID)
+        appendDatabaseFiled("dataset_resamples", "error", message, "id", dataset$resampleID)
+        skipped_datasets <- skipped_datasets + 1
+        next()
     }
 
     modelData = list(training = data$training, testing = data$testing)
     cat(paste0("===> INFO: Setting factors for datasets on: ",dataset$outcome," column. \n"))
 
-    ## Establish factors for outcome column
+    ## Establish identical factor levels for training and testing outcome columns (prevents level mismatch errors)
     ## Specify library ("base") since some other libraries overwrite as.factor functions like h2o
-    modelData$training[[dataset$outcome]] <- base::as.factor(modelData$training[[dataset$outcome]])
+    train_levels <- if (!is.null(outcome_mapping) && nrow(outcome_mapping) > 0) {
+        sort(unique(as.character(outcome_mapping$class_remapped)))
+    } else {
+        sort(unique(as.character(modelData$training[[dataset$outcome]])))
+    }
     modelData$training[[dataset$outcome]] <- base::factor(
-        modelData$training[[dataset$outcome]], levels = base::levels(modelData$training[[dataset$outcome]])
+        as.character(modelData$training[[dataset$outcome]]), levels = train_levels
     )
-    modelData$testing[[dataset$outcome]] <- base::as.factor(modelData$testing[[dataset$outcome]])
     modelData$testing[[dataset$outcome]] <- base::factor(
-        modelData$testing[[dataset$outcome]], levels = base::levels(modelData$testing[[dataset$outcome]])
+        as.character(modelData$testing[[dataset$outcome]]), levels = train_levels
     )
     
     ## User selected methods
@@ -321,21 +368,32 @@ for (dataset in datasets) {
 
     ## list of models that are completely unsupported
     models_restrict <- c("null", "mxnet")
+    core_protected_packages <- c(
+        "base", "stats", "utils", "methods", "graphics", "grDevices", "datasets",
+        "caret", "dplyr", "ggplot2", "doMC", "foreach", "iterators", "parallel",
+        "lattice", "DBI", "pool", "RMySQL", "pROC", "PRROC", "pacman", "config",
+        "urltools", "data.table", "jsonlite", "tibble", "tidyr", "reshape2",
+        "digest", "stringr", "rlang", "R.utils", "RCurl", "mime"
+    )
     loaded_libraries_for_model <- c()
+    queue_deleted <- FALSE
 
     cat(paste0("===> INFO: Starting to process models for the resample \n"))
     ## Loop all user selected methods and make models
     for (model in rev(models_to_process)) {
         ## Checks if user requested to stop current running task
         if(isStandAlone == TRUE){
-            if(file.exists(paste0("/tmp/stop_cron_analysis_",serverData$queueID))){ 
-                cat(paste0("======> INFO: Stopping current running task UPTIME_PID file \r\n"))
+            stop_flag_file <- paste0("/tmp/stop_cron_analysis_", serverData$queueID)
+            if(file.exists(stop_flag_file)){ 
+                cat(paste0("======> INFO: Stopping current running task (stop flag detected) \r\n"))
                 ## At this stage status of the queue should be changed to 7 - User paused
                 queue_status <- 7
                 updateDatabaseField("dataset_queue", "status", queue_status, "id", serverData$queueID)
+                invisible(file.remove(stop_flag_file))
 
-                cat(paste0("======> INFO: Deleting UPTIME_PID file \r\n"))
-                invisible(file.remove(UPTIME_PID))
+                cat(paste0("======> INFO: Deleting UPTIME_PID file and exiting \r\n"))
+                if (file.exists(UPTIME_PID)) invisible(file.remove(UPTIME_PID))
+                quit(save = "no", status = 0)
             }
         }
         ## Used when saving model to models DB table to set training_time value
@@ -386,17 +444,23 @@ for (dataset in datasets) {
             next()
         }
 
-        cat(paste0("===> INFO: STARTING Model: ",paste0(model_details$internal_id, " " ,model_details$id," S: ",dataset$samples_total," F: ",length(dataset$features))," analysis at: ",model_time_start,"\r\n"))
-        model_info <- caret::getModelInfo(model = model_details$internal_id, regex = FALSE)[[1]]
-        is_loaded <- FALSE
+        cat(paste0("===> INFO: STARTING Model: ",paste0(model_details$internal_id, " " ,model_details$id," S: ",dataset$samples_total," F: ",ncol(modelData$training) - 1L)," analysis at: ",model_time_start,"\r\n"))
+        model_info_list <- caret::getModelInfo(model = model_details$internal_id, regex = FALSE)
+        if (is.null(model_info_list) || length(model_info_list) == 0 || is.null(model_info_list[[1]])) {
+            cat(paste0("===> ERROR: SKIPPING Unknown caret model: ", model_details$internal_id, "\r\n"))
+            next()
+        }
+        model_info <- model_info_list[[1]]
+        is_loaded <- TRUE
+        failed_package <- NULL
         
         problemType <- "classification"
         ## Don t process regression...
         if("Classification" %!in% model_info$type){
             problemType <- "regression"
         }
-        ## Does models supports probabilities
-        if(is.null(model_info$prob) || base::class(model_info$prob) != "function"){
+        ## Does model support probabilities
+        if(is.null(model_info$prob) || !is.function(model_info$prob)){
             model_details$prob <- FALSE
         }
         ## Use formula interface for regression problems
@@ -410,23 +474,27 @@ for (dataset in datasets) {
             cat(paste0("===> INFO: SKIPPING Model is already processed. Model: ", model_details$internal_id, "\r\n"))
             next()
         }
-        ## Check if Queue Task still exsist (if user deleted a queue while processing was running this will make sure to sop processing as well)
+        ## Check if Queue Task still exists (if user deleted a queue while processing was running stop immediately)
         queue_exsist <- db.apps.checkIfQueueExsist(serverData$queueID)
         if(queue_exsist == FALSE){
-            cat(paste0("===> INFO: Queue not found in database. Skipping model processing\r\n"))
-            next()
+            cat(paste0("===> INFO: Queue not found in database. Stopping model processing\r\n"))
+            queue_deleted <- TRUE
+            break()
         }
         
-        ### Remove previously loaded libraries for previous model
+        ### Remove previously loaded model-specific libraries (never detach core framework packages)
         if(length(loaded_libraries_for_model) > 0){
-             cat(paste0("===> INFO: Unloading packages of previous model: ",paste(loaded_libraries_for_model, collapse = ",")," \r\n"))
-            for (prev_package in loaded_libraries_for_model) {
-                detach_package(prev_package, character.only = TRUE)
+            detachable <- setdiff(unique(loaded_libraries_for_model), core_protected_packages)
+            if (length(detachable) > 0) {
+                cat(paste0("===> INFO: Unloading packages of previous model: ", paste(detachable, collapse = ","), " \r\n"))
+                for (prev_package in detachable) {
+                    try(detach_package(prev_package, character.only = TRUE), silent = TRUE)
+                }
             }
             loaded_libraries_for_model <- c()
         }
         if(!is.null(model_info$library)){
-            ## Try to load model libraries 
+            ## Try to load ALL required model libraries; if ANY fails, mark is_loaded <- FALSE
             for (package in unique(c(model_info$library))) {
                 if(package %!in% (.packages())){
                     cat(paste0("===> WARNING: Package is not loaded: ",package," - trying to load it \r\n"))
@@ -434,44 +502,45 @@ for (dataset in datasets) {
                     if (!require(package, character.only=TRUE, quietly=TRUE, warn.conflicts=FALSE)) {
                         cat(paste0("===> ERROR: Package not found: ",package," trying to install it:\r\n"))
                         github_path <- paste0("cran/", package)
-                        if(try(RCurl::url.exists(paste0("https://github.com/",github_path)))){
-                            if(!p_load_gh(c(github_path), install = TRUE, update = FALSE, dependencies = TRUE)){
+                        url_ok <- isTRUE(tryCatch(RCurl::url.exists(paste0("https://github.com/", github_path)), error = function(e) FALSE))
+                        if(url_ok){
+                            installed_ok <- isTRUE(tryCatch(p_load_gh(c(github_path), install = TRUE, update = FALSE, dependencies = TRUE), error = function(e) FALSE))
+                            if(!installed_ok){
                                 cat(paste0("===> ERROR: Package : ",package," could not be installed from github \r\n"))
+                                is_loaded <- FALSE
+                                failed_package <- package
                                 break()
                             }else{
-                                cat(paste0("===> SUCESS: Package is successfully loaded: ",package," \r\n"))
-                                is_loaded <- TRUE
-                                loaded_libraries_for_model <- c(loaded_libraries_for_model, package)
+                                cat(paste0("===> SUCCESS: Package is successfully loaded: ",package," \r\n"))
+                                if (package %!in% core_protected_packages) {
+                                    loaded_libraries_for_model <- c(loaded_libraries_for_model, package)
+                                }
                             }
                         }else{
                             cat(paste0("===> ERROR: Package : ",github_path," not found on github \r\n"))
+                            is_loaded <- FALSE
+                            failed_package <- package
                             break()
                         }
 
                     }else{
-                        cat(paste0("===> SUCESS: Package is successfully loaded: ",package," \r\n"))
-                        is_loaded <- TRUE
-                        loaded_libraries_for_model <- c(loaded_libraries_for_model, package)
+                        cat(paste0("===> SUCCESS: Package is successfully loaded: ",package," \r\n"))
+                        if (package %!in% core_protected_packages) {
+                            loaded_libraries_for_model <- c(loaded_libraries_for_model, package)
+                        }
                     }
-                }else{
-                    is_loaded <- TRUE
-                    loaded_libraries_for_model <- c(loaded_libraries_for_model, package)
                 }
             }
-        }else{
-            ## No special libraries are required
-            is_loaded <- TRUE
         }
 
-
-        if(is_loaded == FALSE){
-            cat(paste0("===> ERROR: SKIPPING Package libraries could not be loaded, skipping: ",package," \r\n"))
+        if(isFALSE(is_loaded)){
+            cat(paste0("===> ERROR: SKIPPING Package libraries could not be loaded, skipping: ", failed_package, " \r\n"))
             next()
         }
         cat(paste0("===> INFO: Model Training Start: ",model_details$internal_id," Interface: ",model_details$interface," problemType: ",problemType," <=== \r\n"))
 
-        ## dataset$preProcess
-        trainModel <- caretTrainModel(modelData$training, model_details, problemType, dataset$outcome, NULL, dataset$resampleID, JOB_DIR)
+        ## Pass dataset$preProcess directly into caret::train() so preprocessing is fitted inside every CV fold (zero leakage)
+        trainModel <- caretTrainModel(modelData$training, model_details, problemType, dataset$outcome, dataset$preProcess, dataset$resampleID, JOB_DIR)
 
         ## Define results variables
         trainingVariableImportance <- NULL
@@ -486,15 +555,16 @@ for (dataset in datasets) {
         if(trainModel$status == TRUE){
             cat(paste0("===> INFO: Calculating variable importance for model: ",model," \r\n"))
             trainingVariableImportance <- prepareVariableImportance(trainModel$data, outcome_mapping)
-            if (is.null(trainingVariableImportance)) { 
-                error_models <- c(error_models, paste0("Cannot calculate variable importance for model: ", model))
+            if (is.null(trainingVariableImportance)) {
+                # Non-fatal: some valid models lack built-in varImp; do not fail the entire model
+                cat(paste0("===> WARNING: Variable importance unavailable for model: ", model, " (continuing)\r\n"))
             }
         }else{
             error_models <- c(error_models, trainModel$data)
         }
         if(trainModel$status == TRUE){
             cat(paste0("===> INFO: Training of ",model," finished at ", Sys.time(),". Starting with predictions \r\n"))
-            ## Test prediction with prediction dataset on our newly training model
+            ## Test prediction with prediction dataset on our newly trained model
             predictionObject <- caretPredict(trainModel$data, modelData$testing, dataset$outcome, model_details)
 
             cat(paste0("===> INFO: Predictions of ",model," finished. Prediction TYPE: ",predictionObject$type," Interface: ",model_details$interface," \r\n"))
@@ -510,18 +580,25 @@ for (dataset in datasets) {
                     if(!all(outcome_mapping$class_remapped %in% outcomes)){
                         cat("===> ERROR: Not all outcomes found in predictions.\r\n")
 
-                        error_models <- c(error_models, paste0("===> ERROR: Not all outcomes found in predictions: ", paste(outcomes, sep = ",")))
+                        error_models <- c(error_models, paste0("===> ERROR: Not all outcomes found in predictions: ", paste(outcomes, collapse = ",")))
 
                         valuesProcessedCheck <- FALSE
                     }
 
                     if(valuesProcessedCheck){
-                        ## Multi-class handling with highest probability
-                        predictionsTmpCutOff <- apply(predictionObject$predictions, 1, function(x) names(x)[which.max(x)])
-                        predictionProcessed <- factor(predictionsTmpCutOff, levels = outcome_mapping$class_remapped)
+                        ## Multi-class handling with highest probability (guards all-NA rows cleanly)
+                        prob_mat <- predictionObject$predictions[, as.character(outcome_mapping$class_remapped), drop = FALSE]
+                        predictionsTmpCutOff <- apply(prob_mat, 1, function(x) {
+                            if (all(is.na(x))) NA_character_ else names(x)[which.max(x)]
+                        })
+                        predictionProcessed <- factor(predictionsTmpCutOff, levels = train_levels)
                     }
                 } else if(predictionObject$type == "raw"){
-                    predictionProcessed <- predictionObject$predictions
+                    if (problemType == "classification") {
+                        predictionProcessed <- factor(as.character(predictionObject$predictions), levels = train_levels)
+                    } else {
+                        predictionProcessed <- predictionObject$predictions
+                    }
                 }
 
 
@@ -710,6 +787,11 @@ for (dataset in datasets) {
 
         # rm(trainModel)
     } ## END caret model/algorithm loop
+
+    if (isTRUE(queue_deleted)) {
+        cat(paste0("===> INFO: Queue ", serverData$queueID, " deleted; breaking out of resample loop.\r\n"))
+        break()
+    }
 
     cat(paste0("===> INFO: Processing of resample ID: ",dataset$resampleID," END \r\n"))
 
