@@ -1,14 +1,43 @@
 #' @title  db.checkUserAuthToken
-#' @description Checks if user session X-TOKEN exist in database
-#' @param auth_token
-#' @return boolean
-db.checkUserAuthToken  <- function(auth_token){
+#' @description Checks if a browser session token (64-hex) or personal API key (pdr_live_<48-hex>) is valid in MariaDB
+#' @param auth_token Raw header token string
+#' @return data.frame with columns id, uid, salt, auth_type (0 rows if invalid)
+db.checkUserAuthToken <- function(auth_token){
+    empty_df <- data.frame(id = integer(0), uid = integer(0), salt = character(0), auth_type = character(0), stringsAsFactors = FALSE)
+    if (is.null(auth_token) || length(auth_token) != 1L || is.na(auth_token)) {
+        return(empty_df)
+    }
+    tok <- trimws(as.character(auth_token))
+    if (!nzchar(tok)) {
+        return(empty_df)
+    }
 
-    sql <- "SELECT users_sessions.id AS id, users_sessions.uid AS uid, users.salt AS salt FROM `users_sessions` INNER JOIN users ON users_sessions.uid = users.id WHERE `session` = ?auth_token AND COALESCE(users.email_status, 0) >= 0 AND (users_sessions.expires_at IS NULL OR users_sessions.expires_at > NOW()) LIMIT 1;"
-    query <- sqlInterpolate(databasePool, sql, auth_token = auth_token)
-    results <- dbGetQuery(databasePool, query)
+    if (grepl("^pdr_live_[a-f0-9]{48}$", tok)) {
+        return(tryCatch({
+            key_hash <- digest::digest(tok, algo = "sha256", serialize = FALSE)
+            sql <- "SELECT k.id AS id, k.uid AS uid, users.salt AS salt, 'api_key' AS auth_type FROM `users_api_keys` k INNER JOIN users ON k.uid = users.id WHERE k.key_hash = ?key_hash AND COALESCE(users.email_status, 0) >= 0 AND (k.expires_at IS NULL OR k.expires_at > NOW()) LIMIT 1;"
+            query <- sqlInterpolate(databasePool, sql, key_hash = key_hash)
+            results <- dbGetQuery(databasePool, query)
+            if (is.data.frame(results) && nrow(results) > 0L) {
+                invisible(tryCatch({
+                    touch_sql <- "UPDATE `users_api_keys` SET last_used_at = NOW() WHERE id = ?key_id AND (last_used_at IS NULL OR last_used_at < DATE_SUB(NOW(), INTERVAL 60 SECOND));"
+                    touch_query <- sqlInterpolate(databasePool, touch_sql, key_id = as.integer(results$id[1]))
+                    dbExecute(databasePool, touch_query)
+                }, error = function(e) NULL))
+                return(results)
+            }
+            empty_df
+        }, error = function(e) empty_df))
+    }
 
-    return(results)
+    if (grepl("^[a-f0-9]{64}$", tok)) {
+        sql <- "SELECT users_sessions.id AS id, users_sessions.uid AS uid, users.salt AS salt, 'session' AS auth_type FROM `users_sessions` INNER JOIN users ON users_sessions.uid = users.id WHERE `session` = ?auth_token AND COALESCE(users.email_status, 0) >= 0 AND (users_sessions.expires_at IS NULL OR users_sessions.expires_at > NOW()) LIMIT 1;"
+        query <- sqlInterpolate(databasePool, sql, auth_token = tok)
+        results <- dbGetQuery(databasePool, query)
+        return(results)
+    }
+
+    return(empty_df)
 }
 
 #' @title  db.getTotalCount

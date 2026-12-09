@@ -1661,8 +1661,14 @@ class AdminService
             $this->database->delete('users_files', ['uid' => $targetUid]);
         }
 
-        // 3. Delete sessions, org memberships, apps, details, user row
+        // 3. Delete sessions, personal API keys, org memberships, apps, details, user row
         $this->database->delete('users_sessions', ['uid' => $targetUid]);
+        try {
+            $stmtKeys = $this->database->pdo->prepare('DELETE FROM users_api_keys WHERE uid = :uid');
+            $stmtKeys->execute([':uid' => $targetUid]);
+        } catch (\Throwable $e) {
+            // Table may not exist yet on an instance where no API keys have ever been accessed.
+        }
         $this->database->delete('users_organization', ['uid' => $targetUid]);
         $this->database->delete('users_apps', ['uid' => $targetUid]);
         $this->database->delete('users_details', ['uid' => $targetUid]);

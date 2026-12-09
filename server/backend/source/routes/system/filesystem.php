@@ -1059,7 +1059,10 @@ $app->get('/backend/system/filesystem/download/{submitData:.*}', function (Reque
                 $download_url = $FileSystem->compressFileOrDirectory($fileInput, $display_filename);
 
                 if ($download_url !== false) {
-                    $local_download_url = $backend_server_url . "/backend/system/filesystem/local-upload/" . urlencode(base64_encode($fileInput)) . "/" . urlencode(base64_encode($download_filename)) . "?HTTP_X_TOKEN=" . urlencode($user_details['session_id']);
+                    $local_download_url = $backend_server_url . "/backend/system/filesystem/local-upload/" . urlencode(base64_encode($fileInput)) . "/" . urlencode(base64_encode($download_filename));
+                    if (!empty($user_details['session_id']) && ($user_details['auth_type'] ?? 'session') === 'session') {
+                        $local_download_url .= "?HTTP_X_TOKEN=" . urlencode($user_details['session_id']);
+                    }
 
                     $downloadLinks[] = [
                         "filename" => $display_filename,
@@ -1123,17 +1126,31 @@ $app->get('/backend/system/filesystem/file-details/{selectedFiles:.*}', function
 		$selectedFiles = json_decode(base64_decode(urldecode($args['selectedFiles'])), true);
 	}
 
-	foreach ($selectedFiles["selectedFilesIDs"] as $selectedFileID) {
-		$this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/file-details' getting details " . $selectedFileID);
+	$user_details = $request->getAttribute('user');
+	$callerUid = is_array($user_details) ? (int) ($user_details['user_id'] ?? 0) : 0;
+	/** @var \PANDORA\System\AdminService $AdminService */
+	$AdminService = $this->get('PANDORA\System\AdminService');
+	$isAdmin = ($callerUid > 0 && $AdminService->isGlobalAdmin($callerUid));
 
-		$details = $UsersFiles->getFileDetails($selectedFileID, ["details"], true);
+	$selectedIDs = (is_array($selectedFiles) && isset($selectedFiles["selectedFilesIDs"]) && is_array($selectedFiles["selectedFilesIDs"]))
+		? $selectedFiles["selectedFilesIDs"]
+		: [];
 
-		usort($details["details"]["header"]["formatted"], function($a, $b) {
-			return $a['remapped'] <=> $b['remapped'];
-		});
+	foreach ($selectedIDs as $selectedFileID) {
+		$fid = (int) $selectedFileID;
+		if ($fid <= 0 || $callerUid <= 0 || (!$isAdmin && !$UsersFiles->isOwner($callerUid, $fid))) {
+			return $response->withJson(["success" => false, "message" => "Access denied for the requested file."], 403);
+		}
+		$this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/file-details' getting details " . $fid);
+
+		$details = $UsersFiles->getFileDetails($fid, ["details"], true);
+		if (is_array($details) && isset($details["details"]["header"]["formatted"]) && is_array($details["details"]["header"]["formatted"])) {
+			usort($details["details"]["header"]["formatted"], function($a, $b) {
+				return $a['remapped'] <=> $b['remapped'];
+			});
+		}
 
 		$message = $details;
-
 	}
 
 	return $response->withJson(["success" => $success, "message" => $message]);

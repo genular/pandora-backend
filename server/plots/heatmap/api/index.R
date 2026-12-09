@@ -25,11 +25,11 @@ pandora$handle$plots$heatmap$renderPlot <- expression(
         if(length(settings$scale) == 0){
             settings$scale = "column"
         }
-        # Define default values
-        settings$displayNumbers = FALSE
-        settings$displayLegend = FALSE
-        settings$displayColnames = FALSE
-        settings$displayRownames = FALSE
+        # Honor explicit boolean display flags when displayOptions array is omitted
+        settings$displayNumbers <- isTRUE(settings$displayNumbers)
+        settings$displayLegend <- isTRUE(settings$displayLegend)
+        settings$displayColnames <- isTRUE(settings$displayColnames)
+        settings$displayRownames <- isTRUE(settings$displayRownames)
 
         if(length(settings$displayOptions) > 0) {
             if("numbers" %in% settings$displayOptions){
@@ -74,7 +74,7 @@ pandora$handle$plots$heatmap$renderPlot <- expression(
             settings$fontSizeNumbers = 7
         }
 
-        plotUniqueHash <-  digest::digest(plotUniqueHash, algo="md5", serialize=F)
+        plotUniqueHash <- digest::digest(paste0(plotUniqueHash, "_hm_v2"), algo = "md5", serialize = FALSE)
 
         tmp_dir <- get_plots_cache_dir()
         cachedFiles <- list.files(tmp_dir, full.names = TRUE, pattern = paste0("^", plotUniqueHash, ".*\\.svg$"))
@@ -192,14 +192,14 @@ pandora$handle$plots$heatmap$renderPlot <- expression(
             if (length(raw_ratio) != 1L || is.na(raw_ratio) || !is.finite(raw_ratio) || raw_ratio <= 0) raw_ratio <- 0.8
             raw_ratio <- min(2.0, max(0.4, raw_ratio))
 
-            svg_width <- min(16, max(8, raw_w_cm / 2.54))
-            svg_height <- min(16, max(6, svg_width * raw_ratio))
+            svg_width <- min(18, max(9.5, (raw_w_cm / 2.54) + 1.4))
+            svg_height <- min(16, max(6.5, (raw_w_cm / 2.54) * raw_ratio + 0.6))
 
             tmp_path <- tempfile(pattern = plotUniqueHash, tmpdir = get_plots_cache_dir(), fileext = ".svg")
             svg(tmp_path, width = svg_width, height = svg_height, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
             on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
             grid::grid.newpage()
-            grid::pushViewport(grid::viewport(width = 0.96, height = 0.96))
+            grid::pushViewport(grid::viewport(x = 0.02, y = 0.5, width = 0.90, height = 0.94, just = c("left", "center")))
             grid::grid.draw(results$data$gtable)
             grid::popViewport()
             grDevices::dev.off()

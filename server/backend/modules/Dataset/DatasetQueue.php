@@ -180,7 +180,14 @@ class DatasetQueue {
 		$imbalanceSampling = $submitData["imbalanceSampling"] ?? "none";
 		$permuteLabels = !empty($submitData["permuteLabels"]);
 
-		$queueHashString = $user_id . $submitData["selectedFilesHash"] . json_encode($allSelectedFeatures) . json_encode($allOtherSelections) . json_encode($submitData["selectedPreProcess"]) . json_encode($submitData["selectedPartitionSplit"]) . json_encode($submitData["selectedPackages"]) . json_encode($submitData["backwardSelection"]) . json_encode($submitData["extraction"]) . $outcomeMode . $imbalanceSampling . ($permuteLabels ? "1" : "0") . json_encode($groupColumn) . json_encode($survivalTimeColumn);
+		$selectedFilesHash = isset($submitData["selectedFilesHash"]) && is_scalar($submitData["selectedFilesHash"])
+			? (string) $submitData["selectedFilesHash"]
+			: implode(',', array_map('strval', (array) ($submitData["selectedFiles"] ?? [])));
+		$displayFilename = isset($submitData["display_filename"]) && is_scalar($submitData["display_filename"]) && trim((string) $submitData["display_filename"]) !== ''
+			? trim((string) $submitData["display_filename"])
+			: ('dataset_' . (string) ($submitData["selectedFiles"][0] ?? '0'));
+
+		$queueHashString = $user_id . $selectedFilesHash . json_encode($allSelectedFeatures) . json_encode($allOtherSelections) . json_encode($submitData["selectedPreProcess"]) . json_encode($submitData["selectedPartitionSplit"]) . json_encode($submitData["selectedPackages"]) . json_encode($submitData["backwardSelection"]) . json_encode($submitData["extraction"]) . $outcomeMode . $imbalanceSampling . ($permuteLabels ? "1" : "0") . json_encode($groupColumn) . json_encode($survivalTimeColumn);
 		// TODO: development override
 		$queueHash = hash('sha256', $queueHashString . time());
 
@@ -192,7 +199,7 @@ class DatasetQueue {
 			$this->database->insert($this->table_name, [
 				"uid" => $user_id,
 				"ufid" => $submitData["selectedFiles"][0],
-				"name" => $submitData["display_filename"],
+				"name" => $displayFilename,
 				"uniqueHash" => $queueHash,
 				"selectedOptions" => json_encode(["features" => $submitData["selectedFeatures"],
 					"excludeFeatures" => $submitData["excludeFeatures"],

@@ -18,7 +18,7 @@ pandora$filter$cors <- function(req, res){
     res$setHeader("Access-Control-Allow-Origin", pandoraConfig$frontend$server$url)
     res$setHeader("Access-Control-Allow-Credentials", "true")
     res$setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD")
-    res$setHeader("Access-Control-Allow-Headers", "DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization,Origin,Accept,Accept-Language,X-Token,U-Path")
+    res$setHeader("Access-Control-Allow-Headers", "DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization,Origin,Accept,Accept-Language,X-Token,X-API-Key,U-Path")
     res$setHeader("Access-Control-Max-Age", "86400")
     
     ## If request is not OPTIONS forward; otherwise terminate preflight immediately with 204 + explicit 0-byte body
@@ -39,25 +39,36 @@ pandora$filter$authentication <- function(req, res){
     current_route <- req$PATH_INFO
 
     auth_token <- NULL
+    if ("HTTP_AUTHORIZATION" %in% names(req) && !is.null(req$HTTP_AUTHORIZATION)) {
+        raw_auth <- trimws(as.character(req$HTTP_AUTHORIZATION)[1])
+        if (grepl("^Bearer\\s+[^\\s]+$", raw_auth, ignore.case = TRUE)) {
+            auth_token <- trimws(sub("^Bearer\\s+", "", raw_auth, ignore.case = TRUE))
+        }
+    }
+    if ((is.null(auth_token) || !nzchar(auth_token)) && "HTTP_X_API_KEY" %in% names(req) && !is.null(req$HTTP_X_API_KEY)) {
+        auth_token <- trimws(as.character(req$HTTP_X_API_KEY)[1])
+    }
+    if ((is.null(auth_token) || !nzchar(auth_token)) && "HTTP_X_TOKEN" %in% names(req) && !is.null(req$HTTP_X_TOKEN)) {
+        auth_token <- trimws(as.character(req$HTTP_X_TOKEN)[1])
+    }
 
-    if("HTTP_X_TOKEN" %in% names(req)){
-        auth_token <- req$HTTP_X_TOKEN
+    results <- data.frame()
+    if (!is.null(auth_token) && nzchar(auth_token)) {
         results <- db.checkUserAuthToken(auth_token)
     }
 
-    if(!is.null(auth_token) && nrow(results) > 0){
-        if(nrow(results) > 0){
-            req$uid <- results$uid
-            req$sid <- results$id
-            req$salt <- results$salt
+    if (is.data.frame(results) && nrow(results) > 0L) {
+        req$uid <- results$uid[1]
+        req$sid <- results$id[1]
+        req$salt <- results$salt[1]
+        req$auth_type <- if ("auth_type" %in% names(results)) as.character(results$auth_type[1]) else "session"
+        plumber::forward()
+    } else {
+        if (TRUE %in% startsWith(current_route, route_whitelist)) {
             plumber::forward()
-        }
-    }else{
-        if(TRUE %in% startsWith(current_route, route_whitelist)){
-            plumber::forward()
-        }else{
+        } else {
             res$status <- 401 # Unauthorized
-            return(list(status = "error", description="Authentication required"))
+            return(list(status = "error", description = "Authentication required"))
         }
     }
 }

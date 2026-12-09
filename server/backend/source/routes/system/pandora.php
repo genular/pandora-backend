@@ -92,6 +92,13 @@ $app->get('/backend/system/pandora/header/{selectedFiles:.*}/verify', function (
 
     $fileDetails = false;
     if ($file_id > 0) {
+        $user_details = $request->getAttribute('user');
+        $callerUid = is_array($user_details) ? (int) ($user_details['user_id'] ?? 0) : 0;
+        /** @var \PANDORA\System\AdminService $AdminService */
+        $AdminService = $this->get('PANDORA\System\AdminService');
+        if ($callerUid <= 0 || (!$AdminService->isGlobalAdmin($callerUid) && !$UsersFiles->isOwner($callerUid, (int) $file_id))) {
+            return $response->withJson(["success" => false, "message" => ["Access denied for the requested file."]], 403);
+        }
         // Retrieve first line from database
         $fileDetails = $UsersFiles->getFileDetails($file_id, ["details"], true);
     }
@@ -151,6 +158,13 @@ $app->get('/backend/system/pandora/header/{selectedFiles:.*}/suggest/{userInput:
 
     $fileDetails = false;
     if ($file_id > 0) {
+        $user_details = $request->getAttribute('user');
+        $callerUid = is_array($user_details) ? (int) ($user_details['user_id'] ?? 0) : 0;
+        /** @var \PANDORA\System\AdminService $AdminService */
+        $AdminService = $this->get('PANDORA\System\AdminService');
+        if ($callerUid <= 0 || (!$AdminService->isGlobalAdmin($callerUid) && !$UsersFiles->isOwner($callerUid, (int) $file_id))) {
+            return $response->withJson(["success" => false, "message" => ["Access denied for the requested file."]], 403);
+        }
         // Retrieve first line from database
         $fileDetails = $UsersFiles->getFileDetails($file_id, ["details"], true);
     }

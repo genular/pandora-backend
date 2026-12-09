@@ -296,8 +296,23 @@ plot_auc_roc_training_probabilities <- function(trainingPredictions, outcome_map
             ) +
             scale_fill_manual(values = curve_colors)
     }
+    show_cutoffs <- isTRUE(settings$showCutoffs) || n_methods <= 1L
+    roc_layer <- if (show_cutoffs) {
+        geom_roc(
+            cutoffs.at = c(0.1, 0.25, 0.5, 0.75, 0.9),
+            labelround = 2,
+            hjust = -0.35,
+            vjust = 1.4,
+            linealpha = 1,
+            increasing = TRUE,
+            pointsize = settings$pointSize,
+            labelsize = settings$labelSize
+        )
+    } else {
+        geom_roc(n.cuts = 0, labels = FALSE, linealpha = 1, increasing = TRUE)
+    }
     plotData <- plotData +
-        geom_roc(hjust = -0.4, vjust = 1.5, linealpha = 1, increasing = TRUE, pointsize = settings$pointSize, labelsize = settings$labelSize) +
+        roc_layer +
         coord_equal() +
         style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
                   minor.breaks = c(seq(0, 0.1, by = 0.01), seq(0.9, 1, by = 0.01)),
@@ -387,8 +402,23 @@ plot_auc_roc_testing_probabilities <- function(testingPredictions, outcome_mappi
             ) +
             scale_fill_manual(values = curve_colors)
     }
+    show_cutoffs <- isTRUE(settings$showCutoffs) || n_methods <= 1L
+    roc_layer <- if (show_cutoffs) {
+        geom_roc(
+            cutoffs.at = c(0.1, 0.25, 0.5, 0.75, 0.9),
+            labelround = 2,
+            hjust = -0.35,
+            vjust = 1.4,
+            linealpha = 1,
+            increasing = TRUE,
+            pointsize = settings$pointSize,
+            labelsize = settings$labelSize
+        )
+    } else {
+        geom_roc(n.cuts = 0, labels = FALSE, linealpha = 1, increasing = TRUE)
+    }
     plotData <- plotData +
-        geom_roc(hjust = -0.4, vjust = 1.5, linealpha = 1, increasing = TRUE, pointsize = settings$pointSize, labelsize = settings$labelSize) +
+        roc_layer +
         coord_equal() +
         style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
                   minor.breaks = c(seq(0, 0.1, by = 0.01), seq(0.9, 1, by = 0.01)),

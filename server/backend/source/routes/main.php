@@ -11,6 +11,7 @@
 
 // User-related route definitions
 require 'source/routes/users/main.php';
+require 'source/routes/users/apiKeys.php';
 require 'source/routes/users/dashboard.php';
 
 // System-related route definitions including system status, validation, filesystem operations, and Pandora system specifics

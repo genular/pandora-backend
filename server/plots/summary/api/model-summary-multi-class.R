@@ -71,7 +71,7 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
                 pr_curves = list(),
                 pr_comparison = list()
             ),
-            saveObjectHash = digest::digest(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_exploration_modelsummary_v2"), algo="md5", serialize=F)
+            saveObjectHash = digest::digest(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_exploration_modelsummary_v3"), algo="md5", serialize=F)
         )
 
         cache_dir <- if (exists("resolve_plots_cache_dir", mode = "function")) {
@@ -81,7 +81,7 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
         } else {
             tempdir(check = TRUE)
         }
-        resp_cache_path <- file.path(cache_dir, paste0("model_summary_mc_resp_v2_", plot_unique_hash[["saveObjectHash"]], ".rds"))
+        resp_cache_path <- file.path(cache_dir, paste0("model_summary_mc_resp_v3_", plot_unique_hash[["saveObjectHash"]], ".rds"))
         if (isTRUE(force_refresh)) {
             if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
         } else if (file.exists(resp_cache_path)) {
@@ -784,7 +784,7 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
 
         if(!is.null(trainingPredictions) && has_outcome_comparison){
             print(paste0("===> INFO: Plotting ROC Training"))
-            plot_unique_hash[["training"]]$comparison[["comparison"]] <- digest::digest(paste0(resampleID, "_",args$settings,"_training_comparison_comparison"), algo="md5", serialize=F)
+            plot_unique_hash[["training"]]$comparison[["comparison"]] <- digest::digest(paste0(resampleID, "_", norm_model_ids, "_", args$settings, "_training_comparison_comparison_v3"), algo="md5", serialize=F)
             primary_code <- as.character(outcome_mapping_primary$class_remapped[1])
 
             if (!is.null(trainingPredictions[[primary_code]]) && any(is.finite(suppressWarnings(as.numeric(trainingPredictions[[primary_code]]))))) {
@@ -851,7 +851,7 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
 
         if(!is.null(testingPredictions) && has_outcome_comparison){
             print(paste0("===> INFO: Plotting ROC Testing"))
-            plot_unique_hash[["testing"]]$comparison[["comparison"]] <- digest::digest(paste0(resampleID, "_",args$settings,"_testing_comparison_comparison"), algo="md5", serialize=F)
+            plot_unique_hash[["testing"]]$comparison[["comparison"]] <- digest::digest(paste0(resampleID, "_", norm_model_ids, "_", args$settings, "_testing_comparison_comparison_v3"), algo="md5", serialize=F)
             primary_code <- as.character(outcome_mapping_primary$class_remapped[1])
 
             if (testingPredictionsHasProb) {

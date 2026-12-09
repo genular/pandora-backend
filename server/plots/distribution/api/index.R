@@ -19,11 +19,11 @@ pandora$handle$plots$distribution$renderPlot <- expression(
             remoteDataset <- as.character(args$remoteDataset)
         }
 
-        # Include remoteDataset in cache hash so training/testing/resample plots never collide!
+        # Include remoteDataset and layout version in cache hash so renders never collide or serve stale clipped strips
         plot_unique_hash <- list(
-            histogram = digest::digest(paste0(resampleID, "_", remoteDataset, "_histogram_distribution"), algo="md5", serialize=F), 
-            density = digest::digest(paste0(resampleID, "_", remoteDataset, "_density_distribution"), algo="md5", serialize=F), 
-            boxplot = digest::digest(paste0(resampleID, "_", remoteDataset, "_boxplot_distribution"), algo="md5", serialize=F)
+            histogram = digest::digest(paste0(resampleID, "_", remoteDataset, "_histogram_distribution_v2"), algo="md5", serialize=F), 
+            density = digest::digest(paste0(resampleID, "_", remoteDataset, "_density_distribution_v2"), algo="md5", serialize=F), 
+            boxplot = digest::digest(paste0(resampleID, "_", remoteDataset, "_boxplot_distribution_v2"), algo="md5", serialize=F)
         )
 
         tmp_dir <- get_plots_cache_dir()
@@ -143,16 +143,39 @@ pandora$handle$plots$distribution$renderPlot <- expression(
             warn_missing = FALSE
         )
 
+        wrap_dist_label <- function(labels, width = 18L) {
+            vapply(as.character(labels), function(s) {
+                if (is.na(s) || !nzchar(s) || nchar(s) <= width) return(s)
+                spaced <- gsub("_", "_ ", s, fixed = TRUE)
+                wrapped <- paste(strwrap(spaced, width = width), collapse = "\n")
+                gsub("_ ", "_", wrapped, fixed = TRUE)
+            }, character(1), USE.NAMES = FALSE)
+        }
+        dist_labeller <- labeller(variable = wrap_dist_label)
+        n_facets <- max(1L, length(unique(data_plot$variable)))
+        n_cols <- if (n_facets <= 1L) 1L else if (n_facets <= 4L) 2L else if (n_facets <= 9L) 3L else if (n_facets <= 16L) 4L else 5L
+        n_rows <- ceiling(n_facets / n_cols)
+        dist_w <- if (n_cols <= 2L) 9 else if (n_cols == 3L) 11 else 13.5
+        dist_h <- min(20, max(6.5, n_rows * 2.45 + 1.2))
+        dist_theme <- theme(
+            strip.text = element_text(size = 8.8, face = "bold", lineheight = 0.96, margin = margin(3, 5, 3, 5, "pt")),
+            legend.position = "bottom",
+            legend.title = element_text(face = "bold"),
+            panel.spacing = unit(0.6, "lines"),
+            plot.margin = margin(12, 16, 12, 12, "pt")
+        )
+
         ## 1.1 Overlaid histograms (data-adaptive bins = 30 instead of fixed binwidth = 0.5, free scales)
         tmp_path <- tempfile(pattern = plot_unique_hash[["histogram"]], tmpdir = get_plots_cache_dir(), fileext = ".svg")
-        svg(tmp_path, width = 12, height = 12, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+        svg(tmp_path, width = dist_w, height = dist_h, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
         tryCatch({
             p_hist <- ggplot(data_plot, aes(x = value, fill = .data[[outcome_col]])) +
                       geom_histogram(bins = 30, position = "dodge", na.rm = TRUE) +
-                      facet_wrap(~variable, scales = "free") +
-                      guides(fill = guide_legend(title = outcome_label)) + 
-                      ylab("Count") + 
-                      xlab("Value")
+                      facet_wrap(~variable, ncol = n_cols, scales = "free", labeller = dist_labeller) +
+                      guides(fill = guide_legend(title = outcome_label)) +
+                      ylab("Count") +
+                      xlab("Value") +
+                      dist_theme
             suppressWarnings(print(p_hist))
         }, finally = {
             if (grDevices::dev.cur() > 1L) grDevices::dev.off()
@@ -163,14 +186,15 @@ pandora$handle$plots$distribution$renderPlot <- expression(
 
         ## 1.2 Density plots
         tmp_path <- tempfile(pattern = plot_unique_hash[["density"]], tmpdir = get_plots_cache_dir(), fileext = ".svg")
-        svg(tmp_path, width = 12, height = 12, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+        svg(tmp_path, width = dist_w, height = dist_h, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
         tryCatch({
-            p_dens <- ggplot(data_plot, aes(x = value, colour = .data[[outcome_col]])) + 
-                      geom_density(na.rm = TRUE) + 
-                      facet_wrap(~variable, scales = "free") +
+            p_dens <- ggplot(data_plot, aes(x = value, colour = .data[[outcome_col]])) +
+                      geom_density(na.rm = TRUE) +
+                      facet_wrap(~variable, ncol = n_cols, scales = "free", labeller = dist_labeller) +
                       labs(color = outcome_label) +
-                      ylab("Density") + 
-                      xlab("Value")
+                      ylab("Density") +
+                      xlab("Value") +
+                      dist_theme
             suppressWarnings(print(p_dens))
         }, finally = {
             if (grDevices::dev.cur() > 1L) grDevices::dev.off()
@@ -181,12 +205,15 @@ pandora$handle$plots$distribution$renderPlot <- expression(
 
         ## 1.3 Boxplot
         tmp_path <- tempfile(pattern = plot_unique_hash[["boxplot"]], tmpdir = get_plots_cache_dir(), fileext = ".svg")
-        svg(tmp_path, width = 12, height = 12, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+        svg(tmp_path, width = dist_w, height = dist_h, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
         tryCatch({
-            p_box <- ggplot(data_plot, aes(x = .data[[outcome_col]], y = value, fill = .data[[outcome_col]])) + 
-                      geom_boxplot(na.rm = TRUE) + 
-                      facet_wrap(~variable, scales = "free") +
+            p_box <- ggplot(data_plot, aes(x = .data[[outcome_col]], y = value, fill = .data[[outcome_col]])) +
+                      geom_boxplot(na.rm = TRUE) +
+                      facet_wrap(~variable, ncol = n_cols, scales = "free", labeller = dist_labeller) +
                       labs(fill = outcome_label) +
+                      xlab(outcome_label) +
+                      ylab("Value") +
+                      dist_theme +
                       theme(axis.text.x = element_blank(),
                             axis.ticks.x = element_blank())
             suppressWarnings(print(p_box))

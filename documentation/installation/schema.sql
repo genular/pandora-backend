@@ -936,6 +936,30 @@ CREATE TABLE IF NOT EXISTS `auth_captcha_challenges` (
   KEY `idx_auth_captcha_expires` (`expires_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `users_api_keys`
+--
+
+CREATE TABLE IF NOT EXISTS `users_api_keys` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `uid` int(11) NOT NULL,
+  `name` varchar(80) NOT NULL,
+  `key_prefix` varchar(16) NOT NULL,
+  `key_last4` char(4) NOT NULL,
+  `key_hash` char(64) NOT NULL,
+  `key_ciphertext` text NOT NULL,
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `last_used_at` datetime DEFAULT NULL,
+  `last_used_ip` varchar(45) DEFAULT NULL,
+  `expires_at` datetime DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uniq_users_api_keys_hash` (`key_hash`),
+  KEY `idx_users_api_keys_uid_created` (`uid`, `created_at`),
+  KEY `idx_users_api_keys_expires` (`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 COMMIT;
 
 /*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;

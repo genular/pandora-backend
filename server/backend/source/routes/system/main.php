@@ -403,6 +403,17 @@ $app->get('/backend/system/check-registration', function (Request $request, Resp
 
 
 $app->get('/backend/system/check-updates', function (Request $request, Response $response, array $args) {
+    $user_details = $request->getAttribute('user');
+    $user_id = is_array($user_details) ? (int) ($user_details['user_id'] ?? 0) : 0;
+    /** @var \PANDORA\System\AdminService $AdminService */
+    $AdminService = $this->get('PANDORA\System\AdminService');
+    if ($user_id <= 0 || !$AdminService->isGlobalAdmin($user_id)) {
+        return $response->withJson([
+            "success" => false,
+            "message" => "Global Administrator privileges are required to check repository updates."
+        ], 403);
+    }
+
     // Define base paths relative to __DIR__
     $baseBackendPath = realpath(__DIR__ . '/../../../../../');
     $baseFrontendPath = realpath(__DIR__ . '/../../../../../../pandora-frontend');

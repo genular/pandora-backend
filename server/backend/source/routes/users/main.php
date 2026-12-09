@@ -547,6 +547,13 @@ $app->post('/backend/user/logout', function (Request $request, Response $respons
 
     // Ensure user details are provided and in the expected array format.
     if (is_array($user_details)) {
+        if (($user_details['auth_type'] ?? 'session') === 'api_key') {
+            return $response->withJson([
+                "success" => false,
+                "message" => "Personal API keys are stateless and cannot be logged out. Delete the key from the API & Docs page instead."
+            ], 400);
+        }
+
         // Attempt to log the user out using their ID and session ID.
         // The third parameter 'true' might indicate a specific logout behavior, such as clearing session data.
         // It's assumed $Users->logout() updates $success internally or returns a boolean to indicate success.

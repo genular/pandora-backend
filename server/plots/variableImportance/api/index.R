@@ -42,7 +42,7 @@ pandora$handle$plots$variableImportance$renderPlot <- expression(
             settings$theme <- "theme_gray"
         }
         if(length(settings$colorPalette) == 0) {
-            settings$colorPalette <- "RdPu"
+            settings$colorPalette <- "Set1"
         }
         if(length(settings$fontSize) == 0) {
             settings$fontSize <- 12
@@ -51,7 +51,7 @@ pandora$handle$plots$variableImportance$renderPlot <- expression(
             settings$aspect_ratio <- 1
         }
 
-        plotUniqueHash <-  digest::digest(plotUniqueHash, algo="md5", serialize=F)
+        plotUniqueHash <-  digest::digest(paste0(plotUniqueHash, "_vi_v2"), algo="md5", serialize=F)
 
         tmp_dir <- get_plots_cache_dir()
         cachedFile <- list.files(tmp_dir, full.names = TRUE, pattern = paste0("^", plotUniqueHash, ".*\\.svg$"))
@@ -146,7 +146,7 @@ pandora$handle$plots$variableImportance$renderPlot <- expression(
         # Safe color palette supporting > maxcolors outcome levels
         n_groups <- max(1L, nlevels(data[[outcome_col]]))
         valid_pals <- rownames(RColorBrewer::brewer.pal.info)
-        pal_name <- if (!is.null(settings$colorPalette) && settings$colorPalette %in% valid_pals) settings$colorPalette else "RdPu"
+        pal_name <- if (!is.null(settings$colorPalette) && settings$colorPalette %in% valid_pals) settings$colorPalette else "Set1"
         max_col <- as.integer(RColorBrewer::brewer.pal.info[pal_name, "maxcolors"])
         fill_colors <- if (n_groups <= max_col) {
             RColorBrewer::brewer.pal(max(3L, n_groups), pal_name)[seq_len(n_groups)]
@@ -192,12 +192,16 @@ pandora$handle$plots$variableImportance$renderPlot <- expression(
                             idx <- match(as.character(inputValue), as.character(feat_df$remapped))
                             lbls <- as.character(feat_df$original[idx])
                             lbls[is.na(lbls)] <- as.character(inputValue[is.na(lbls)])
-                            return(lbls)
+                            vapply(lbls, function(s) {
+                                if (is.na(s) || !nzchar(s) || nchar(s) <= 22L) return(s)
+                                spaced <- gsub("_", "_ ", s, fixed = TRUE)
+                                gsub("_ ", "_", paste(strwrap(spaced, width = 22L), collapse = "\n"), fixed = TRUE)
+                            }, character(1), USE.NAMES = FALSE)
                         })) +
                         scale_fill_manual(values = fill_colors) + 
                         theme(
                             text = element_text(size = eff_font),
-                            strip.text = element_text(face = "bold", size = rel(0.95)),
+                            strip.text = element_text(face = "bold", size = rel(0.9), lineheight = 0.96, margin = margin(3, 5, 3, 5, "pt")),
                             legend.position = "bottom",
                             legend.title = element_text(face = "bold"),
                             panel.spacing = unit(0.8, "lines"),
