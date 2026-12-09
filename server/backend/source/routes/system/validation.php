@@ -32,19 +32,38 @@ $app->get('/backend/system/validation/database/{validationTable:.*}/{validationF
 
 	$system = $this->get('PANDORA\System\System');
 
-	$validationTable = urldecode(base64_decode($args['validationTable']));
-	$validationField = urldecode(base64_decode($args['validationField']));
-	$validationValue = urldecode(base64_decode($args['validationValue']));
+	$validationTable = urldecode((string) base64_decode((string) $args['validationTable']));
+	$validationField = urldecode((string) base64_decode((string) $args['validationField']));
+	$validationValue = urldecode((string) base64_decode((string) $args['validationValue']));
 
-	$allowedTables = array('users', 'users_details', 'users_organization', 'organization_details', 'coupon_code');
-	$allowedFields = array('username', 'email', 'invite_code', 'name', 'private', 'coupon_code', 'registration_key');
-
-	if (!in_array($validationTable, $allowedTables)) {
-		$success = false;
+	$security = new \PANDORA\System\AuthSecurityService($this->get('Medoo\Medoo'));
+	$ip = \PANDORA\System\AuthSecurityService::resolveClientIp();
+	$isKeyField = ($validationField === 'registration_key' || $validationField === 'invite_code');
+	$limit = $isKeyField
+		? $security->consumeRateLimit('validation_key_ip', $ip, 10, 300)
+		: $security->consumeRateLimit('validation_ip', $ip, 30, 60);
+	if (empty($limit['allowed'])) {
+		$retryAfter = isset($limit['retry_after']) ? max(1, (int) $limit['retry_after']) : ($isKeyField ? 300 : 60);
+		return $response
+			->withHeader('Retry-After', (string) $retryAfter)
+			->withJson([
+				'success' => false,
+				'code' => 'rate_limited',
+				'retry_after' => $retryAfter,
+				'message' => 'Too many validation requests. Please slow down and try again.'
+			], 429);
 	}
-	
-	if (!in_array($validationField, $allowedFields)) {
-		$success = false;
+
+	// Explicit table -> allowed columns map prevents cross-table probing.
+	$allowedPairs = [
+		'users' => ['username'],
+		'users_details' => ['email', 'registration_key'],
+		'users_organization' => ['invite_code'],
+		'organization_details' => ['name', 'email']
+	];
+
+	if (!isset($allowedPairs[$validationTable]) || !in_array($validationField, $allowedPairs[$validationTable], true)) {
+		return $response->withJson(["success" => false, "message" => false], 400);
 	}
 
 	if ($success !== false) {

@@ -9,6 +9,7 @@
 namespace PANDORA\Users;
 use \Medoo\Medoo;
 use \Monolog\Logger;
+use \PANDORA\System\AuthSecurityService;
 
 class UsersSessions {
 	protected $table_name = "users_sessions";
@@ -60,17 +61,36 @@ class UsersSessions {
 	 * @return [array|false]
 	 */
 	public function getUserIdBySessionId($sessionId) {
+		AuthSecurityService::ensureSchema($this->database->pdo);
+
 		$stmt = $this->database->pdo->prepare("
-			SELECT us.uid, COALESCE(u.email_status, 0) AS email_status
+			SELECT us.id, us.uid, COALESCE(u.email_status, 0) AS email_status,
+			       (us.last_seen IS NULL OR us.last_seen < DATE_SUB(NOW(), INTERVAL 5 MINUTE)) AS should_refresh
 			FROM users_sessions us
 			INNER JOIN users u ON us.uid = u.id
 			WHERE us.session = :sess
+			  AND COALESCE(u.email_status, 0) >= 0
+			  AND (us.expires_at IS NULL OR us.expires_at > NOW())
 			LIMIT 1
 		");
 		$stmt->execute([':sess' => (string) $sessionId]);
 		$row = $stmt->fetch(\PDO::FETCH_ASSOC);
 		if (!is_array($row) || (int) $row['email_status'] < 0) {
 			return false;
+		}
+
+		if ((int) $row['should_refresh'] === 1) {
+			try {
+				$upd = $this->database->pdo->prepare("
+					UPDATE users_sessions
+					SET last_seen = NOW(),
+					    expires_at = LEAST(DATE_ADD(COALESCE(created, NOW()), INTERVAL 30 DAY), DATE_ADD(NOW(), INTERVAL 14 DAY))
+					WHERE id = :id
+				");
+				$upd->execute([':id' => (int) $row['id']]);
+			} catch (\Throwable $e) {
+				error_log('UsersSessions::getUserIdBySessionId refresh warning: ' . $e->getMessage());
+			}
 		}
 
 		return ['uid' => (int) $row['uid']];
@@ -81,27 +101,47 @@ class UsersSessions {
 	 * @param [int] $userId ID of the user
 	 */
 	public function setSessionId($userId) {
-		$random_number = intval("0" . rand(1, 9) . rand(0, 9) . rand(0, 9) . rand(0, 9) . rand(0, 9));
-		$timestamp = microtime(true);
+		AuthSecurityService::ensureSchema($this->database->pdo);
 
-		$sessionHash = hash('sha256', $random_number . $timestamp . bin2hex(random_bytes(8)));
-
-		$remoteIp = '127.0.0.1';
-		if (!empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
-			$remoteIp = trim(explode(',', (string) $_SERVER['HTTP_CF_CONNECTING_IP'])[0]);
-		} elseif (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
-			$remoteIp = trim(explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR'])[0]);
-		} elseif (!empty($_SERVER['REMOTE_ADDR'])) {
-			$remoteIp = trim((string) $_SERVER['REMOTE_ADDR']);
-		}
-		$remoteIp = substr($remoteIp, 0, 45);
+		$sessionHash = bin2hex(random_bytes(32));
+		$remoteIp = substr(AuthSecurityService::resolveClientIp(), 0, 45);
+		$uid = (int) $userId;
 
 		$this->database->insert("users_sessions", [
-			"uid" => $userId,
+			"uid" => $uid,
 			"session" => $sessionHash,
 			"remote_ip" => $remoteIp !== '' ? $remoteIp : "127.0.0.1",
 			"created" => Medoo::raw("NOW()"),
+			"last_seen" => Medoo::raw("NOW()"),
+			"expires_at" => Medoo::raw("DATE_ADD(NOW(), INTERVAL 14 DAY)"),
 		]);
+
+		try {
+			$delExpired = $this->database->pdo->prepare("
+				DELETE FROM users_sessions
+				WHERE uid = :uid
+				  AND expires_at IS NOT NULL
+				  AND expires_at <= NOW()
+			");
+			$delExpired->execute([':uid' => $uid]);
+
+			$delOld = $this->database->pdo->prepare("
+				DELETE FROM users_sessions
+				WHERE uid = :uid1
+				  AND id NOT IN (
+				      SELECT id FROM (
+				          SELECT id
+				          FROM users_sessions
+				          WHERE uid = :uid2
+				          ORDER BY created DESC, id DESC
+				          LIMIT 10
+				      ) AS keep_sessions
+				  )
+			");
+			$delOld->execute([':uid1' => $uid, ':uid2' => $uid]);
+		} catch (\Throwable $e) {
+			error_log('UsersSessions::setSessionId cleanup warning: ' . $e->getMessage());
+		}
 
 		return ($sessionHash);
 	}

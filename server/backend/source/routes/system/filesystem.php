@@ -87,6 +87,7 @@ $app->post('/backend/system/filesystem/upload', function (Request $request, Resp
 	$uploadStart = microtime(true);
 	$success = false;
 	$message = array();
+	$uploadDiagnostics = null;
 
 	$FileSystem = $this->get('PANDORA\System\FileSystem');
 	$UsersFiles = $this->get('PANDORA\Users\UsersFiles');
@@ -251,7 +252,25 @@ $app->post('/backend/system/filesystem/upload', function (Request $request, Resp
         } else {
             $success = false;
             $message = is_array($details) ? $details["message"] : ["file_processing_error"];
-            if (isset($uploaded_path) && is_string($uploaded_path) && file_exists($uploaded_path)) {
+            if (isset($uploaded_path) && is_string($uploaded_path) && is_file($uploaded_path)) {
+                $rejExt = strtolower((string) pathinfo(isset($filename) ? (string) $filename : $uploaded_path, PATHINFO_EXTENSION));
+                if (in_array($rejExt, ['csv', 'tsv', 'txt'], true)) {
+                    try {
+                        $doctor = new \PANDORA\System\CsvDoctorService();
+                        $fullDiag = $doctor->inspectFile($uploaded_path);
+                        $uploadDiagnostics = [
+                            'summary_text' => $fullDiag['summary_text'],
+                            'detected_delimiter' => $fullDiag['detected_delimiter'],
+                            'detected_skip_rows' => $fullDiag['detected_skip_rows'],
+                            'encoding' => $fullDiag['encoding'],
+                            'cols_total' => $fullDiag['cols_total'],
+                            'rows_total' => $fullDiag['rows_total'],
+                            'blocking' => $fullDiag['blocking'],
+                        ];
+                    } catch (\Throwable $e) {
+                        $this->get('Monolog\Logger')->debug("PANDORA '/backend/system/filesystem/upload' CsvDoctorService inspect failed: " . $e->getMessage());
+                    }
+                }
                 @unlink($uploaded_path);
             }
             $this->get('Monolog\Logger')->warning("PANDORA '/backend/system/filesystem/upload' File header validation failed. Details: " . json_encode($message));
@@ -268,7 +287,11 @@ $app->post('/backend/system/filesystem/upload', function (Request $request, Resp
     }
 
 
-	return $response->withJson(["success" => $success, "message" => $message]);
+	$uploadResponse = ["success" => $success, "message" => $message];
+	if ($uploadDiagnostics !== null) {
+		$uploadResponse["diagnostics"] = $uploadDiagnostics;
+	}
+	return $response->withJson($uploadResponse);
 
 });
 
@@ -1114,4 +1137,341 @@ $app->get('/backend/system/filesystem/file-details/{selectedFiles:.*}', function
 	}
 
 	return $response->withJson(["success" => $success, "message" => $message]);
+});
+
+/**
+ * Inspect an already-uploaded tabular Workspace file via streaming CsvDoctorService.
+ */
+$app->post('/backend/system/filesystem/inspect-file', function (Request $request, Response $response, array $args) {
+    $FileSystem = $this->get('PANDORA\System\FileSystem');
+    $UsersFiles = $this->get('PANDORA\Users\UsersFiles');
+    /** @var \PANDORA\System\AdminService $AdminService */
+    $AdminService = $this->get('PANDORA\System\AdminService');
+
+    $userDetails = $request->getAttribute('user');
+    $callerUid = is_array($userDetails) ? (int) ($userDetails['user_id'] ?? 0) : 0;
+    if ($callerUid <= 0) {
+        return $response->withJson(['success' => false, 'message' => 'Authentication required.'], 401);
+    }
+
+    $body = $request->getParsedBody();
+    if (!is_array($body)) {
+        $decoded = json_decode((string) $request->getBody(), true);
+        $body = is_array($decoded) ? $decoded : [];
+    }
+
+    $fileId = isset($body['fileId']) ? (int) $body['fileId'] : 0;
+    if ($fileId <= 0) {
+        return $response->withJson(['success' => false, 'message' => 'File ID is missing.'], 400);
+    }
+
+    $ownerRow = $UsersFiles->getFileDetails($fileId, ['uid'], false);
+    $isAdmin = $AdminService->isGlobalAdmin($callerUid);
+    if (!$isAdmin && (!is_array($ownerRow) || !isset($ownerRow['uid']) || !$UsersFiles->isOwner($callerUid, $fileId))) {
+        return $response->withJson(['success' => false, 'message' => 'Access denied for requested file.'], 403);
+    }
+
+    $fileRecord = $UsersFiles->getFileDetails($fileId, ['uid', 'file_path', 'display_filename', 'extension', 'size', 'details'], false);
+    if (!is_array($fileRecord) || !isset($fileRecord['file_path'])) {
+        return $response->withJson(['success' => false, 'message' => 'File details not found.'], 404);
+    }
+
+    $extRaw = (string) ($fileRecord['extension'] ?? '');
+    $extNorm = strtolower(ltrim($extRaw, '.'));
+    if (!in_array($extNorm, ['csv', 'tsv', 'txt'], true)) {
+        return $response->withJson(['success' => false, 'message' => 'Only CSV, TSV, and TXT files can be inspected.'], 400);
+    }
+
+    $filePath = $FileSystem->downloadFile($fileRecord['file_path']);
+    if (!$filePath || !is_string($filePath) || !is_file($filePath)) {
+        return $response->withJson(['success' => false, 'message' => 'Failed to download file.'], 500);
+    }
+
+    $options = (isset($body['options']) && is_array($body['options'])) ? $body['options'] : [];
+    unset($options['header_override']);
+
+    if (
+        isset($fileRecord['details']['header']['formatted'])
+        && is_array($fileRecord['details']['header']['formatted'])
+        && count($fileRecord['details']['header']['formatted']) > 0
+    ) {
+        $formattedCols = array_values($fileRecord['details']['header']['formatted']);
+        usort($formattedCols, function ($a, $b) {
+            $posA = isset($a['position']) ? (int) $a['position'] : 0;
+            $posB = isset($b['position']) ? (int) $b['position'] : 0;
+            return $posA <=> $posB;
+        });
+        $headerOverride = [];
+        foreach ($formattedCols as $colMeta) {
+            $headerOverride[] = isset($colMeta['original']) ? (string) $colMeta['original'] : '';
+        }
+        $options['header_override'] = $headerOverride;
+    }
+
+    $ownerUid = isset($fileRecord['uid']) ? (int) $fileRecord['uid'] : $callerUid;
+    $origDir = trim(str_replace('\\', '/', (string) pathinfo((string) $fileRecord['file_path'], PATHINFO_DIRNAME)), '/');
+    $ownerPrefix = 'users/' . $ownerUid . '/';
+    if (strpos($origDir, $ownerPrefix) === 0) {
+        $directory = substr($origDir, strlen($ownerPrefix));
+    } elseif (preg_match('#^(?:users/)?\d+/(.+)$#', $origDir, $dm) === 1) {
+        $directory = $dm[1];
+    } else {
+        $directory = 'uploads';
+    }
+    $directory = trim($directory, '/');
+    if ($directory === '' || strpos($directory, '..') !== false) {
+        $directory = 'uploads';
+    }
+
+    try {
+        $doctor = new \PANDORA\System\CsvDoctorService();
+        $diagnostics = $doctor->inspectFile($filePath, $options);
+        $sample = isset($diagnostics['sample']) ? $diagnostics['sample'] : ['headers' => [], 'rows' => []];
+        unset($diagnostics['sample']);
+    } catch (\RuntimeException $e) {
+        return $response->withJson(['success' => false, 'message' => $e->getMessage()], 400);
+    } catch (\Throwable $e) {
+        $this->get('Monolog\Logger')->error("PANDORA '/backend/system/filesystem/inspect-file' failed: " . $e->getMessage());
+        return $response->withJson(['success' => false, 'message' => 'Failed to inspect file.'], 500);
+    }
+
+    $displayName = (string) ($fileRecord['display_filename'] ?? '') . $extRaw;
+    $fileSize = isset($fileRecord['size']) ? (int) $fileRecord['size'] : (int) @filesize($filePath);
+
+    return $response->withJson([
+        'success' => true,
+        'filename' => $displayName,
+        'filesize' => $fileSize,
+        'directory' => $directory,
+        'diagnostics' => $diagnostics,
+        'sample' => $sample,
+    ], 200);
+});
+
+/**
+ * Clean an already-uploaded tabular Workspace file non-destructively into a new CSV asset.
+ */
+$app->post('/backend/system/filesystem/clean-file', function (Request $request, Response $response, array $args) {
+    $cleanStart = microtime(true);
+    $FileSystem = $this->get('PANDORA\System\FileSystem');
+    $UsersFiles = $this->get('PANDORA\Users\UsersFiles');
+    $Helpers = $this->get('PANDORA\Helpers\Helpers');
+    /** @var \PANDORA\System\AdminService $AdminService */
+    $AdminService = $this->get('PANDORA\System\AdminService');
+    /** @var \PANDORA\System\UserActivityLogger $UserActivityLogger */
+    $UserActivityLogger = $this->get('PANDORA\System\UserActivityLogger');
+
+    $userDetails = $request->getAttribute('user');
+    $callerUid = is_array($userDetails) ? (int) ($userDetails['user_id'] ?? 0) : 0;
+    if ($callerUid <= 0) {
+        return $response->withJson(['success' => false, 'message' => 'Authentication required.'], 401);
+    }
+
+    $body = $request->getParsedBody();
+    if (!is_array($body)) {
+        $decoded = json_decode((string) $request->getBody(), true);
+        $body = is_array($decoded) ? $decoded : [];
+    }
+
+    $fileId = isset($body['fileId']) ? (int) $body['fileId'] : 0;
+    if ($fileId <= 0) {
+        return $response->withJson(['success' => false, 'message' => 'File ID is missing.'], 400);
+    }
+
+    $ownerRow = $UsersFiles->getFileDetails($fileId, ['uid'], false);
+    $isAdmin = $AdminService->isGlobalAdmin($callerUid);
+    if (!$isAdmin && (!is_array($ownerRow) || !isset($ownerRow['uid']) || !$UsersFiles->isOwner($callerUid, $fileId))) {
+        return $response->withJson(['success' => false, 'message' => 'Access denied for requested file.'], 403);
+    }
+
+    $fileRecord = $UsersFiles->getFileDetails($fileId, ['uid', 'file_path', 'display_filename', 'extension', 'size', 'details'], false);
+    if (!is_array($fileRecord) || !isset($fileRecord['file_path'])) {
+        return $response->withJson(['success' => false, 'message' => 'File details not found.'], 404);
+    }
+
+    $extRaw = (string) ($fileRecord['extension'] ?? '');
+    $extNorm = strtolower(ltrim($extRaw, '.'));
+    if (!in_array($extNorm, ['csv', 'tsv', 'txt'], true)) {
+        return $response->withJson(['success' => false, 'message' => 'Only CSV, TSV, and TXT files can be cleaned.'], 400);
+    }
+
+    $filePath = $FileSystem->downloadFile($fileRecord['file_path']);
+    if (!$filePath || !is_string($filePath) || !is_file($filePath)) {
+        return $response->withJson(['success' => false, 'message' => 'Failed to download file.'], 500);
+    }
+
+    $options = (isset($body['options']) && is_array($body['options'])) ? $body['options'] : [];
+    unset($options['header_override']);
+
+    if (
+        isset($fileRecord['details']['header']['formatted'])
+        && is_array($fileRecord['details']['header']['formatted'])
+        && count($fileRecord['details']['header']['formatted']) > 0
+    ) {
+        $formattedCols = array_values($fileRecord['details']['header']['formatted']);
+        usort($formattedCols, function ($a, $b) {
+            $posA = isset($a['position']) ? (int) $a['position'] : 0;
+            $posB = isset($b['position']) ? (int) $b['position'] : 0;
+            return $posA <=> $posB;
+        });
+        $headerOverride = [];
+        foreach ($formattedCols as $colMeta) {
+            $headerOverride[] = isset($colMeta['original']) ? (string) $colMeta['original'] : '';
+        }
+        $options['header_override'] = $headerOverride;
+    }
+
+    $ownerUid = isset($fileRecord['uid']) ? (int) $fileRecord['uid'] : $callerUid;
+    $targetUid = $callerUid;
+    $origDir = trim(str_replace('\\', '/', (string) pathinfo((string) $fileRecord['file_path'], PATHINFO_DIRNAME)), '/');
+    $ownerPrefix = 'users/' . $ownerUid . '/';
+    if (strpos($origDir, $ownerPrefix) === 0) {
+        $targetDir = substr($origDir, strlen($ownerPrefix));
+    } elseif (preg_match('#^(?:users/)?\d+/(.+)$#', $origDir, $dm) === 1) {
+        $targetDir = $dm[1];
+    } else {
+        $targetDir = 'uploads';
+    }
+    $targetDir = trim($targetDir, '/');
+    if ($targetDir === '' || strpos($targetDir, '..') !== false || $targetUid !== $ownerUid) {
+        $targetDir = 'uploads';
+    }
+
+    $origStem = (string) ($fileRecord['display_filename'] ?? 'dataset');
+    $defaultStem = $origStem . '_cleaned';
+    $rawOut = (isset($body['output_filename']) && is_string($body['output_filename'])) ? trim($body['output_filename']) : '';
+    $candidate = ($rawOut !== '') ? $rawOut : $defaultStem;
+    $candidate = basename(str_replace('\\', '/', $candidate));
+    $candidate = (string) preg_replace('/[\x00-\x1F\x7F\/\\\\:*?"<>|]+/', '_', $candidate);
+    $candidate = (string) preg_replace('/(?:\.tar\.gz|\.(?:csv|tsv|txt|xlsx|xls))$/i', '', $candidate);
+    $candidate = trim($candidate, " .");
+    if ($candidate === '' || $candidate === '.' || $candidate === '..') {
+        $fallback = (string) preg_replace('/[\x00-\x1F\x7F\/\\\\:*?"<>|]+/', '_', $defaultStem);
+        $fallback = trim($fallback, " .");
+        $candidate = ($fallback !== '' && $fallback !== '.' && $fallback !== '..') ? $fallback : 'dataset_cleaned';
+    }
+    if (strlen($candidate) > 180) {
+        $candidate = substr($candidate, 0, 180);
+    }
+    if (substr($candidate, 0, 10) === 'genSysFile') {
+        $candidate = 'cleaned_' . $candidate;
+    }
+
+    $targetPrefix = 'users/' . $targetUid . '/' . $targetDir;
+    $existingFiles = $UsersFiles->getAllFilesByUserID($targetUid, $targetDir, false, 'DESC', 'id', false);
+    $existingNames = [];
+    if (is_array($existingFiles)) {
+        foreach ($existingFiles as $ef) {
+            if (isset($ef['file_path']) && pathinfo((string) $ef['file_path'], PATHINFO_DIRNAME) === $targetPrefix) {
+                if (strtolower((string) ($ef['extension'] ?? '')) === '.csv') {
+                    $existingNames[strtolower((string) ($ef['display_filename'] ?? ''))] = true;
+                }
+            }
+        }
+    }
+    $finalStem = $candidate;
+    if (isset($existingNames[strtolower($finalStem)])) {
+        $suffix = 2;
+        while ($suffix <= 99 && isset($existingNames[strtolower($candidate . '_' . $suffix)])) {
+            $suffix++;
+        }
+        $finalStem = $candidate . '_' . $suffix;
+    }
+
+    $tmpDir = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'pandora_doctor_' . bin2hex(random_bytes(8));
+    if (!@mkdir($tmpDir, 0700, true) && !is_dir($tmpDir)) {
+        return $response->withJson(['success' => false, 'message' => 'Failed to create temporary working directory.'], 500);
+    }
+    $cleanTmpPath = $tmpDir . DIRECTORY_SEPARATOR . $finalStem . '.csv';
+
+    try {
+        $doctor = new \PANDORA\System\CsvDoctorService();
+        $summary = $doctor->cleanFile($filePath, $cleanTmpPath, $options);
+
+        $postDiag = $doctor->inspectFile($cleanTmpPath);
+        unset($postDiag['sample']);
+
+        $valDetails = $Helpers->validateCSVFileHeader($cleanTmpPath);
+        if (!is_array($valDetails) || count($valDetails['message']) > 0) {
+            $errCodes = is_array($valDetails) ? $valDetails['message'] : ['file_processing_error'];
+            return $response->withJson([
+                'success' => false,
+                'message' => 'Cleaned file failed CSV header validation (' . implode(', ', (array) $errCodes) . ').',
+                'diagnostics' => $postDiag,
+            ], 400);
+        }
+
+        $renamedPath = $Helpers->renamePathToHash($valDetails);
+        if ($renamedPath === false) {
+            return $response->withJson(['success' => false, 'message' => 'Failed to stage cleaned CSV file.'], 500);
+        }
+
+        $gzippedPath = $Helpers->compressPath($renamedPath);
+        if (!is_string($gzippedPath) || !is_file($gzippedPath)) {
+            return $response->withJson(['success' => false, 'message' => 'Failed to compress cleaned CSV file.'], 500);
+        }
+
+        $remotePath = $FileSystem->uploadFile($targetUid, $gzippedPath, $targetDir);
+        $newFileId = $UsersFiles->insertFileToDatabase($targetUid, $valDetails, $remotePath);
+        if (!$newFileId) {
+            return $response->withJson(['success' => false, 'message' => 'Failed to register cleaned file in database.'], 500);
+        }
+
+        $newFileDetails = $UsersFiles->getFileDetails($newFileId, ['id', 'size', 'display_filename', 'extension', 'mime_type', 'item_type'], false);
+        if (!is_array($newFileDetails)) {
+            return $response->withJson(['success' => false, 'message' => 'Failed to retrieve cleaned file details.'], 500);
+        }
+
+        $dispName = $newFileDetails['display_filename'] . $newFileDetails['extension'];
+        $UserActivityLogger->log(
+            (int) $targetUid,
+            'api-backend',
+            'SUCCESS',
+            sprintf(
+                'Cleaned dataset "%s" (#%d) — %d rows x %d columns',
+                $dispName,
+                (int) $newFileDetails['id'],
+                (int) $summary['rows_out'],
+                (int) $summary['cols_out']
+            ),
+            $dispName,
+            (int) round((microtime(true) - $cleanStart) * 1000),
+            'workspace.file.cleaned'
+        );
+
+        return $response->withJson([
+            'success' => true,
+            'file' => [
+                'id' => $newFileDetails['id'],
+                'size' => $newFileDetails['size'],
+                'display_filename' => $newFileDetails['display_filename'],
+                'extension' => $newFileDetails['extension'],
+                'mime_type' => $newFileDetails['mime_type'],
+                'item_type' => $newFileDetails['item_type'],
+            ],
+            'summary' => $summary,
+            'diagnostics' => $postDiag,
+        ], 200);
+    } catch (\RuntimeException $e) {
+        return $response->withJson(['success' => false, 'message' => $e->getMessage()], 400);
+    } catch (\Throwable $e) {
+        $this->get('Monolog\Logger')->error("PANDORA '/backend/system/filesystem/clean-file' failed: " . $e->getMessage());
+        return $response->withJson(['success' => false, 'message' => 'Failed to clean dataset file.'], 500);
+    } finally {
+        if (is_dir($tmpDir)) {
+            $entries = @scandir($tmpDir);
+            if (is_array($entries)) {
+                foreach ($entries as $entry) {
+                    if ($entry === '.' || $entry === '..') {
+                        continue;
+                    }
+                    $p = $tmpDir . DIRECTORY_SEPARATOR . $entry;
+                    if (is_file($p) || is_link($p)) {
+                        @unlink($p);
+                    }
+                }
+            }
+            @rmdir($tmpDir);
+        }
+    }
 });

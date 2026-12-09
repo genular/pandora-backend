@@ -1,0 +1,800 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-09T07:34:35Z",
+  "count": 24,
+  "datasets": [
+    {
+      "slug": "cmipb_cytof_discovery",
+      "title": "CMI-PB Tdap Pertussis Booster - PBMC CyTOF Frequencies (2020-21 Discovery)",
+      "category": "cytof_flow",
+      "technique": "Mass Cytometry (CyTOF)",
+      "ml_tasks": [
+        "Classification",
+        "Regression"
+      ],
+      "recommended_targets": [
+        "infancy_vac",
+        "d14_anti_PT_IgG_log2"
+      ],
+      "recommended_transforms": [
+        "clr",
+        "asinh5"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": "cmipb_cytof_external",
+      "paired_cohort_label": "CMI-PB Tdap PBMC CyTOF (2022-23 External Test)",
+      "format": "Mass Cytometry (CyTOF) · clr / asinh5",
+      "description": "Baseline (Day 0) pre-vaccination PBMC immune subset frequencies (% live cells) from the La Jolla Institute CMI-PB Pertussis Booster 2020 and 2021 cohorts. Predict childhood vaccine priming (infancy_vac: aP vs wP) or Day 14 anti-pertussis toxin IgG titer (d14_anti_PT_IgG_log2), then externally validate on the matched 2022-23 CMI-PB test cohort.",
+      "source": "CMI-PB Open REST API v5 (cmi-pb.org)",
+      "references": "Shinde P. et al. / da Silva Antunes R. et al., CMI-PB Consortium, Nature Communications (2024)",
+      "doi": "10.1038/s41467-024-54082-0",
+      "license": "CC BY 4.0",
+      "rows": 53,
+      "columns": 52,
+      "sparsity": 20.28,
+      "hash": "6e4a45b4923eb991fd6dc18d19a731a5",
+      "archive_bytes": 5798,
+      "example": "subject_id,infancy_vac,d14_anti_PT_IgG_log2,d14_anti_PT_IgG_FC_log2,biological_sex,age_at_boost_years,cohort_year,ASCs_Plasmablasts,Activated_B_cells_ABCs,Activated_granulocytes\n4,wP,2.5225,1.4893,Male,28.7,2020_dataset,0.61,,\n6,wP,3.1467,5.3756,Female,28.8,2020_dataset,0.75,,\n11,wP,4.4977,3.2185,Female,30.7,2020_dataset,0.58,,\n15,wP,2.4534,4.1795,Male,27.6,2020_dataset,0.55,,\n17,wP,3.2025,-0.1152,Female,36.7,2020_dataset,,,"
+    },
+    {
+      "slug": "cmipb_cytof_external",
+      "title": "CMI-PB Tdap Pertussis Booster - PBMC CyTOF Frequencies (2022-23 External Test)",
+      "category": "cytof_flow",
+      "technique": "Mass Cytometry (CyTOF)",
+      "ml_tasks": [
+        "External Test",
+        "Classification",
+        "Regression"
+      ],
+      "recommended_targets": [
+        "infancy_vac",
+        "d14_anti_PT_IgG_log2"
+      ],
+      "recommended_transforms": [
+        "clr",
+        "asinh5"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": "cmipb_cytof_discovery",
+      "paired_cohort_label": "CMI-PB Tdap PBMC CyTOF (2020-21 Discovery)",
+      "format": "Mass Cytometry (CyTOF) · External Validation · clr",
+      "description": "Independent temporal external validation cohort (2022 and 2023 CMI-PB booster challenges) aligned to the exact same baseline PBMC CyTOF subset columns as the 2020-21 Discovery cohort. Train on Discovery (2020-21) and evaluate prospective cross-year generalization in Exploration -> External Validation.",
+      "source": "CMI-PB Open REST API v5 (cmi-pb.org)",
+      "references": "Shinde P. et al. / da Silva Antunes R. et al., CMI-PB Consortium, Nature Communications (2024)",
+      "doi": "10.1038/s41467-024-54082-0",
+      "license": "CC BY 4.0",
+      "rows": 69,
+      "columns": 52,
+      "sparsity": 6.27,
+      "hash": "6692f402f1781da0a874a3bd836e4b01",
+      "archive_bytes": 8830,
+      "example": "subject_id,infancy_vac,d14_anti_PT_IgG_log2,d14_anti_PT_IgG_FC_log2,biological_sex,age_at_boost_years,cohort_year,ASCs_Plasmablasts,Activated_B_cells_ABCs,Activated_granulocytes\n97,wP,-0.1209,-0.2058,Male,35.9,2022_dataset,,0.13,0.017\n98,wP,0.5269,0.1374,Female,28.7,2022_dataset,,0.029,0.037\n99,aP,0.9011,0.6426,Female,22.7,2022_dataset,,0.18,0.072\n100,aP,0.6833,0.7306,Female,20.8,2022_dataset,,0.37,0.023\n101,aP,0.8454,0.1215,Male,18.8,2022_dataset,,0.14,0.0076"
+    },
+    {
+      "slug": "bodenmiller_bcrxl_cytof",
+      "title": "Bodenmiller Human PBMC BCR-XL Single-Cell Phospho-CyTOF",
+      "category": "cytof_flow",
+      "technique": "Single-Cell Phospho-CyTOF",
+      "ml_tasks": [
+        "Classification",
+        "Unsupervised"
+      ],
+      "recommended_targets": [
+        "stimulation",
+        "cell_type"
+      ],
+      "recommended_transforms": [
+        "asinh5"
+      ],
+      "group_column": "patient_id",
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "Single-Cell Phospho-CyTOF · asinh5",
+      "description": "Stratified subsample of 1,000 primary human PBMCs across 8 immune cell lineages (8 healthy donors, unstimulated Reference vs B-cell receptor/FcR cross-linked BCR_XL) with raw metal-isotope intensities for 24 surface lineage and intracellular phospho-signaling markers (pNFkB, pBtk, pPlcg2, pErk, pS6, pStat1/3/5). Apply PANDORA's native asinh5 transform for stimulation classification or UMAP/t-SNE + Louvain clustering.",
+      "source": "Bioconductor HDCytoData / ExperimentHub EH2254",
+      "references": "Bodenmiller B. et al., Nature Biotechnology 30, 858-867 (2012)",
+      "doi": "10.1038/nbt.2317",
+      "license": "Open Access (MIT / Bioconductor)",
+      "rows": 1000,
+      "columns": 27,
+      "sparsity": 0.0,
+      "hash": "d6cc7968e3ced89bec5992e1a0b65cea",
+      "archive_bytes": 82315,
+      "example": "stimulation,cell_type,patient_id,CD3,CD45,pNFkB,pp38,CD4,CD20,CD33\nBCR_XL,CD4 T-cells,patient1,135.1062,624.6824,33.7912,-0.7199,353.7235,-0.676,-0.9094\nBCR_XL,CD8 T-cells,patient1,59.1041,294.0221,-0.5321,-0.1358,-0.8848,-0.5232,3.5462\nBCR_XL,surface-,patient1,25.557,8.9782,-0.8197,0.7722,-0.0581,-0.6589,-0.2906\nBCR_XL,monocytes,patient1,15.9419,491.4951,83.8175,43.8577,-0.7929,-0.8377,93.7041\nBCR_XL,NK cells,patient1,0.0226,280.4299,-0.0493,-0.7178,-1.4573,-0.928,-0.9498"
+    },
+    {
+      "slug": "krieg_antipd1_cytof",
+      "title": "Krieg Melanoma Anti-PD-1 Baseline PBMC CyTOF (Small-n Benchmark)",
+      "category": "cytof_flow",
+      "technique": "Mass Cytometry (CyTOF)",
+      "ml_tasks": [
+        "Classification"
+      ],
+      "recommended_targets": [
+        "immunotherapy_response"
+      ],
+      "recommended_transforms": [
+        "asinh5"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "Mass Cytometry (CyTOF) · asinh5",
+      "description": "Pre-treatment peripheral blood CyTOF profiles aggregated per patient across 20 stage IV melanoma patients prior to anti-PD-1 checkpoint blockade (11 Responders R vs 9 Non-Responders NR across 2 acquisition batches; raw median and 75th-percentile intensities for lineage/myeloid markers). Ideal showcase for PANDORA's small-n Combrisson-Jerbi chance baseline and permutation significance test.",
+      "source": "Bioconductor HDCytoData / ExperimentHub EH2252",
+      "references": "Krieg C. et al., Nature Medicine 24, 144-153 (2018)",
+      "doi": "10.1038/nm.4466",
+      "license": "Open Access (Bioconductor)",
+      "rows": 20,
+      "columns": 52,
+      "sparsity": 0.0,
+      "hash": "674a2f38cb89feab813fe82f5bf0e8aa",
+      "archive_bytes": 3801,
+      "example": "sample_id,immunotherapy_response,batch_id,cell_count,CD19_median,CD64_median,CD303_median,CD34_median,CD141_median,CD61_median\nNR1,NR,batch23,3434,0.0,6.5083,0.0,2.3547,2.5263,44.6577\nNR2,NR,batch23,4635,0.0,5.2669,0.0,1.9034,2.1153,36.6097\nNR3,NR,batch23,4846,0.2646,11.2935,0.7549,4.4282,3.7098,82.8788\nNR4,NR,batch23,4362,0.0,3.0105,0.0,1.1485,0.9645,27.5953\nNR5,NR,batch23,4159,0.0,4.5716,0.0,1.768,1.583,34.5735"
+    },
+    {
+      "slug": "yale_impact_flow",
+      "title": "Yale IMPACT COVID-19 Longitudinal PBMC Flow Cytometry",
+      "category": "cytof_flow",
+      "technique": "Flow Cytometry (FACS)",
+      "ml_tasks": [
+        "Classification",
+        "Regression"
+      ],
+      "recommended_targets": [
+        "icu_binary",
+        "severity_group",
+        "clinical_score"
+      ],
+      "recommended_transforms": [
+        "clr",
+        "asinh150"
+      ],
+      "group_column": "patient_id",
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "Flow Cytometry (FACS) · clr / asinh150",
+      "description": "Longitudinal multiparameter flow cytometry immune profiling from the Yale IMPACT COVID-19 cohort covering 63 innate and adaptive PBMC subset frequencies and absolute counts across healthcare worker controls, moderate (non-ICU), and severe (ICU) patients. Set groupColumn to patient_id during ML training to prevent repeated-measure donor leakage across splits.",
+      "source": "Nature Supplementary Table (41586_2020_2588_MOESM3_ESM.xlsx)",
+      "references": "Lucas C. et al., Nature 584, 463-469 (2020)",
+      "doi": "10.1038/s41586-020-2588-y",
+      "license": "CC BY 4.0",
+      "rows": 223,
+      "columns": 72,
+      "sparsity": 9.06,
+      "hash": "c08b1c58fb9eb49aca29b99110b62ece",
+      "archive_bytes": 37711,
+      "example": "patient_id,sample_id,severity_group,icu_binary,clinical_score,days_from_onset,age,sex,bmi,B_cells_of_Live_cells\nHCW001,HCW001,HCW_Control,,0.0,,23.0,Male,19.11,4.2\nHCW002,HCW002,HCW_Control,,0.0,,38.0,Female,36.49,4.6\nHCW006,HCW006,HCW_Control,,0.0,,44.0,Female,30.93,6.57\nHCW008,HCW008,HCW_Control,,0.0,,42.0,Female,35.43,4.12\nHCW010,HCW010,HCW_Control,,0.0,,25.0,Female,24.8,4.41"
+    },
+    {
+      "slug": "duggal_cyclists_flow",
+      "title": "Duggal Master Cyclists Immunosenescence Flow Cytometry (SIMON Demo)",
+      "category": "cytof_flow",
+      "technique": "Flow Cytometry (FACS)",
+      "ml_tasks": [
+        "Classification"
+      ],
+      "recommended_targets": [
+        "outcome"
+      ],
+      "recommended_transforms": [
+        "center",
+        "scale"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "Flow Cytometry (FACS) · Official SIMON Demo",
+      "description": "Classic PANDORA/SIMON benchmark comparing peripheral blood T, B, Treg, and NK cell immunosenescence subsets measured by flow cytometry in older adult master cyclists vs inactive older and younger controls. Fast, clean entry-level classification dataset.",
+      "source": "PANDORA Repository (Duggal et al., Aging Cell 2018)",
+      "references": "Duggal N.A. et al., Aging Cell 17, e12750 (2018); Tomic A. et al., J. Immunol. 207 (2021)",
+      "doi": "10.1111/acel.12750",
+      "license": "CC BY 4.0",
+      "rows": 195,
+      "columns": 32,
+      "sparsity": 8.04,
+      "hash": "31bab40bbec91f40350acf5031267e5c",
+      "archive_bytes": 13491,
+      "example": "outcome,cd3_count,cd4_count,cd8_count,cd4_naive,cd4_cm,cd4_em,cd4_emra,total_memory_cd4,cd8_naive\ncyclists,68.97,59.66,35.66,30.32,0.39,5.65,63.64,69.68,26.33\ncyclists,66.6,72.33,24.74,70.92,0.16,4.59,24.33,29.08,58.39\ncyclists,59.78,47.03,42.56,62.33,0.33,5.09,30.09,35.51,40.98\ncyclists,71.63,62.22,34.46,75.58,0.25,2.49,21.68,24.42,20.05\ncyclists,52.03,72.64,23.58,60.26,0.42,3.18,36.14,39.74,42.41"
+    },
+    {
+      "slug": "filbin_mgh_olink",
+      "title": "MGH COVID-19 Emergency Dept Olink Explore Plasma Proteome",
+      "category": "proteomics",
+      "technique": "Targeted Proteomics (Olink PEA)",
+      "ml_tasks": [
+        "Classification"
+      ],
+      "recommended_targets": [
+        "covid_status",
+        "severe_28d"
+      ],
+      "recommended_transforms": [
+        "center",
+        "scale",
+        "BTM/HGNC"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "Targeted Proteomics (Olink PEA) · log2 NPX",
+      "description": "Day 0 emergency department baseline plasma proteomics (Olink Explore 1,463-plex PEA, top 250 highest-variance assays mapped to authentic HGNC gene symbols; values already on log2 NPX scale) from 380+ acutely ill ED patients presenting with suspected COVID-19. Benchmark binary classification of SARS-CoV-2 positivity (covid_status) or 28-day death/intubation (severe_28d) with ROC/PR DeLong comparison and Cutoff Explorer.",
+      "source": "Mendeley Data (doi:10.17632/nf853r8xsj.2)",
+      "references": "Filbin M.R. et al., Cell Reports Medicine 2, 100287 (2021)",
+      "doi": "10.1016/j.xcrm.2021.100287",
+      "license": "CC BY 4.0",
+      "rows": 383,
+      "columns": 263,
+      "sparsity": 0.01,
+      "hash": "f7424f30fbd1d95fea56f93ebc651c2c",
+      "archive_bytes": 272374,
+      "example": "subject_id,covid_status,severe_28d,acuity_max,acuity_day0,age_cat,bmi_cat,heart_disease,lung_disease,kidney_disease\n1,COVID_pos,NonSevere,3,3,1,4,0,0,0\n2,COVID_pos,NonSevere,3,3,2,2,0,0,0\n3,COVID_pos,NonSevere,3,3,3,4,0,1,0\n4,COVID_pos,NonSevere,3,3,1,2,0,0,0\n5,COVID_pos,NonSevere,3,3,3,3,0,0,0"
+    },
+    {
+      "slug": "overmyer_covid_proteomics",
+      "title": "Overmyer COVID-19 Untargeted LC-MS/MS Plasma Proteome",
+      "category": "proteomics",
+      "technique": "Untargeted Proteomics (LC-MS/MS)",
+      "ml_tasks": [
+        "Classification",
+        "Regression"
+      ],
+      "recommended_targets": [
+        "icu_status",
+        "hospital_free_days_45",
+        "covid_status"
+      ],
+      "recommended_transforms": [
+        "log2_lod",
+        "pareto",
+        "BTM/HGNC"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "Untargeted Proteomics (LC-MS/MS) · log2_lod + pareto",
+      "description": "High-resolution untargeted LC-MS/MS plasma proteomics (top 220 variable proteins mapped to HGNC symbols, retaining genuine mass-spectrometry missingness) across hospitalized COVID-19 ICU, non-ICU, and non-COVID symptomatic control patients. Supports both binary icu_status classification and continuous hospital_free_days_45 (HFD-45, 0-45 days) clinical severity regression.",
+      "source": "MassIVE MSV000085703 / Coon Lab SQLite DB",
+      "references": "Overmyer K.A. et al., Cell Systems 12, 23-40.e7 (2021)",
+      "doi": "10.1016/j.cels.2020.10.003",
+      "license": "CC BY 4.0",
+      "rows": 129,
+      "columns": 232,
+      "sparsity": 0.6,
+      "hash": "4c9b4eb065cc2f7de1300b31f124e9c0",
+      "archive_bytes": 88753,
+      "example": "sample_id,icu_status,covid_status,hospital_free_days_45,age_years,sex,charlson_score,sofa_score,apache_ii,crp_mg_l\nCOVID_01,NonICU,COVID_pos,0,39.0,M,0.0,8.0,15.0,73.1\nCOVID_02,NonICU,COVID_pos,39,63.0,M,2.0,,,\nCOVID_03,NonICU,COVID_pos,18,33.0,M,2.0,,,53.2\nCOVID_04,NonICU,COVID_pos,39,49.0,M,1.0,,,251.1\nCOVID_05,NonICU,COVID_pos,27,49.0,M,1.0,7.0,19.0,355.8"
+    },
+    {
+      "slug": "yale_impact_cytokines",
+      "title": "Yale IMPACT COVID-19 Multiplex Plasma Cytokines (71-Plex Luminex)",
+      "category": "proteomics",
+      "technique": "Multiplex Cytokines (Luminex)",
+      "ml_tasks": [
+        "Classification",
+        "Regression"
+      ],
+      "recommended_targets": [
+        "icu_binary",
+        "severity_group",
+        "np_viral_load"
+      ],
+      "recommended_transforms": [
+        "log2_lod"
+      ],
+      "group_column": "patient_id",
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "Multiplex Cytokines (Luminex) · log2_lod",
+      "description": "Longitudinal 71-plex plasma cytokine, chemokine, growth factor, and total IgE measurements from the Yale IMPACT study uncovering immunological misfiring trajectories in COVID-19 (IFNa2, IFNg, IL6, IL10, CXCL10/IP-10, CCL2/MCP-1, TNFa, TRAIL, etc.). Ideal for log2_lod transform, endotype clustering, viral load regression, and donor-grouped CV (groupColumn = patient_id).",
+      "source": "Nature Supplementary Table (41586_2020_2588_MOESM3_ESM.xlsx)",
+      "references": "Lucas C. et al., Nature 584, 463-469 (2020)",
+      "doi": "10.1038/s41586-020-2588-y",
+      "license": "CC BY 4.0",
+      "rows": 215,
+      "columns": 81,
+      "sparsity": 1.64,
+      "hash": "4e1851d09f789b888e5d67c7c8d1f20b",
+      "archive_bytes": 42336,
+      "example": "patient_id,sample_id,severity_group,icu_binary,clinical_score,days_from_onset,np_viral_load,age,sex,sCD40L\nHCW002,HCW002,HCW_Control,,0.0,,,38.0,Female,3.0654\nHCW008,HCW008,HCW_Control,,0.0,,,42.0,Female,3.8818\nHCW010,HCW010,HCW_Control,,0.0,,,25.0,Female,3.7225\nHCW011,HCW011,HCW_Control,,0.0,,,24.0,Male,3.1273\nHCW014,HCW014,HCW_Control,,0.0,,,24.0,Female,3.2213"
+    },
+    {
+      "slug": "cmipb_tdap_serology",
+      "title": "CMI-PB Tdap Vaccine Antigen-Specific Systems Serology (IgG / IgG1-4)",
+      "category": "proteomics",
+      "technique": "Systems Serology (Multiplex Ab)",
+      "ml_tasks": [
+        "Regression",
+        "Classification"
+      ],
+      "recommended_targets": [
+        "d14_anti_PT_IgG_log2",
+        "d14_anti_PT_IgG_FC_log2",
+        "infancy_vac"
+      ],
+      "recommended_transforms": [
+        "log2_lod"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "Systems Serology (Multiplex IgG1-4) · log2_lod",
+      "description": "Baseline (Day 0) and early post-boost (Day 1, Day 3) normalized multiplex antigen-specific antibody titers (IgG and IgG1-IgG4 subclasses targeting PT, FHA, PRN, FIM2/3, TT, DT, and OVA) across the 2020-2023 CMI-PB Tdap booster cohorts. Predict Day 14 anti-pertussis toxin IgG peak titer or log2 fold-change, or distinguish acellular (aP) vs whole-cell (wP) priming.",
+      "source": "CMI-PB Open REST API v5 (cmi-pb.org)",
+      "references": "Shinde P. et al. / da Silva Antunes R. et al., CMI-PB Consortium, Nature Communications (2024)",
+      "doi": "10.1038/s41467-024-54082-0",
+      "license": "CC BY 4.0",
+      "rows": 133,
+      "columns": 104,
+      "sparsity": 26.94,
+      "hash": "2ca822b979f61ee3480f5f31b877080e",
+      "archive_bytes": 26775,
+      "example": "subject_id,infancy_vac,d14_anti_PT_IgG_log2,d14_anti_PT_IgG_FC_log2,biological_sex,age_at_boost_years,cohort_year,d0_IgG1_DT,d0_IgG1_FHA,d0_IgG1_FIM2_3\n1,wP,3.6455,1.7436,Female,30.7,2020_dataset,2.3892,3.0133,1.1887\n3,wP,2.8159,2.6832,Female,33.8,2020_dataset,1.5239,1.2875,0.3227\n4,wP,2.5225,1.4893,Male,28.7,2020_dataset,2.0229,1.2698,2.6212\n5,wP,2.4134,0.4881,Male,25.7,2020_dataset,2.2502,2.8648,7.4873\n6,wP,3.1467,5.3756,Female,28.8,2020_dataset,0.3694,0.6542,0.6812"
+    },
+    {
+      "slug": "vast_typhoid_serology",
+      "title": "VAST Typhoid Vi-PS vs Vi-TT Challenge Systems Serology (SIMON Demo)",
+      "category": "vaccinology",
+      "technique": "Systems Serology (ELISA / Avidity)",
+      "ml_tasks": [
+        "Classification"
+      ],
+      "recommended_targets": [
+        "diagnosis",
+        "vaccine"
+      ],
+      "recommended_transforms": [
+        "log2_lod",
+        "center"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "Systems Serology · Official SIMON Demo",
+      "description": "Official PANDORA/SIMON controlled human Salmonella Typhi infection model (VAST trial) containing Day 0 vaccine-induced antibody magnitude (mag) and avidity index (ai) across IgA, IgA1, IgA2, and IgG1-IgG3 subclasses against Vi polysaccharide and tetanus toxoid. Classify protection vs typhoid diagnosis or vaccine arm (Vi-PS vs Vi-TT).",
+      "source": "PANDORA Repository (VAST Trial / Tomic et al.)",
+      "references": "Jin C. et al., The Lancet 390, 2472-2480 (2017); Tomic A. et al., Front. Immunol. 10 (2019)",
+      "doi": "10.1016/S0140-6736(17)32149-9",
+      "license": "CC BY 4.0",
+      "rows": 72,
+      "columns": 23,
+      "sparsity": 19.26,
+      "hash": "b1a9eeef69df9ca8dd087a3b4c7e9eb9",
+      "archive_bytes": 8617,
+      "example": "vaccine,diagnosis,d0_iga_n_vips_mag,d0_iga_n_vips_ai,d0_iga_tetanus_toxoid_mag,d0_iga_tetanus_toxoid_ai,d0_iga_vibiot_mag,d0_iga_vibiot_ai,d0_iga1_n_vips_mag,d0_iga1_n_vips_ai\nVi-TT,Diagnosed,5.3264894756737,1.07918124604762,4.10805737378385,,5.59755807637997,1.30102999566398,5.32180548385754,0.845098040014257\nVi-PS,Protected,6.35241408009067,,3.89000161318464,,6.52236597519781,1.5910646070265,5.89713204338209,1.27875360095283\nVi-PS,Protected,5.52260722637065,0.778151250383644,3.50345019344201,,5.47365116802645,1.04139268515823,5.5833688298927,0.778151250383644\nVi-TT,Protected,5.71891668601486,1.25527250510331,5.52527161805206,,6.35210530333973,1.41497334797082,6.11885969540959,1.11394335230684\nVi-TT,Protected,5.95992935587963,,5.1185127290363,,6.01915265329522,1.60205999132796,6.30312042741835,0.903089986991944"
+    },
+    {
+      "slug": "sacurine_urine_metabolomics",
+      "title": "Sacurine Human Adult Urine LC-HRMS Metabolome (MTBLS404)",
+      "category": "metabolomics_microbiome",
+      "technique": "Metabolomics (LC-HRMS)",
+      "ml_tasks": [
+        "Regression",
+        "Classification"
+      ],
+      "recommended_targets": [
+        "age",
+        "bmi",
+        "gender"
+      ],
+      "recommended_transforms": [
+        "pareto"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "Metabolomics (LC-HRMS) · pareto",
+      "description": "Landmark human urine untargeted LC-HRMS (Orbitrap LTQ-Velos negative mode) metabolomics cohort of 183 healthy adult volunteers across 109 annotated endogenous metabolites. Classic fast-training teaching dataset showcasing PANDORA's Pareto scaling (pareto) for continuous age and BMI regression or biological sex classification.",
+      "source": "MetaboLights MTBLS404 / Bioconductor ropls 1.36.0",
+      "references": "Thevenot E.A. et al., Journal of Proteome Research 14, 3322-3335 (2015)",
+      "doi": "10.1021/acs.jproteome.5b00354",
+      "license": "CeCILL / CC BY 4.0",
+      "rows": 183,
+      "columns": 113,
+      "sparsity": 0.0,
+      "hash": "66f9ff16d79d1712be8206fde40bc3ab",
+      "archive_bytes": 64304,
+      "example": "sample_id,age,bmi,gender,X_2_methoxyethoxy_propanoic_acid_isomer,X_gamma_Glu_Leu_Ile,X1_Methyluric_acid,X1_Methylxanthine,X1_3_Dimethyluric_acid,X1_7_Dimethyluric_acid\nHU_011,29.0,19.75,M,3.01977,3.88848,3.86901,3.71726,3.53546,3.3252\nHU_014,59.0,22.64,F,3.81434,4.27715,3.8377,3.77685,3.93258,4.02513\nHU_015,42.0,22.72,M,3.51969,4.19565,4.10225,4.29167,3.95538,3.9729\nHU_017,41.0,23.03,M,2.56218,4.32376,4.53852,4.43222,4.22849,4.10993\nHU_018,34.0,20.96,M,3.78192,4.62933,4.17883,4.11736,4.00554,4.02409"
+    },
+    {
+      "slug": "franzosa_ibd_prism_microbiome",
+      "title": "Franzosa IBD Gut Microbiome - PRISM Discovery Cohort",
+      "category": "metabolomics_microbiome",
+      "technique": "Shotgun Metagenomics",
+      "ml_tasks": [
+        "Classification"
+      ],
+      "recommended_targets": [
+        "ibd_status",
+        "diagnosis"
+      ],
+      "recommended_transforms": [
+        "clr"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": "franzosa_ibd_netherlands_microbiome",
+      "paired_cohort_label": "Franzosa IBD Gut Microbiome (Netherlands External Test)",
+      "format": "Shotgun Metagenomics · clr",
+      "description": "Whole-metagenome shotgun sequencing gut species relative abundance profiles (%) from the Boston PRISM discovery cohort (n=155: 68 Crohn's disease, 53 ulcerative colitis, 34 non-IBD controls; top 150 prevalent species selected strictly within PRISM). Showcase PANDORA's centered log-ratio (clr) compositional transform and externally validate on the independent Dutch NLIBD cohort.",
+      "source": "Nature Microbiology 2019 (curated GTDB/MetaPhlAn profiles, borenstein-lab)",
+      "references": "Franzosa E.A. et al., Nature Microbiology 4, 293-305 (2019)",
+      "doi": "10.1038/s41564-018-0306-4",
+      "license": "CC BY 4.0",
+      "rows": 155,
+      "columns": 157,
+      "sparsity": 0.28,
+      "hash": "6d0f9e0eb937b97c457da195406f7439",
+      "archive_bytes": 64505,
+      "example": "sample_id,ibd_status,diagnosis,age_years,fecal_calprotectin,antibiotic,steroids,Phocaeicola_vulgatus,Blautia_A_wexlerae,Ruminococcus_B_gnavus\nPRISM.7122,IBD,CD,38,207.0,No,No,3.1485,0.05373,0.57886\nPRISM.7147,IBD,CD,50,,No,No,7.74967,3.76762,0.04539\nPRISM.7150,IBD,CD,41,218.0,No,No,6.22367,1.10075,0.02656\nPRISM.7153,IBD,CD,51,,No,No,0.02015,2.83249,0.33096\nPRISM.7184,IBD,CD,68,20.0,No,No,1.59227,8.47482,0.0893"
+    },
+    {
+      "slug": "franzosa_ibd_netherlands_microbiome",
+      "title": "Franzosa IBD Gut Microbiome - Netherlands External Test",
+      "category": "metabolomics_microbiome",
+      "technique": "Shotgun Metagenomics",
+      "ml_tasks": [
+        "External Test",
+        "Classification"
+      ],
+      "recommended_targets": [
+        "ibd_status",
+        "diagnosis"
+      ],
+      "recommended_transforms": [
+        "clr"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": "franzosa_ibd_prism_microbiome",
+      "paired_cohort_label": "Franzosa IBD Gut Microbiome (PRISM Discovery Cohort)",
+      "format": "Shotgun Metagenomics · External Validation · clr",
+      "description": "Independent cross-continental Dutch validation cohort (NLIBD / LifeLines DEEP, n=65: 20 CD, 23 UC, 22 non-IBD controls) formatted with the exact same 150 microbial species columns as the PRISM Discovery cohort for one-click External Cohort Prediction.",
+      "source": "Nature Microbiology 2019 (curated GTDB/MetaPhlAn profiles, borenstein-lab)",
+      "references": "Franzosa E.A. et al., Nature Microbiology 4, 293-305 (2019)",
+      "doi": "10.1038/s41564-018-0306-4",
+      "license": "CC BY 4.0",
+      "rows": 65,
+      "columns": 157,
+      "sparsity": 0.26,
+      "hash": "fdedc941749433affb3a47fb6edc3d34",
+      "archive_bytes": 28825,
+      "example": "sample_id,ibd_status,diagnosis,age_years,fecal_calprotectin,antibiotic,steroids,Phocaeicola_vulgatus,Blautia_A_wexlerae,Ruminococcus_B_gnavus\nValidation.LLDeep_0001,Control,Control,40,10.0,No,,1.00753,1.27958,0.05371\nValidation.LLDeep_0003,Control,Control,41,46.0,No,,3.77928,5.67218,0.01929\nValidation.LLDeep_0010,Control,Control,26,10.0,No,,2.69268,0.1835,0.13773\nValidation.LLDeep_0011,Control,Control,33,91.0,No,,2.37072,1.95078,0.01746\nValidation.LLDeep_0012,Control,Control,32,18.0,No,,1.19176,12.44754,0.04386"
+    },
+    {
+      "slug": "berry_tb_uk_transcriptomics",
+      "title": "Berry Tuberculosis Whole-Blood Transcriptome - UK Discovery (GSE19491)",
+      "category": "transcriptomics",
+      "technique": "Bulk Transcriptomics (Microarray)",
+      "ml_tasks": [
+        "Classification"
+      ],
+      "recommended_targets": [
+        "tb_status",
+        "clinical_group"
+      ],
+      "recommended_transforms": [
+        "center",
+        "scale",
+        "BTM/HGNC"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": "berry_tb_sa_transcriptomics",
+      "paired_cohort_label": "Berry TB Whole-Blood Transcriptome - South Africa External Test",
+      "format": "Bulk Transcriptomics (HGNC / BTM) · log2",
+      "description": "Landmark whole-blood gene expression discovery cohort from London (Illumina HT-12 v3 log2 expression, top 250 variable probes mapped to unique HGNC gene symbols strictly inside UK samples including GBP1, GBP5, BATF2, IFIT3, OAS1, STAT1, FCGR1B). Classify Active_TB vs Non_TB, trigger Blood Transcription Module (BTM) interferon/myeloid enrichment, and validate externally on the South Africa cohort.",
+      "source": "NCBI GEO GSE19491 / GPL6947",
+      "references": "Berry M.P.R. et al., Nature 466, 973-977 (2010)",
+      "doi": "10.1038/nature09247",
+      "license": "Open Access (NCBI GEO)",
+      "rows": 140,
+      "columns": 257,
+      "sparsity": 0.0,
+      "hash": "7574bd3b9b5d4df9f27bc5791a09b185",
+      "archive_bytes": 148652,
+      "example": "sample_id,tb_status,clinical_group,age_years,sex,bcg_vaccinated,region,GBP1,GBP5,GBP6\nGSM484448,Non_TB,Latent_TB,34,Male,Yes,London,155.6557,425.8077,-1.6613\nGSM484449,Active_TB,Active_TB,31,Male,Yes,London,1877.078,5342.071,260.2502\nGSM484450,Non_TB,Healthy_Control,28,Female,Yes,London,165.4223,450.809,13.8976\nGSM484451,Active_TB,Active_TB,48,Female,Yes,London,1132.458,4154.933,256.6665\nGSM484452,Non_TB,Latent_TB,30,Male,Yes,London,273.8356,938.8691,8.9193"
+    },
+    {
+      "slug": "berry_tb_sa_transcriptomics",
+      "title": "Berry Tuberculosis Whole-Blood Transcriptome - South Africa External Test (GSE19491)",
+      "category": "transcriptomics",
+      "technique": "Bulk Transcriptomics (Microarray)",
+      "ml_tasks": [
+        "External Test",
+        "Classification"
+      ],
+      "recommended_targets": [
+        "tb_status",
+        "clinical_group"
+      ],
+      "recommended_transforms": [
+        "center",
+        "scale",
+        "BTM/HGNC"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": "berry_tb_uk_transcriptomics",
+      "paired_cohort_label": "Berry TB Whole-Blood Transcriptome - UK Discovery",
+      "format": "Bulk Transcriptomics · External Validation · HGNC",
+      "description": "Independent high-TB-burden South African whole-blood cohort (n=51: 20 Active TB, 31 Latent TB) aligned to the exact same 250 HGNC gene symbols as the Berry UK Discovery cohort for cross-geography External Cohort Prediction.",
+      "source": "NCBI GEO GSE19491 / GPL6947",
+      "references": "Berry M.P.R. et al., Nature 466, 973-977 (2010)",
+      "doi": "10.1038/nature09247",
+      "license": "Open Access (NCBI GEO)",
+      "rows": 51,
+      "columns": 257,
+      "sparsity": 0.0,
+      "hash": "2507c3eb4a5f8bf681317e85280a0018",
+      "archive_bytes": 55820,
+      "example": "sample_id,tb_status,clinical_group,age_years,sex,bcg_vaccinated,region,GBP1,GBP5,GBP6\nGSM484500,Active_TB,Active_TB,22,Male,No,South Africa,5510.016,8508.449,803.9949\nGSM484501,Active_TB,Active_TB,21,Female,Yes,South Africa,2529.868,4503.584,131.7925\nGSM484502,Active_TB,Active_TB,27,Male,No,South Africa,1851.441,2437.146,81.0456\nGSM484503,Active_TB,Active_TB,25,Male,Yes,South Africa,2247.615,5014.804,177.6482\nGSM484504,Non_TB,Healthy_Control,33,Female,No,South Africa,407.0338,845.6362,40.2678"
+    },
+    {
+      "slug": "kang18_ifnb_pbmc_scrna",
+      "title": "Kang IFN-beta Stimulated Human PBMC scRNA-seq (GSE96583)",
+      "category": "transcriptomics",
+      "technique": "Single-Cell RNA-seq (PBMC)",
+      "ml_tasks": [
+        "Unsupervised",
+        "Classification"
+      ],
+      "recommended_targets": [
+        "stim",
+        "cell_type"
+      ],
+      "recommended_transforms": [
+        "log2_lod",
+        "BTM/HGNC"
+      ],
+      "group_column": "donor_id",
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "Single-Cell RNA-seq (PBMC) · log2_lod",
+      "description": "Stratified subsample of 800 singlet human PBMCs (8 lupus donors, unstimulated ctrl vs IFN-beta stimulated) across 8 major immune lineages and 200 highly variable HGNC genes (CP10K linear counts including CD3D, MS4A1, CD14, GNLY, FCGR3A, PPBP, ISG15, IFIT1, MX1). Apply log2_lod for crisp UMAP/t-SNE + Louvain clustering, Cluster Markers discovery, or stimulation/lineage classification.",
+      "source": "Bioconductor muscData EH2259 / NCBI GEO GSE96583",
+      "references": "Kang H.M. et al., Nature Biotechnology 36, 89-94 (2018)",
+      "doi": "10.1038/nbt.4042",
+      "license": "Open Access (NCBI GEO / Bioconductor)",
+      "rows": 800,
+      "columns": 204,
+      "sparsity": 0.0,
+      "hash": "51388bf3da79d1c76ba80fdffb81bfa3",
+      "archive_bytes": 159826,
+      "example": "cell_id,stim,cell_type,donor_id,ISG15,CXCL10,CCL2,LYZ,CST3,IFIT3\nAAACCGTGTGCTAG-1,ctrl,CD8 T cells,D1015,0.0,0.0,0.0,0.0,0.0,0.0\nAAACGCACAGTACC-1,ctrl,Megakaryocytes,D1256,7.446,0.0,0.0,0.0,0.0,0.0\nAAACTTGACGATAC-1,ctrl,Megakaryocytes,D1039,0.0,0.0,0.0,0.0,0.0,0.0\nAAAGCAGATACGCA-1,ctrl,Megakaryocytes,D1256,0.0,0.0,0.0,0.0,0.0,0.0\nAAAGGCCTAGTCAC-1,ctrl,CD4 T cells,D1488,0.0,0.0,0.0,0.0,0.0,0.0"
+    },
+    {
+      "slug": "hannum_methylation_age",
+      "title": "Hannum Whole-Blood DNA Methylation 450K Aging Clock (GSE40279)",
+      "category": "epigenetics_survival",
+      "technique": "DNA Methylation (Illumina 450K)",
+      "ml_tasks": [
+        "Regression",
+        "Classification"
+      ],
+      "recommended_targets": [
+        "age_years",
+        "age_group",
+        "sex"
+      ],
+      "recommended_transforms": [
+        "center",
+        "scale"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "Epigenetics (450K Methylation) · center/scale",
+      "description": "Flagship biology regression benchmark: Illumina Infinium 450K whole-blood DNA methylation beta-values across 656 healthy adults aged 19 to 101 years, combining the published Hannum/Horvath aging clock CpG loci (including ELOVL2 cg16867657, FHL2 cg06639320, KLF14 cg14361627) with high-variance autosomal CpGs (250 CpGs total). ElasticNet/Ridge regression achieves R2 > 0.85 for chronological age prediction.",
+      "source": "NCBI GEO GSE40279",
+      "references": "Hannum G. et al., Molecular Cell 49, 359-367 (2013)",
+      "doi": "10.1016/j.molcel.2012.10.016",
+      "license": "Open Access (NCBI GEO)",
+      "rows": 656,
+      "columns": 256,
+      "sparsity": 0.0,
+      "hash": "1561f3a296dff129a63f68a96ed86304",
+      "archive_bytes": 378729,
+      "example": "sample_id,age_years,age_group,sex,ethnicity,source_site,cg00481951,cg00748589,cg01511567,cg01763090\nGSM989827,67,Older_66_80,F,Caucasian - European,UCSD,0.2188,0.2822,0.2369,0.19\nGSM989828,89,Elderly_81_101,F,Caucasian - European,UCSD,0.1965,0.2691,0.1937,0.2222\nGSM989829,66,Older_66_80,F,Caucasian - European,UCSD,0.2475,0.2818,0.2004,0.2083\nGSM989830,64,Middle_46_65,F,Caucasian - European,UCSD,0.2103,0.2936,0.1631,0.2117\nGSM989831,62,Middle_46_65,F,Caucasian - European,UCSD,0.2275,0.2738,0.2027,0.2162"
+    },
+    {
+      "slug": "overmyer_covid_multiomics",
+      "title": "Overmyer COVID-19 Matched Multi-Omics Atlas (4-Assay Integrated)",
+      "category": "multi_omics",
+      "technique": "Integrated Multi-Omics",
+      "ml_tasks": [
+        "Classification",
+        "Regression"
+      ],
+      "recommended_targets": [
+        "icu_status",
+        "hospital_free_days_45",
+        "covid_status"
+      ],
+      "recommended_transforms": [
+        "medianImpute",
+        "center",
+        "scale"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "Integrated Multi-Omics · SIMON Sparsity",
+      "description": "Matched subject-level integration across the same 126 hospitalized COVID-19 and control patients combining clinical biomarkers with top features from LC-MS/MS plasma proteomics (prot_*), leukocyte RNA-seq (rna_*), LC-MS/MS lipidomics (lip_*), and metabolomics (met_*). Retains authentic cross-assay missingness to benchmark single-assay vs integrated modeling with SIMON's missingness-aware resampling.",
+      "source": "MassIVE MSV000085703 / NCBI GEO GSE157103",
+      "references": "Overmyer K.A. et al., Cell Systems 12, 23-40.e7 (2021)",
+      "doi": "10.1016/j.cels.2020.10.003",
+      "license": "CC BY 4.0",
+      "rows": 129,
+      "columns": 222,
+      "sparsity": 1.46,
+      "hash": "42dc2594ad96d33ccf72bffa33296329",
+      "archive_bytes": 77141,
+      "example": "sample_id,icu_status,covid_status,hospital_free_days_45,age_years,sex,charlson_score,sofa_score,apache_ii,crp_mg_l\nCOVID_01,NonICU,COVID_pos,0,39.0,M,0.0,8.0,15.0,73.1\nCOVID_02,NonICU,COVID_pos,39,63.0,M,2.0,,,\nCOVID_03,NonICU,COVID_pos,18,33.0,M,2.0,,,53.2\nCOVID_04,NonICU,COVID_pos,39,49.0,M,1.0,,,251.1\nCOVID_05,NonICU,COVID_pos,27,49.0,M,1.0,7.0,19.0,355.8"
+    },
+    {
+      "slug": "uci_mice_rppa",
+      "title": "UCI Mice Cortex RPPA Protein Expression (groupColumn Leakage Demo)",
+      "category": "proteomics",
+      "technique": "RPPA Proteomics",
+      "ml_tasks": [
+        "Classification"
+      ],
+      "recommended_targets": [
+        "Genotype",
+        "Treatment",
+        "class"
+      ],
+      "recommended_transforms": [
+        "medianImpute",
+        "center",
+        "scale"
+      ],
+      "group_column": "MouseID",
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "RPPA Proteomics · Group-Aware CV",
+      "description": "Reverse-phase protein array (RPPA) expression of 77 nuclear cortex signaling proteins measured across 1,080 assays from 72 mice (15 technical replicates per mouse) across Control vs Ts65Dn genotypes, Memantine vs Saline treatment, and behavioral context learning. Essential teaching benchmark comparing naive random splits (inflated AUC from replicate leakage) against groupColumn = MouseID grouped CV.",
+      "source": "UCI Machine Learning Repository (Dataset ID 342)",
+      "references": "Higuera C., Gardiner K.J. & Cios K.J., PLoS ONE 10, e0129126 (2015)",
+      "doi": "10.1371/journal.pone.0129126",
+      "license": "CC BY 4.0",
+      "rows": 1080,
+      "columns": 83,
+      "sparsity": 1.56,
+      "hash": "d33f17dab8e2fa1302f951cee66587ba",
+      "archive_bytes": 255182,
+      "example": "MouseID,replicate_id,Genotype,Treatment,Behavior,class,DYRK1A_N,ITSN1_N,BDNF_N,NR1_N\n309,309_1,Control,Memantine,CS,c-CS-m,0.50364,0.74719,0.43018,2.81633\n309,309_2,Control,Memantine,CS,c-CS-m,0.51462,0.68906,0.41177,2.78951\n309,309_3,Control,Memantine,CS,c-CS-m,0.50918,0.73025,0.41831,2.6872\n309,309_4,Control,Memantine,CS,c-CS-m,0.44211,0.61708,0.35863,2.46695\n309,309_5,Control,Memantine,CS,c-CS-m,0.43494,0.61743,0.3588,2.36578"
+    },
+    {
+      "slug": "imvigor210_immunotherapy_survival",
+      "title": "IMvigor210 Anti-PD-L1 Immunotherapy Survival & Tumor RNA-seq",
+      "category": "epigenetics_survival",
+      "technique": "Survival & Bulk RNA-seq",
+      "ml_tasks": [
+        "Survival",
+        "Classification"
+      ],
+      "recommended_targets": [
+        "os_months + os_event",
+        "binary_response"
+      ],
+      "recommended_transforms": [
+        "center",
+        "scale",
+        "BTM/HGNC"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "Immunotherapy Survival & RNA-seq · Coxnet",
+      "description": "Phase II trial (IMvigor210) of 348 metastatic urothelial carcinoma patients treated with atezolizumab (anti-PD-L1). Pairs overall survival follow-up (os_months, os_event), objective response (binary_response: CR_PR vs SD_PD), immune desert/excluded/inflamed phenotype, and tumor mutational burden (tmb_per_mb) with 200 log2(CPM+1) HGNC tumor RNA-seq genes including T-effector, checkpoint (CD274/PD-L1, PDCD1, IFNG, CXCL9), and TGF-beta stromal signatures.",
+      "source": "IMvigor210CoreBiologies v1.0.1 (Genentech Research)",
+      "references": "Mariathasan S. et al., Nature 554, 544-548 (2018)",
+      "doi": "10.1038/nature25501",
+      "license": "CC BY 3.0",
+      "rows": 348,
+      "columns": 212,
+      "sparsity": 0.33,
+      "hash": "836e1a9f06f8150835e5fa324c3702d3",
+      "archive_bytes": 206100,
+      "example": "sample_id,os_months,os_event,binary_response,best_response,immune_phenotype,ic_level,tc_level,tmb_per_mb,sex\nSAMf2ce197162ce,1.577,1,,,,IC1,TC1,3.0,M\nSAM698d8d76b934,0.4271,1,,,excluded,IC1,TC0,6.0,F\nSAMc1b27bc16435,24.1807,0,CR_PR,PR,excluded,IC2+,TC0,5.0,M\nSAM85e41e7f33f9,0.6242,1,,,inflamed,IC1,TC1,10.0,M\nSAMf275eb859a39,24.4764,0,CR_PR,PR,excluded,IC1,TC0,9.0,M"
+    },
+    {
+      "slug": "flu_fighters_laiv_vaccine",
+      "title": "Flu Fighters Pediatric LAIV Influenza Vaccine (GitBook Tutorial 1)",
+      "category": "vaccinology",
+      "technique": "Systems Vaccinology (Multi-Assay)",
+      "ml_tasks": [
+        "Regression",
+        "Classification"
+      ],
+      "recommended_targets": [
+        "h1_hai_gmt_fold_change",
+        "ph1n1_ha_iga_fold_change"
+      ],
+      "recommended_transforms": [
+        "medianImpute",
+        "center",
+        "scale"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "Systems Vaccinology · Official GitBook Tutorial",
+      "description": "Official PANDORA GitBook Example 1 dataset (flu_fighters.csv): baseline blood and nasal transcriptomic GO pathway activity, innate immune subsets, antigen-specific CD4+/CD8+ T-cell cytokines, respiratory virus carriage, and Day 21 humoral/mucosal/cellular fold-change outcomes following pediatric live-attenuated influenza vaccination (LAIV). Preserves exact column names for the step-by-step tutorial.",
+      "source": "PANDORA Official GitBook Examples (flu_fighters.csv)",
+      "references": "Tomic A. / Lindsay B.B. et al., PANDORA Systems Vaccinology Tutorial (The Gambia LAIV cohort)",
+      "doi": "10.1038/s41467-023-41180-0",
+      "license": "CC BY 4.0",
+      "rows": 244,
+      "columns": 161,
+      "sparsity": 18.98,
+      "hash": "3ba54dd37093acbbafb69b5f4d664176",
+      "archive_bytes": 93799,
+      "example": "blood_baseline_go.0000186,blood_baseline_go.0000245,blood_baseline_go.0000387,h1_hai_v0_gmt,h1_hai_v21_gmt,h3_hai_v0_gmt,h3_hai_v21_gmt,b_hai_v0_gmt,b_hai_v21_gmt,ph1n1_ha_iga_v0\n1.523009694,1.946090502,1.438573614,161.0,161.0,161.0,161.0,41.0,81.0,\n1.484199326,1.936586524,1.445581921,161.0,161.0,6.0,21.0,6.0,8.07,124.7041444\n,,,6.0,6.0,41.0,81.0,6.0,6.0,12.14141179\n1.408978448,1.989330079,1.41890266,6.0,6.0,321.0,321.0,6.0,6.0,9.694361955\n1.504629436,1.971210333,1.413607934,6.0,6.0,161.0,161.0,6.0,57.56854249,70.03241509"
+    },
+    {
+      "slug": "covid_pitch_longitudinal",
+      "title": "COVID-19 PITCH Longitudinal Adaptive Immunity (GitBook Tutorial 2)",
+      "category": "tutorials",
+      "technique": "ELISpot & MSD Serology",
+      "ml_tasks": [
+        "Unsupervised",
+        "Classification"
+      ],
+      "recommended_targets": [
+        "Disease severity",
+        "Responder"
+      ],
+      "recommended_transforms": [
+        "medianImpute",
+        "center",
+        "scale"
+      ],
+      "group_column": "Donor ID",
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "ELISpot & MSD Serology · Official GitBook Tutorial",
+      "description": "Official PANDORA GitBook Example 2 longitudinal dataset (covid_pitch.csv): 6-month SARS-CoV-2 convalescent trajectory in UK healthcare workers combining clinical symptoms, SARS-CoV-2 peptide T-cell ELISpot, proliferation, Spike-specific IgG+ memory B cells, pseudoneutralization, ADMP/ADNKA effector functions, and Meso Scale Discovery (MSD) serology. Preserves Donor ID for longitudinal exploration and grouped splits.",
+      "source": "PANDORA Official GitBook Examples (covid_pitch.csv)",
+      "references": "Tomic A. et al., Nature Communications 13, 1251 (2022)",
+      "doi": "10.1038/s41467-022-28801-y",
+      "license": "CC BY 4.0",
+      "rows": 432,
+      "columns": 73,
+      "sparsity": 39.09,
+      "hash": "ef489ee56bd33e774b28955a7d28803f",
+      "archive_bytes": 32483,
+      "example": "Donor ID,Timepoint,Disease severity,Fever,Cough,Change or loss of taste,Anosmia,Fatigue,Shortness of breath,Nasal congestion\n1,1,severe,,,,,,,\n1,180,severe,,,,,,,\n2,1,severe,,,,,,,\n2,180,severe,,,,,,,\n3,1,severe,,,,,,,"
+    },
+    {
+      "slug": "covid_pitch_d28_m6_responder",
+      "title": "COVID-19 PITCH Day-28 Predictors to Month-6 Responder (GitBook Tutorial 2 ML)",
+      "category": "tutorials",
+      "technique": "ELISpot & MSD Serology",
+      "ml_tasks": [
+        "Classification"
+      ],
+      "recommended_targets": [
+        "Responder"
+      ],
+      "recommended_transforms": [
+        "medianImpute",
+        "center",
+        "scale"
+      ],
+      "group_column": null,
+      "paired_cohort_slug": null,
+      "paired_cohort_label": null,
+      "format": "ELISpot & MSD Serology · Official GitBook Tutorial",
+      "description": "Leak-free predictive modeling table pre-built directly from COVID-19 PITCH using the official GitBook Phase 3 protocol: one unique row per healthcare worker using early Day 28 (days 21-41 post symptom onset) adaptive immune assays to predict durable Month-6 (Day 180) anti-nucleocapsid seropositivity Responder status.",
+      "source": "PANDORA Official GitBook Examples (Phase 3 derived from covid_pitch.csv)",
+      "references": "Tomic A. et al., Nature Communications 13, 1251 (2022)",
+      "doi": "10.1038/s41467-022-28801-y",
+      "license": "CC BY 4.0",
+      "rows": 74,
+      "columns": 55,
+      "sparsity": 26.29,
+      "hash": "510a685cec63df5e734c2a792b76c423",
+      "archive_bytes": 8232,
+      "example": "Donor ID,Responder,Disease severity,Sex,Age,pseudoNA Abs,ADCD,ADMP,ADNKA,ADNP\n7,low,mild,f,26.0,419.0621,78.2,,,\n8,high,mild,f,59.0,20134.2047,650.76,0.946871485,,1.077374956\n10,high,mild,f,59.0,165.9292,33.11,,,\n11,low,mild,f,32.0,163.1242,59.02,,,\n12,high,mild,f,40.0,668.1461,130.42,,,"
+    }
+  ]
+}

@@ -788,6 +788,15 @@ processTimeout <- function(expr, envir = parent.frame(), timeout, onTimeout=c("e
     return(myresult)
 }
 
+PANDORA_NA_STRINGS <- c(
+    "", "NA", "na", "N/A", "n/a", "n.a.", "N.A.",
+    "NaN", "nan", "NaaN", "naan", "NAAN", "-NaN", "+NaN", "<NA>",
+    "NULL", "null", "None", "none", "missing", "MISSING", "miss",
+    "#N/A", "#N/A N/A", "#NA", "#VALUE!", "#REF!", "#DIV/0!",
+    "#NAME?", "#NUM!", "#NULL!", "#GETTING_DATA", "#SPILL!", "#CALC!",
+    "-1.#IND", "-1.#QNAN", "1.#IND", "1.#QNAN"
+)
+
 #' @title loadDataFromFileSystem
 #' @description Load dataset CSV file from filesystem
 #' @param selectedFilePath string
@@ -799,7 +808,7 @@ processTimeout <- function(expr, envir = parent.frame(), timeout, onTimeout=c("e
 #' @return dataframe
 loadDataFromFileSystem <- function(selectedFilePath, header = T, sep = ',', stringsAsFactors = FALSE, data.table = FALSE, retype = TRUE){
 
-    dataset <- data.table::fread(selectedFilePath, header = header, sep = sep, stringsAsFactors = stringsAsFactors, 
+    dataset <- data.table::fread(selectedFilePath, header = header, sep = sep, na.strings = PANDORA_NA_STRINGS, stringsAsFactors = stringsAsFactors, 
         data.table = data.table)
     
     # remove any extra spaces in character column values
@@ -828,7 +837,7 @@ convert_to_numeric <- function(data, threshold = 0.85, excludeColumns = characte
         return(data)
     }
 
-    missing_tokens <- c("", "na", "nan", "null", "n/a", ".")
+    missing_tokens <- unique(c(tolower(PANDORA_NA_STRINGS), "."))
 
     # Loop over columns
     for (col in names(data)) {

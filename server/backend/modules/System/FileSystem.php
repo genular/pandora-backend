@@ -331,14 +331,29 @@ class FileSystem {
 			}
 		}
 		$file = new \SplFileInfo($remotePath);
-		$file_path = $this->temp_dir . "/" . $file->getBasename('.tar.gz');
+		$expectedBase = $file->getBasename('.tar.gz');
+		$file_path = $this->temp_dir . "/" . $expectedBase;
 		$file_path_gz = $file_path . ".tar.gz";
 
 		$this->logger->addInfo("==> INFO: PANDORA\System\FileSystem downloadFile local file-path: " . $file_path);
-		
-		$ungz_cmd = $this->targz . " xf " . $file_path_gz . " -C " . $this->temp_dir . " --verbose";
 
-		if($cache === true){
+		$ungz_cmd = escapeshellcmd($this->targz) . " -xf " . escapeshellarg($file_path_gz) . " -C " . escapeshellarg($this->temp_dir) . " --verbose 2>/dev/null";
+		$resolveExtracted = function ($rawOutput) use ($expectedBase, $file_path) {
+			if (is_file($file_path)) {
+				return $file_path;
+			}
+			$lines = array_values(array_filter(array_map('trim', preg_split('/\r\n|\r|\n/', (string) $rawOutput))));
+			foreach ($lines as $line) {
+				$cleanLine = ltrim($line, './');
+				$candidate = $this->temp_dir . "/" . $cleanLine;
+				if ($cleanLine !== '' && is_file($candidate)) {
+					return $candidate;
+				}
+			}
+			return $file_path;
+		};
+
+		if ($cache === true && $new_file_name === false) {
 			// Skip downloading if file is already downloaded and extracted
 			if (file_exists($file_path)) {
 				@unlink($file_path_gz);
@@ -347,18 +362,15 @@ class FileSystem {
 
 			// Skip downloading if compressed file is already downloaded
 			if (file_exists($file_path_gz)) {
-				$extracted_file = trim(shell_exec($ungz_cmd));
-				if ($file->getBasename('.tar.gz') !== $extracted_file) {
-					$file_path = str_replace($file->getBasename('.tar.gz'), $extracted_file, $file_path);
-				}
-				return $file_path;
+				$extracted_file = shell_exec($ungz_cmd);
+				return $resolveExtracted($extracted_file);
 			}
-		}else{
+		} else {
 			if (file_exists($file_path_gz)) {
-				unlink($file_path_gz);
+				@unlink($file_path_gz);
 			}
 			if (file_exists($file_path)) {
-				unlink($file_path);
+				@unlink($file_path);
 			}
 		}
 
@@ -368,39 +380,41 @@ class FileSystem {
 		if ($this->filesystem->has($remotePath)) {
 			// Retrieve a read-stream
 			$stream = $this->filesystem->readStream($remotePath);
-			if($stream === false){
+			if ($stream === false) {
 				return false;
 			}
-		}else{
+		} else {
 			return false;
 		}
 
 		$contents = stream_get_contents($stream);
-	    if ($contents === false) {
-	        return false;
-	    }
-		if (is_resource($contents)) {
-			fclose($contents);
+		if (is_resource($stream)) {
+			@fclose($stream);
+		}
+		if ($contents === false) {
+			return false;
 		}
 		$this->logger->addInfo("==> INFO: PANDORA\System\FileSystem downloadFile file_path_gz: " . $file_path_gz);
 		file_put_contents($file_path_gz, $contents);
 
-		$extracted_file = trim(shell_exec($ungz_cmd));
-		if ($file->getBasename('.tar.gz') !== $extracted_file) {
-			$file_path = str_replace($file->getBasename('.tar.gz'), $extracted_file, $file_path);
-		}
+		$extracted_file = shell_exec($ungz_cmd);
+		$file_path = $resolveExtracted($extracted_file);
 
 		if ($new_file_name !== false) {
-			$new_file_name = $this->temp_dir . "/" . $new_file_name;
-			$this->logger->addInfo("==> INFO: PANDORA\System\FileSystem downloadFile new_file_name: " . $new_file_name);
-			rename($file_path, $new_file_name);
-
-			$file_path = $new_file_name;
-
+			$target_path = $this->temp_dir . "/" . basename((string) $new_file_name);
+			$this->logger->addInfo("==> INFO: PANDORA\System\FileSystem downloadFile new_file_name: " . $target_path);
+			if (is_file($target_path) && $target_path !== $file_path) {
+				@unlink($target_path);
+			}
+			if (!is_file($file_path) || !@rename($file_path, $target_path)) {
+				@unlink($file_path_gz);
+				return false;
+			}
+			$file_path = $target_path;
 		}
 		@unlink($file_path_gz);
 
-		return $file_path;
+		return is_file($file_path) ? $file_path : false;
 	}
 
 	/**

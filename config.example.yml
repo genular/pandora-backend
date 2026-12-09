@@ -7,6 +7,14 @@ default:
     # Please generate 64 character random alphanumeric string, this is used in some ajax/http communications
     # Plase make sure to have same secret defined on front end in config/env_*.json
     secret: SECRET_PLACEHOLDER
+    ## Optional security overrides (standalone localhost and direct LAN installs require no changes)
+    security:
+        # Optional 32-byte key ("base64:..." or 64-char hex) for AES-256-GCM at-rest encryption of stored API keys
+        app_key: ""
+        # Reverse-proxy IPs/CIDRs permitted to supply forwarded client IP headers (defaults strictly to loopback)
+        trusted_proxies:
+            - "127.0.0.1"
+            - "::1"
     # API of your sendgrid account, for sending emails
     sendgrid_api: PLACEHOLDER # Example: "SG.jiozGM0FRrmyTddfgfgdzq6dqSNv7j33Y24yadg-INc1dgU"
     sendgrid_templates:

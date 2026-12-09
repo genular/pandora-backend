@@ -11,6 +11,7 @@ namespace PANDORA\Users;
 use \Medoo\Medoo;
 use \Monolog\Logger;
 use \PANDORA\Helpers\Helpers as Helpers;
+use \PANDORA\System\AuthSecurityService as AuthSecurityService;
 use \PANDORA\System\FileSystem as FileSystem;
 use \PANDORA\Users\UsersApps as UsersApps;
 use \PANDORA\Users\UsersDetails as UsersDetails;
@@ -54,15 +55,128 @@ class Users {
 		$this->logger->addDebug("==> INFO: PANDORA\Users constructed");
 	}
 
+	const PASSWORD_MIN_LENGTH = 8;
+	const PASSWORD_MAX_LENGTH = 128;
+	const DUMMY_PASSWORD_HASH = '$2y$10$OUUr1DGJdRU3T4BDm15UUuCusJRNWUVvmLvtRqfPSpHw8zIa.XEd.';
+
 	protected $lastIssuedRecoveryKey = null;
-	protected $lastLoginError = null;
+	public $lastLoginUsername = null;
+	public $lastLoginError = null;
 
 	public function getLastIssuedRecoveryKey() {
 		return $this->lastIssuedRecoveryKey;
 	}
 
+	public function getLastLoginUsername() {
+		return $this->lastLoginUsername;
+	}
+
 	public function getLastLoginError() {
 		return $this->lastLoginError;
+	}
+
+	/**
+	 * Select the preferred password hashing algorithm available on the runtime.
+	 *
+	 * @return string|int
+	 */
+	public static function passwordHashAlgo() {
+		return defined('PASSWORD_ARGON2ID') ? PASSWORD_ARGON2ID : PASSWORD_BCRYPT;
+	}
+
+	/**
+	 * Return algorithm options aligned with OWASP recommendations.
+	 *
+	 * @return array
+	 */
+	public static function passwordHashOptions(): array {
+		if (defined('PASSWORD_ARGON2ID')) {
+			return [
+				'memory_cost' => 65536,
+				'time_cost' => 3,
+				'threads' => 1,
+			];
+		}
+		return [
+			'cost' => 12,
+		];
+	}
+
+	/**
+	 * Return a valid static bcrypt hash constant used to equalize login timing
+	 * when an account identifier does not match any user (portable across PHP 7.3+).
+	 *
+	 * @return string
+	 */
+	public static function getDummyPasswordHash(): string {
+		return self::DUMMY_PASSWORD_HASH;
+	}
+
+	/**
+	 * Hash a plaintext password without enforcing the minimum length check,
+	 * used exclusively to transparently upgrade already-verified legacy accounts.
+	 *
+	 * @param string $plain
+	 * @return string
+	 */
+	private static function hashPasswordForUpgrade(string $plain): string {
+		$hash = password_hash($plain, self::passwordHashAlgo(), self::passwordHashOptions());
+		if (!is_string($hash) || $hash === '') {
+			throw new \RuntimeException('Failed to compute password hash.');
+		}
+		return $hash;
+	}
+
+	/**
+	 * Validate password length (8..128) and compute an Argon2id (or bcrypt) hash.
+	 *
+	 * @param string $plain
+	 * @return string
+	 */
+	public static function hashPassword(string $plain): string {
+		$charLen = function_exists('mb_strlen') ? mb_strlen($plain, 'UTF-8') : strlen($plain);
+		if ($charLen < self::PASSWORD_MIN_LENGTH || strlen($plain) > self::PASSWORD_MAX_LENGTH) {
+			throw new \InvalidArgumentException(
+				'Password must be between ' . self::PASSWORD_MIN_LENGTH . ' and ' . self::PASSWORD_MAX_LENGTH . ' characters.'
+			);
+		}
+		return self::hashPasswordForUpgrade($plain);
+	}
+
+	/**
+	 * Verify a plaintext password against a modular crypt hash (Argon2id/bcrypt)
+	 * or a legacy 64-character salted SHA-256 hex digest.
+	 *
+	 * @param string      $plain
+	 * @param string      $storedHash
+	 * @param string|null $legacySalt
+	 * @return array ['valid' => bool, 'needs_rehash' => bool]
+	 */
+	public static function verifyPassword(string $plain, string $storedHash, ?string $legacySalt = null): array {
+		if ($storedHash === '' || $plain === '' || strlen($plain) > self::PASSWORD_MAX_LENGTH) {
+			return ['valid' => false, 'needs_rehash' => false];
+		}
+
+		if (
+			strpos($storedHash, '$argon2') === 0 ||
+			strpos($storedHash, '$2y$') === 0 ||
+			strpos($storedHash, '$2a$') === 0 ||
+			strpos($storedHash, '$2b$') === 0
+		) {
+			$valid = password_verify($plain, $storedHash);
+			$needsRehash = $valid
+				? password_needs_rehash($storedHash, self::passwordHashAlgo(), self::passwordHashOptions())
+				: false;
+			return ['valid' => $valid, 'needs_rehash' => $needsRehash];
+		}
+
+		if ($legacySalt !== null && $legacySalt !== '' && preg_match('/^[a-f0-9]{64}$/i', $storedHash)) {
+			$computed = hash('sha256', $legacySalt . $plain);
+			$valid = hash_equals(strtolower($storedHash), $computed);
+			return ['valid' => $valid, 'needs_rehash' => $valid];
+		}
+
+		return ['valid' => false, 'needs_rehash' => false];
 	}
 
 	public function rotatePersonalRecoveryKey($user_id) {
@@ -89,6 +203,13 @@ class Users {
 	        }
 	    }
 
+	    if (isset($updateData['llm_api_key'])) {
+	        $apiKey = (string) $updateData['llm_api_key'];
+	        if ($apiKey !== '' && strpos($apiKey, 'enc:v1:') !== 0 && Helpers::hasAppKey()) {
+	            $updateData['llm_api_key'] = Helpers::encryptAtRest($apiKey);
+	        }
+	    }
+
 	    if (empty($updateData)) {
 	        return false;
 	    }
@@ -110,7 +231,11 @@ class Users {
 	{
 	    $cleanEmail = trim((string) $email);
 	    $cleanKey = trim((string) $registrationKey);
-	    if ($cleanEmail === '' || strlen((string) $newPassword) < 6) {
+	    if ($cleanEmail === '' || !is_string($newPassword)) {
+	        return false;
+	    }
+	    $passCharLen = function_exists('mb_strlen') ? mb_strlen($newPassword, 'UTF-8') : strlen($newPassword);
+	    if ($passCharLen < self::PASSWORD_MIN_LENGTH || strlen($newPassword) > self::PASSWORD_MAX_LENGTH) {
 	        return false;
 	    }
 
@@ -136,27 +261,41 @@ class Users {
 	        // Ignore if admin_invite_codes does not exist yet
 	    }
 
-	    // 1) Find the user_details row that matches this email + unique personal registration_key
-	    $userRow = $this->database->get('users_details', ['uid [Int]'], [
-	        'email' => $cleanEmail,
-	        'registration_key' => $cleanKey
-	    ]);
+	    // 1) Find the user_details row by normalized email and verify registration_key in constant time
+	    $stmtDet = $this->database->pdo->prepare(
+	        "SELECT uid, registration_key FROM users_details WHERE LOWER(email) = LOWER(:email)"
+	    );
+	    if (!$stmtDet || !$stmtDet->execute([':email' => $cleanEmail])) {
+	        return false;
+	    }
+	    $detRows = $stmtDet->fetchAll(\PDO::FETCH_ASSOC);
+	    $uid = 0;
+	    if (is_array($detRows)) {
+	        foreach ($detRows as $detRow) {
+	            $storedKey = isset($detRow['registration_key']) ? trim((string) $detRow['registration_key']) : '';
+	            if ($storedKey !== '' && hash_equals($storedKey, $cleanKey)) {
+	                $uid = (int) $detRow['uid'];
+	                break;
+	            }
+	        }
+	    }
 
-	    if (!$userRow || empty($userRow['uid'])) {
+	    if ($uid <= 0) {
 	        return false;
 	    }
 
-	    $uid = (int) $userRow['uid'];
-	    $uAcct = $this->database->get('users', ['id [Int]', 'email_status [Int]'], ['id' => $uid]);
+	    $uAcct = $this->database->get('users', ['id [Int]', 'email_status [Int]', 'salt'], ['id' => $uid]);
 	    if (!is_array($uAcct) || (int) ($uAcct['email_status'] ?? 0) < 0) {
 	        return false;
 	    }
 
-	    // 2) Generate a new salt & hash the password
-	    $salt = $this->Helpers->generateRandomString(16);
-	    $hashedPassword = hash('sha256', $salt . $newPassword);
+	    // 2) Ensure schema supports modular crypt hashes, hash password, and preserve non-empty salt
+	    AuthSecurityService::ensureSchema($this->database->pdo);
+	    $existingSalt = isset($uAcct['salt']) ? trim((string) $uAcct['salt']) : '';
+	    $salt = $existingSalt !== '' ? $existingSalt : bin2hex(random_bytes(8));
+	    $hashedPassword = self::hashPassword($newPassword);
 
-	    // 3) Update the users table and rotate sessions for safety
+	    // 3) Update the users table and revoke all active sessions immediately
 	    $stmt = $this->database->update('users', [
 	        'password' => $hashedPassword,
 	        'salt' => $salt,
@@ -169,50 +308,93 @@ class Users {
 	        return false;
 	    }
 
+	    $this->logout($uid, '', false);
+
 	    return true;
 	}
 
 
 	/**
-	 * Logs in user and sets session hash in database
+	 * Logs in user (by username or email) and mints a fresh session hash in database
 	 * @param  [string] $username [description]
 	 * @param  [string] $password [description]
 	 * @return [string|false]
 	 */
 	public function login($username, $password) {
+		$this->lastLoginUsername = null;
 		$this->lastLoginError = null;
-		$sessionHash = false;
-		$saltDetails = $this->getSalt($username);
+		AuthSecurityService::ensureSchema($this->database->pdo);
 
-		if (is_array($saltDetails) && !empty($saltDetails['salt'])) {
-			$hashedPassword = hash('sha256', $saltDetails['salt'] . $password);
-			$columns = [
-				'id',
-				'username',
-				'email_status [Int]',
-			];
-			$conditions = [
-				'username' => $username,
-				'password' => $hashedPassword,
-			];
-			$user = $this->database->get('users', $columns, $conditions);
+		$identifier = trim((string) $username);
+		if ($identifier === '' || !is_string($password) || $password === '') {
+			return false;
+		}
+		if (strlen($password) > self::PASSWORD_MAX_LENGTH) {
+			$this->lastLoginError = 'invalid_credentials';
+			return false;
+		}
 
-			if ($user) {
-				if (isset($user['email_status']) && (int) $user['email_status'] < 0) {
-					$this->lastLoginError = 'Your account has been suspended by an administrator.';
-					return false;
+		$stmt = $this->database->pdo->prepare("
+			SELECT id, username, password, salt, email_status
+			FROM users
+			WHERE username = :id
+			LIMIT 1
+		");
+		$stmt->execute([':id' => $identifier]);
+		$user = $stmt->fetch(\PDO::FETCH_ASSOC);
+
+		if (!is_array($user) && strpos($identifier, '@') !== false) {
+			$stmtEmail = $this->database->pdo->prepare("
+				SELECT u.id, u.username, u.password, u.salt, u.email_status
+				FROM users u
+				INNER JOIN users_details ud ON ud.uid = u.id
+				WHERE LOWER(ud.email) = LOWER(:id)
+				LIMIT 1
+			");
+			$stmtEmail->execute([':id' => $identifier]);
+			$user = $stmtEmail->fetch(\PDO::FETCH_ASSOC);
+		}
+
+		if (!is_array($user)) {
+			password_verify($password, self::getDummyPasswordHash());
+			$this->lastLoginError = 'invalid_credentials';
+			return false;
+		}
+
+		$check = self::verifyPassword(
+			$password,
+			isset($user['password']) ? (string) $user['password'] : '',
+			isset($user['salt']) ? (string) $user['salt'] : null
+		);
+		if (!$check['valid']) {
+			$this->lastLoginError = 'invalid_credentials';
+			return false;
+		}
+
+		if (isset($user['email_status']) && (int) $user['email_status'] < 0) {
+			$this->lastLoginError = 'suspended';
+			return false;
+		}
+
+		if ($check['needs_rehash']) {
+			try {
+				$upgradedHash = self::hashPasswordForUpgrade($password);
+				$updateFields = [
+					'password' => $upgradedHash,
+					'updated' => Medoo::raw('NOW()'),
+				];
+				if (!isset($user['salt']) || trim((string) $user['salt']) === '') {
+					$updateFields['salt'] = bin2hex(random_bytes(8));
 				}
-
-				$sessionHash = $this->UsersSessions->getSessionId($user['id']);
-
-				if (!$sessionHash) {
-					$sessionHash = $this->UsersSessions->setSessionId($user['id']);
-				} else {
-					$sessionHash = $sessionHash["session"];
-				}
+				$this->database->update('users', $updateFields, ['id' => (int) $user['id']]);
+			} catch (\Throwable $e) {
+				error_log('Users::login password rehash warning for uid=' . (int) $user['id'] . ': ' . $e->getMessage());
 			}
 		}
-		return $sessionHash;
+
+		$this->lastLoginUsername = (string) $user['username'];
+
+		return $this->UsersSessions->setSessionId((int) $user['id']);
 	}
 
 	/**
@@ -254,8 +436,9 @@ class Users {
 	 */
 	public function register($username, $password, $email_adress, $firstName, $lastName, $phoneNumber, $registration_key, $validation_hash, $account_type, $forcePersonalRecoveryKey = false) {
 		$this->lastIssuedRecoveryKey = null;
-		$salt = $this->Helpers->generateRandomString(16);
-		$hash_password = hash('sha256', $salt . $password);
+		AuthSecurityService::ensureSchema($this->database->pdo);
+		$salt = bin2hex(random_bytes(8));
+		$hash_password = self::hashPassword((string) $password);
 
 		$user_id = null;
 		$resolvedRole = intval($account_type);
@@ -381,6 +564,21 @@ class Users {
 			'users.id' => $user_id,
 		];
 		$details = $this->database->get($this->table_name, $join, $columns, $conditions);
+
+		if (
+			is_array($details) &&
+			isset($details['llm_api_key']) &&
+			is_string($details['llm_api_key']) &&
+			strpos($details['llm_api_key'], 'enc:v1:') === 0
+		) {
+			$decrypted = Helpers::decryptAtRest($details['llm_api_key']);
+			if ($decrypted === null) {
+				error_log('Users::getUsersByUserId: Unable to decrypt llm_api_key for uid=' . (int) $user_id . ' (missing or mismatched app_key).');
+				$details['llm_api_key'] = '';
+			} else {
+				$details['llm_api_key'] = $decrypted;
+			}
+		}
 
 		return ($details);
 	}

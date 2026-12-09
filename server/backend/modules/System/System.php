@@ -66,6 +66,13 @@ class System {
 		$this->logger->addInfo("==> INFO: PANDORA\System initializing");
 		$this->initModelPerformanceVariables();
 		$this->initModelsPacakges();
+		try {
+			$seeder = new \PANDORA\PublicDatabases\DefaultDatasetsSeeder($this->database, $this->logger, $this->Config);
+			$seedSummary = $seeder->seedDefaults(false);
+			$this->logger->addInfo("==> INFO: DefaultDatasetsSeeder completed", $seedSummary);
+		} catch (\Throwable $e) {
+			$this->logger->addWarning("==> WARN: DefaultDatasetsSeeder skipped during init: " . $e->getMessage());
+		}
 	}
 
 	/** Get server CPU, RAM and other data

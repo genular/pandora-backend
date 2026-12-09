@@ -4,7 +4,7 @@
 #' @return boolean
 db.checkUserAuthToken  <- function(auth_token){
 
-    sql <- "SELECT users_sessions.id AS id, users_sessions.uid AS uid, users.salt AS salt FROM `users_sessions` INNER JOIN users ON users_sessions.uid = users.id WHERE `session` = ?auth_token LIMIT 1;"
+    sql <- "SELECT users_sessions.id AS id, users_sessions.uid AS uid, users.salt AS salt FROM `users_sessions` INNER JOIN users ON users_sessions.uid = users.id WHERE `session` = ?auth_token AND COALESCE(users.email_status, 0) >= 0 AND (users_sessions.expires_at IS NULL OR users_sessions.expires_at > NOW()) LIMIT 1;"
     query <- sqlInterpolate(databasePool, sql, auth_token = auth_token)
     results <- dbGetQuery(databasePool, query)
 

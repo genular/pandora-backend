@@ -20,14 +20,29 @@ $app->add(function (Request $request, Response $response, $next) use ($container
     // Retrieve application configuration settings.
     $config = $container->get('Noodlehaus\Config');
 
-    // Define CORS headers based on application settings and requirements.
+    // Define CORS and defensive response headers based on application settings and requirements.
+    // Strict-Transport-Security is intentionally omitted so plain-HTTP standalone Docker and LAN installs are not locked onto HTTPS.
     $headers = [
         'Access-Control-Allow-Origin' => $config->get('default.frontend.server.url'), // Allows requests from the configured frontend URL.
         'Access-Control-Allow-Credentials' => 'true', // Allows credentials to be included in the requests.
         'Access-Control-Max-Age' => '60', // Indicates how long the results of a preflight request can be cached.
         'Access-Control-Allow-Methods' => 'GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD', // Specifies the methods allowed when accessing the resource.
         'Access-Control-Allow-Headers' => 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization,Origin,Accept,X-Token,U-Path', // Specifies the headers allowed in actual requests.
+        'Access-Control-Expose-Headers' => 'Retry-After', // Exposes rate-limit Retry-After header for cross-origin clients.
+        'X-Content-Type-Options' => 'nosniff',
+        'X-Frame-Options' => 'DENY',
+        'Referrer-Policy' => 'strict-origin-when-cross-origin',
     ];
+
+    // Prevent browser or intermediary caching on auth and validation responses.
+    $requestPath = '/' . ltrim($request->getUri()->getPath(), '/');
+    if (
+        strpos($requestPath, '/backend/user/') === 0 ||
+        strpos($requestPath, '/backend/system/validation/') === 0
+    ) {
+        $headers['Cache-Control'] = 'no-store, no-cache, must-revalidate';
+        $headers['Pragma'] = 'no-cache';
+    }
 
     // Check if the current request is a pre-flight OPTIONS request.
     if (!$request->isOptions()) {

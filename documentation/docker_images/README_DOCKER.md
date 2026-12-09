@@ -132,6 +132,16 @@ docker run --rm --detach --name genular_latest_custom --tty --interactive \
 
 After starting the container, access PANDORA at `http://localhost:3010` to create your account.
 
+### Optional Security Environment Variables
+
+No extra environment variables are required for standalone `http://localhost:3010` or direct LAN installations. Both settings below are optional and persisted into `config.yml` on startup when set:
+
+- `PANDORA_TRUSTED_PROXIES`: Comma-separated list of reverse-proxy IP addresses or CIDR ranges allowed to supply forwarded client IP headers (`CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`). Defaults strictly to loopback (`127.0.0.1,::1`). Set this only when terminating traffic through a proxy on another host or Docker bridge network, for example:
+  `--env PANDORA_TRUSTED_PROXIES="127.0.0.1,::1,172.18.0.0/16"`
+- `PANDORA_APP_KEY`: Optional 32-byte symmetric key (`base64:...` or 64-character hex) enabling AES-256-GCM at-rest encryption (`enc:v1:...`) for stored per-user API keys (`users_details.llm_api_key`). Generate one with:
+  `echo "base64:$(openssl rand -base64 32)"`
+  Keep the same value across container recreations when reusing a persistent MySQL volume so previously encrypted keys remain readable.
+
 ## Helper Commands
 
 - SSH into a running container:

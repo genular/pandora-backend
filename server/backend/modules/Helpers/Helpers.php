@@ -9,6 +9,9 @@ class Helpers {
     protected $logger;
     protected $cache;
 
+    /** @var array|null */
+    private static $securityConfigCache = null;
+
     /**
      * Constructor for the Helpers class.
      * 
@@ -414,6 +417,15 @@ class Helpers {
 	            return $data;
 	        }
 
+	        // Split first header record cleanly on legacy Mac CR-only CSVs (where fgets reads past "\r")
+	        if (strpos($header, "\n") === false) {
+	            $crPos = strpos($header, "\r");
+	            if ($crPos !== false && (substr_count(substr($header, 0, $crPos), '"') & 1) === 0) {
+	                fseek($fileHandle, $crPos + 1);
+	                $header = substr($header, 0, $crPos + 1);
+	            }
+	        }
+
 	        $bom = pack("CCC", 0xef, 0xbb, 0xbf);
 	        if (strncmp($header, $bom, 3) === 0) {
 	            $this->logger->addDebug("==> BOM detected in header. Removing BOM.");
@@ -466,6 +478,7 @@ class Helpers {
 
 	            // Copy remaining lines in 1MB chunks while counting exact data lines
 	            $dataLineCount = 0;
+	            $crCount = 0;
 	            $lastByte = '';
 	            while (!feof($fileHandle)) {
 	                $chunk = fread($fileHandle, 1048576);
@@ -474,6 +487,7 @@ class Helpers {
 	                }
 	                if ($chunk !== '') {
 	                    $dataLineCount += substr_count($chunk, "\n");
+	                    $crCount += substr_count($chunk, "\r");
 	                    $lastByte = $chunk[strlen($chunk) - 1];
 	                    if (fwrite($tempFileHandle, $chunk) === false) {
 	                        $this->logger->addError("==> Error writing chunk to temporary file.");
@@ -484,9 +498,15 @@ class Helpers {
 	                    }
 	                }
 	            }
-	            $exactDataRows = ($dataLineCount === 0)
-	                ? 1
-	                : (($lastByte === "\n") ? $dataLineCount : ($dataLineCount + 1));
+	            if ($lastByte === '') {
+	                $exactDataRows = 0;
+	            } elseif ($dataLineCount === 0 && $crCount > 0) {
+	                $exactDataRows = ($lastByte === "\r") ? $crCount : ($crCount + 1);
+	            } elseif ($dataLineCount === 0) {
+	                $exactDataRows = 1;
+	            } else {
+	                $exactDataRows = ($lastByte === "\n") ? $dataLineCount : ($dataLineCount + 1);
+	            }
 	            $data['rows_total'] = $exactDataRows;
 
 	            fclose($fileHandle);
@@ -541,11 +561,18 @@ class Helpers {
 	 */
 	private function computeCsvColumnUniqueCounts(string $filePath, int $numCols, int $exactRows = 0): array {
 	    static $naTokens = [
-	        '' => true, '#N/A' => true, '#N/A N/A' => true, '#NA' => true,
-	        '-1.#IND' => true, '-1.#QNAN' => true, '-NaN' => true, '-nan' => true,
-	        '1.#IND' => true, '1.#QNAN' => true, '<NA>' => true, 'N/A' => true,
-	        'NA' => true, 'NULL' => true, 'NaN' => true, 'n/a' => true,
-	        'nan' => true, 'null' => true,
+	        '' => true, '#CALC!' => true, '#DIV/0!' => true, '#GETTING_DATA' => true,
+	        '#N/A' => true, '#N/A N/A' => true, '#NA' => true, '#NAME?' => true,
+	        '#NULL!' => true, '#NUM!' => true, '#REF!' => true, '#SPILL!' => true,
+	        '#VALUE!' => true, '+Inf' => true, '+NaN' => true, '+inf' => true,
+	        '-1.#IND' => true, '-1.#INF' => true, '-1.#QNAN' => true, '-Inf' => true,
+	        '-Infinity' => true, '-NaN' => true, '-inf' => true, '-nan' => true,
+	        '1.#IND' => true, '1.#INF' => true, '1.#QNAN' => true, '<NA>' => true,
+	        'Inf' => true, 'Infinity' => true, 'MISSING' => true, 'N.A.' => true,
+	        'N/A' => true, 'NA' => true, 'NAAN' => true, 'NULL' => true,
+	        'NaN' => true, 'NaaN' => true, 'None' => true, 'inf' => true,
+	        'missing' => true, 'n.a.' => true, 'n/a' => true, 'na' => true,
+	        'naan' => true, 'nan' => true, 'none' => true, 'null' => true,
 	    ];
 	    static $boolTokens = [
 	        'true' => true, 'True' => true, 'TRUE' => true,
@@ -748,52 +775,173 @@ class Helpers {
 	}
 
 	/**
-	 * Decrypt data from a CryptoJS json encoding string
+	 * Reset the lazily loaded default.security configuration cache.
 	 *
-	 * @param mixed $passphrase
-	 * @param mixed $jsonString
-	 * @return mixed
+	 * @return void
 	 */
-	public function cryptoJsAesDecrypt($passphrase, $jsonString) {
-		$jsondata = json_decode($jsonString, true);
-		try {
-			$salt = hex2bin($jsondata["s"]);
-			$iv = hex2bin($jsondata["iv"]);
-		} catch (Exception $e) {return null;}
-		$ct = base64_decode($jsondata["ct"]);
-		$concatedPassphrase = $passphrase . $salt;
-		$md5 = array();
-		$md5[0] = md5($concatedPassphrase, true);
-		$result = $md5[0];
-		for ($i = 1; $i < 3; $i++) {
-			$md5[$i] = md5($md5[$i - 1] . $concatedPassphrase, true);
-			$result .= $md5[$i];
-		}
-		$key = substr($result, 0, 32);
-		$data = openssl_decrypt($ct, 'aes-256-cbc', $key, true, $iv);
-		return json_decode($data, true);
+	public static function resetSecurityConfigCache(): void {
+		self::$securityConfigCache = null;
 	}
 
 	/**
-	 * Encrypt value to a cryptojs compatiable json encoding string
+	 * Retrieve a security setting, prioritizing non-empty environment variables
+	 * before falling back to default.security.<key> in config.yml.
 	 *
-	 * @param mixed $passphrase
-	 * @param mixed $value
-	 * @return string
+	 * @param string $key
+	 * @param mixed  $default
+	 * @return mixed
 	 */
-	public function cryptoJsAesEncrypt($passphrase, $value) {
-		$salt = openssl_random_pseudo_bytes(8);
-		$salted = '';
-		$dx = '';
-		while (strlen($salted) < 48) {
-			$dx = md5($dx . $passphrase . $salt, true);
-			$salted .= $dx;
+	public static function getSecurityConfig(string $key, $default = null) {
+		$envMap = [
+			'app_key' => 'PANDORA_APP_KEY',
+			'trusted_proxies' => 'PANDORA_TRUSTED_PROXIES',
+		];
+
+		if (isset($envMap[$key])) {
+			$envName = $envMap[$key];
+			if (isset($_SERVER[$envName]) && is_string($_SERVER[$envName])) {
+				$trimmed = trim($_SERVER[$envName]);
+				if ($trimmed !== '') {
+					return $trimmed;
+				}
+			}
+			$envVal = getenv($envName);
+			if (is_string($envVal)) {
+				$trimmed = trim($envVal);
+				if ($trimmed !== '') {
+					return $trimmed;
+				}
+			}
 		}
-		$key = substr($salted, 0, 32);
-		$iv = substr($salted, 32, 16);
-		$encrypted_data = openssl_encrypt(json_encode($value), 'aes-256-cbc', $key, true, $iv);
-		$data = array("ct" => base64_encode($encrypted_data), "iv" => bin2hex($iv), "s" => bin2hex($salt));
-		return json_encode($data);
+
+		if (self::$securityConfigCache === null) {
+			self::$securityConfigCache = [];
+			$configPath = realpath(__DIR__ . '/../../../../config.yml');
+			if ($configPath !== false && is_readable($configPath)) {
+				try {
+					$config = new \Noodlehaus\Config($configPath);
+					$sec = $config->get('default.security', []);
+					if (is_array($sec)) {
+						self::$securityConfigCache = $sec;
+					}
+				} catch (\Throwable $e) {
+					self::$securityConfigCache = [];
+				}
+			}
+		}
+
+		if (array_key_exists($key, self::$securityConfigCache)) {
+			$val = self::$securityConfigCache[$key];
+			if (is_array($val) && count($val) > 0) {
+				return $val;
+			}
+			if (is_string($val)) {
+				$trimmed = trim($val);
+				if ($trimmed !== '') {
+					return $trimmed;
+				}
+			}
+		}
+
+		return $default;
+	}
+
+	/**
+	 * Resolve a raw 32-byte encryption key from "base64:..." or 64-char hex format.
+	 *
+	 * @param string|null $rawKey
+	 * @return string|null Binary 32-byte key, or null when missing/invalid.
+	 */
+	private static function resolveAppKey(?string $rawKey = null): ?string {
+		$candidate = $rawKey;
+		if ($candidate === null) {
+			$cfgVal = self::getSecurityConfig('app_key', null);
+			$candidate = is_string($cfgVal) ? $cfgVal : null;
+		}
+		if ($candidate === null) {
+			return null;
+		}
+		$candidate = trim($candidate);
+		if ($candidate === '') {
+			return null;
+		}
+
+		$bin = false;
+		if (strpos($candidate, 'base64:') === 0) {
+			$bin = base64_decode(substr($candidate, 7), true);
+		} elseif (preg_match('/^[a-fA-F0-9]{64}$/', $candidate)) {
+			$bin = hex2bin($candidate);
+		}
+
+		if (!is_string($bin) || strlen($bin) !== 32) {
+			return null;
+		}
+
+		return $bin;
+	}
+
+	/**
+	 * Check whether a valid 32-byte at-rest encryption key is available.
+	 *
+	 * @param string|null $rawKey
+	 * @return bool
+	 */
+	public static function hasAppKey(?string $rawKey = null): bool {
+		return self::resolveAppKey($rawKey) !== null;
+	}
+
+	/**
+	 * Encrypt a plaintext string using authenticated AES-256-GCM.
+	 * Fails closed with RuntimeException when no valid 32-byte key is configured.
+	 *
+	 * @param string      $plaintext
+	 * @param string|null $rawKey
+	 * @return string Envelope formatted as "enc:v1:<base64(iv|tag|ciphertext)>".
+	 */
+	public static function encryptAtRest(string $plaintext, ?string $rawKey = null): string {
+		$key = self::resolveAppKey($rawKey);
+		if ($key === null) {
+			throw new \RuntimeException('PANDORA_APP_KEY / default.security.app_key is not configured or invalid (expected 32-byte base64:... or 64-char hex).');
+		}
+
+		$iv = random_bytes(12);
+		$tag = '';
+		$ciphertext = openssl_encrypt($plaintext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, '', 16);
+		if (!is_string($ciphertext) || strlen($tag) !== 16) {
+			throw new \RuntimeException('Failed to encrypt value with AES-256-GCM.');
+		}
+
+		return 'enc:v1:' . base64_encode($iv . $tag . $ciphertext);
+	}
+
+	/**
+	 * Decrypt an "enc:v1:..." AES-256-GCM envelope.
+	 *
+	 * @param string      $ciphertext
+	 * @param string|null $rawKey
+	 * @return string|null Plaintext on success, or null if invalid/tampered/unconfigured.
+	 */
+	public static function decryptAtRest(string $ciphertext, ?string $rawKey = null): ?string {
+		if (strpos($ciphertext, 'enc:v1:') !== 0) {
+			return null;
+		}
+
+		$key = self::resolveAppKey($rawKey);
+		if ($key === null) {
+			return null;
+		}
+
+		$raw = base64_decode(substr($ciphertext, 7), true);
+		if (!is_string($raw) || strlen($raw) < 28) {
+			return null;
+		}
+
+		$iv = substr($raw, 0, 12);
+		$tag = substr($raw, 12, 16);
+		$ct = (strlen($raw) > 28) ? substr($raw, 28) : '';
+		$plain = openssl_decrypt($ct, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+
+		return ($plain === false) ? null : $plain;
 	}
 
 	/**
@@ -862,7 +1010,7 @@ class Helpers {
 		$charactersLength = strlen($characters);
 		$randomString = '';
 		for ($i = 0; $i < $length; $i++) {
-			$randomString .= $characters[rand(0, $charactersLength - 1)];
+			$randomString .= $characters[random_int(0, $charactersLength - 1)];
 		}
 		return $randomString;
 	}

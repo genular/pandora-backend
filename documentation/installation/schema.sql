@@ -377,7 +377,7 @@ CREATE TABLE `servers` (
 CREATE TABLE `users` (
   `id` int(11) NOT NULL,
   `username` varchar(255) DEFAULT NULL,
-  `password` char(64) DEFAULT NULL,
+  `password` varchar(255) DEFAULT NULL,
   `salt` char(16) DEFAULT NULL,
   `validation_hash` char(32) DEFAULT NULL COMMENT 'Email Validation hash',
   `email_status` tinyint(1) DEFAULT NULL COMMENT '1 - Confirmed\n0 - Unconfirmed',
@@ -416,7 +416,7 @@ CREATE TABLE `users_details` (
   `phone` varchar(255) DEFAULT NULL,
   `account_type` tinyint(1) DEFAULT NULL COMMENT '1 - Global Administrator\n2 - User\n3 - Organization Administrator\n4 - Organization User',
   `registration_key` char(32) DEFAULT NULL COMMENT 'API Key used for registration',
-  `llm_api_key` varchar(255) DEFAULT NULL COMMENT 'LLM API Key',
+  `llm_api_key` text DEFAULT NULL COMMENT 'LLM API Key',
   `llm_api_endpoint` varchar(255) DEFAULT NULL COMMENT 'LLM API Endpoint URL',
   `created` datetime DEFAULT NULL,
   `updated` datetime DEFAULT NULL
@@ -484,7 +484,9 @@ CREATE TABLE `users_sessions` (
   `uid` int(11) DEFAULT NULL COMMENT 'User ID',
   `session` char(64) DEFAULT NULL COMMENT 'Session Token',
   `remote_ip` varchar(45) DEFAULT NULL COMMENT 'IP used for Login',
-  `created` datetime DEFAULT NULL COMMENT 'Session created Time'
+  `created` datetime DEFAULT NULL COMMENT 'Session created Time',
+  `last_seen` datetime DEFAULT NULL COMMENT 'Last activity timestamp',
+  `expires_at` datetime DEFAULT NULL COMMENT 'Session expiration timestamp'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci COMMENT='Login Sessions for all users';
 
 --
@@ -676,7 +678,8 @@ ALTER TABLE `users_organization`
 --
 ALTER TABLE `users_sessions`
   ADD PRIMARY KEY (`id`),
-  ADD UNIQUE KEY `session_UNIQUE` (`session`);
+  ADD UNIQUE KEY `session_UNIQUE` (`session`),
+  ADD KEY `idx_users_sessions_uid_expires` (`uid`, `expires_at`);
 
 --
 -- AUTO_INCREMENT for dumped tables
@@ -896,6 +899,43 @@ ON DUPLICATE KEY UPDATE
   `licenses` = VALUES(`licenses`),
   `r_version` = VALUES(`r_version`),
   `installed` = VALUES(`installed`);
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `auth_rate_limits`
+--
+
+CREATE TABLE IF NOT EXISTS `auth_rate_limits` (
+  `bucket_key` char(64) NOT NULL,
+  `bucket_type` varchar(32) NOT NULL,
+  `hits` int(10) unsigned NOT NULL DEFAULT 0,
+  `first_hit_at` datetime NOT NULL,
+  `last_hit_at` datetime NOT NULL,
+  `locked_until` datetime DEFAULT NULL,
+  PRIMARY KEY (`bucket_key`),
+  KEY `idx_auth_rate_limits_type_last` (`bucket_type`, `last_hit_at`),
+  KEY `idx_auth_rate_limits_locked` (`locked_until`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `auth_captcha_challenges`
+--
+
+CREATE TABLE IF NOT EXISTS `auth_captcha_challenges` (
+  `id` char(32) NOT NULL,
+  `purpose` varchar(16) NOT NULL,
+  `salt` char(32) NOT NULL,
+  `code_hash` char(64) NOT NULL,
+  `ip_hash` char(64) NOT NULL,
+  `expires_at` datetime NOT NULL,
+  `created_at` datetime NOT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_auth_captcha_expires` (`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 COMMIT;
 
 /*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;

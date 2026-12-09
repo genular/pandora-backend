@@ -44,12 +44,12 @@ pandora$handle$plots$editing$overview$getAvaliableColumns <- expression(
 
         cache_dir <- resolve_plots_cache_dir()
         profile_hash <- digest::digest(
-            paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_overview_getAvaliableColumns_profile_v3"),
+            paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_overview_getAvaliableColumns_profile_v4"),
             algo = "md5",
             serialize = FALSE
         )
         save_obj_hash_prefix <- digest::digest(
-            paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_overview_getAvaliableColumns_hash_v3"),
+            paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_overview_getAvaliableColumns_hash_v4"),
             algo = "md5",
             serialize = FALSE
         )
@@ -109,14 +109,19 @@ pandora$handle$plots$editing$overview$getAvaliableColumns <- expression(
         # Step 4 - Load Dataset (fast C reader; string trimming performed in single-pass profiler)
         message("==> Step 4: Loading dataset")
         step_time <- Sys.time()
-        dataset <- data.table::fread(selectedFilePath, header = TRUE, sep = ",", stringsAsFactors = FALSE, data.table = FALSE)
+        na_strings_vec <- if (exists("PANDORA_NA_STRINGS")) {
+            PANDORA_NA_STRINGS
+        } else {
+            c("", "NA", "na", "N/A", "n/a", "NaN", "nan", "NaaN", "naan", "NULL", "null", "None", "none", "missing", "#N/A", "#VALUE!", "#REF!", "#DIV/0!", "#NAME?", "#NUM!")
+        }
+        dataset <- data.table::fread(selectedFilePath, header = TRUE, sep = ",", na.strings = na_strings_vec, stringsAsFactors = FALSE, data.table = FALSE)
         message("==> Completed Step 4: Dataset loaded in ", Sys.time() - step_time)
 
 
         # Step 5 & 6 - Single-pass vectorized column profiler & dataset summary
         message("==> Step 5: Profiling columns and computing summary")
         step_time <- Sys.time()
-        missing_tokens <- c("", "NA", "NaN", "N/A", "na", "nan", "n/a", "null", "NULL", "#N/A")
+        missing_tokens <- na_strings_vec
         id_name_pattern <- "^(id|sample[_ .-]?id|patient[_ .-]?id|subject[_ .-]?id|row[_ .-]?id|index|accession|barcode|uuid|case[_ .-]?id)$"
 
         total_rows <- as.integer(nrow(dataset))

@@ -18,6 +18,7 @@ $app->add(new TokenAuthentication([
 		'/backend/user/register',
 		'/backend/user/reset',
 		'/backend/user/password-reset',
+		'/backend/user/captcha',
 		'/backend/system/status/*',
 		'/backend/system/cron/*',
 		'/backend/system/servers/*',
@@ -65,6 +66,7 @@ $app->add(new TokenAuthentication([
 		];
 		return $response->withJson($output, $status);
 	},
+	// Explicitly kept false to preserve standalone Docker and plain-HTTP localhost/LAN installs
 	'secure' => false,
 	'relaxed' => ['127.0.0.1', 'localhost', 'localhost:3010'],
 	'header' => 'X-TOKEN',

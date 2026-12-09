@@ -296,6 +296,14 @@ $app->post('/backend/admin/public-datasets/save', function (Request $request, Re
     });
 });
 
+$app->post('/backend/admin/public-datasets/sync-defaults', function (Request $request, Response $response) use ($pandoraHandleAdminCall, $pandoraParseAdminPayload) {
+    return $pandoraHandleAdminCall($this, $request, $response, function (AdminService $admin, int $uid, string $sessId, string $ip) use ($request, $pandoraParseAdminPayload) {
+        $payload = $pandoraParseAdminPayload($request);
+        $refresh = !isset($payload['refresh_metadata']) || !empty($payload['refresh_metadata']);
+        return $admin->syncDefaultPublicDatasets($uid, $refresh, $ip);
+    });
+});
+
 $app->post('/backend/admin/public-datasets/delete', function (Request $request, Response $response) use ($pandoraHandleAdminCall, $pandoraParseAdminPayload) {
     return $pandoraHandleAdminCall($this, $request, $response, function (AdminService $admin, int $uid, string $sessId, string $ip) use ($request, $pandoraParseAdminPayload) {
         $payload = $pandoraParseAdminPayload($request);

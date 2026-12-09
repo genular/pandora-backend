@@ -161,11 +161,7 @@ class AdminService
      */
     public static function generatePersonalRecoveryKey(): string
     {
-        try {
-            return 'pdr_' . bin2hex(random_bytes(14));
-        } catch (\Throwable $e) {
-            return 'pdr_' . substr(hash('sha256', uniqid('pdr', true) . microtime(true)), 0, 28);
-        }
+        return 'pdr_' . bin2hex(random_bytes(14));
     }
 
     /**
@@ -1312,8 +1308,9 @@ class AdminService
         if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
             throw new \InvalidArgumentException('A valid email address is required.');
         }
-        if (strlen($password) < 6) {
-            throw new \InvalidArgumentException('Password must be at least 6 characters.');
+        $passwordCharLen = function_exists('mb_strlen') ? mb_strlen($password, 'UTF-8') : strlen($password);
+        if ($passwordCharLen < \PANDORA\Users\Users::PASSWORD_MIN_LENGTH || strlen($password) > \PANDORA\Users\Users::PASSWORD_MAX_LENGTH) {
+            throw new \InvalidArgumentException('Password must be between 8 and 128 characters.');
         }
         if ($firstName === '' || $lastName === '') {
             throw new \InvalidArgumentException('First name and last name are required.');
@@ -1326,9 +1323,10 @@ class AdminService
             throw new \InvalidArgumentException('Email address is already registered.');
         }
 
-        $salt = $this->Helpers->generateRandomString(16);
-        $hashPassword = hash('sha256', $salt . $password);
-        $validationHash = md5($username . $email . $firstName . microtime(true));
+        AuthSecurityService::ensureSchema($this->database->pdo);
+        $salt = bin2hex(random_bytes(8));
+        $hashPassword = \PANDORA\Users\Users::hashPassword($password);
+        $validationHash = bin2hex(random_bytes(16));
         $recoveryKey = self::generatePersonalRecoveryKey();
 
         $this->database->insert('users', [
@@ -1517,12 +1515,16 @@ class AdminService
         if ($plainToApply === '') {
             $generatedTemporary = true;
             $plainToApply = 'Pdr!' . substr(bin2hex(random_bytes(6)), 0, 10);
-        } elseif (strlen($plainToApply) < 6) {
-            throw new \InvalidArgumentException('Password must be at least 6 characters.');
+        } elseif (
+            (function_exists('mb_strlen') ? mb_strlen($plainToApply, 'UTF-8') : strlen($plainToApply)) < \PANDORA\Users\Users::PASSWORD_MIN_LENGTH ||
+            strlen($plainToApply) > \PANDORA\Users\Users::PASSWORD_MAX_LENGTH
+        ) {
+            throw new \InvalidArgumentException('Password must be between 8 and 128 characters.');
         }
 
-        $salt = $this->Helpers->generateRandomString(16);
-        $hashPassword = hash('sha256', $salt . $plainToApply);
+        AuthSecurityService::ensureSchema($this->database->pdo);
+        $salt = bin2hex(random_bytes(8));
+        $hashPassword = \PANDORA\Users\Users::hashPassword($plainToApply);
         $this->database->update('users', [
             'password' => $hashPassword,
             'salt' => $salt,
@@ -2658,6 +2660,9 @@ class AdminService
 
     public function listPublicDatasets(): array
     {
+        $seeder = new \PANDORA\PublicDatabases\DefaultDatasetsSeeder($this->database, $this->logger, $this->Config);
+        $seeder->ensureSeededOnceIfEmpty();
+
         $rows = $this->database->pdo->query("
             SELECT
                 pd.id,
@@ -2676,7 +2681,7 @@ class AdminService
                 u.username AS publisher_username
             FROM public_databases pd
             LEFT JOIN users u ON pd.uid = u.id
-            ORDER BY pd.id DESC
+            ORDER BY pd.uid IS NULL ASC, pd.id ASC
         ")->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
         foreach ($rows as &$r) {
@@ -2684,11 +2689,36 @@ class AdminService
             $r['uid'] = $r['uid'] !== null ? (int) $r['uid'] : null;
             $r['rows'] = (int) ($r['rows'] ?? 0);
             $r['columns'] = (int) ($r['columns'] ?? 0);
-            $r['sparsity'] = $r['sparsity'] !== null ? round((float) $r['sparsity'], 4) : null;
+            $r['sparsity'] = $r['sparsity'] !== null ? round((float) $r['sparsity'], 2) : null;
         }
         unset($r);
 
         return ['items' => $rows, 'total' => count($rows)];
+    }
+
+    /**
+     * Restores / refreshes bundled default benchmark atlas datasets into public_databases and storage.
+     */
+    public function syncDefaultPublicDatasets(int $actorUid, bool $refreshMetadata = true, string $ip = ''): array
+    {
+        $seeder = new \PANDORA\PublicDatabases\DefaultDatasetsSeeder($this->database, $this->logger, $this->Config);
+        $summary = $seeder->seedDefaults($refreshMetadata);
+
+        $this->recordAudit(
+            $actorUid,
+            'public_dataset.defaults_synced',
+            'Default Benchmark Atlas',
+            sprintf(
+                'Synced default public benchmark atlas (%d inserted, %d updated, %d archives synced)',
+                (int) $summary['inserted'],
+                (int) $summary['updated'],
+                (int) $summary['archives_synced']
+            ),
+            $summary,
+            $ip
+        );
+
+        return $summary;
     }
 
     /**

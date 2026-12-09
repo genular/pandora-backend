@@ -236,11 +236,11 @@ public static function updateNginxConfig($arguments, $updatePorts) {
 				$arguments = json_decode($argument, true);
 
 				// Check for environment variables
-				$frontendUrl = getenv('SERVER_FRONTEND_URL') ?: $arguments['default']['frontend']['server']['url'];
+				$frontendUrl = getenv('SERVER_FRONTEND_URL') ?: ($arguments['default']['frontend']['server']['url'] ?? null);
 
-				$backendUrl = getenv('SERVER_BACKEND_URL') ?: $arguments['default']['backend']['server']['url'];
-				$analysisUrl = getenv('SERVER_ANALYSIS_URL') ?: $arguments['default']['analysis']['server']['url'];
-				$plotsUrl = getenv('SERVER_PLOTS_URL') ?: $arguments['default']['plots']['server']['url'];
+				$backendUrl = getenv('SERVER_BACKEND_URL') ?: ($arguments['default']['backend']['server']['url'] ?? null);
+				$analysisUrl = getenv('SERVER_ANALYSIS_URL') ?: ($arguments['default']['analysis']['server']['url'] ?? null);
+				$plotsUrl = getenv('SERVER_PLOTS_URL') ?: ($arguments['default']['plots']['server']['url'] ?? null);
 
 				// Update $arguments with the environment variable values if they are set
 				if ($frontendUrl) {
@@ -256,11 +256,44 @@ public static function updateNginxConfig($arguments, $updatePorts) {
 					$arguments['default']['plots']['server']['url'] = $plotsUrl;
 				}
 
+				// Bridge optional security env vars into config.yml without clearing pre-existing values when unset
+				$envAppKey = getenv('PANDORA_APP_KEY');
+				$envAppKey = is_string($envAppKey) ? trim($envAppKey) : '';
+				$envTrustedProxies = getenv('PANDORA_TRUSTED_PROXIES');
+				$trustedProxiesList = [];
+				if (is_string($envTrustedProxies) && trim($envTrustedProxies) !== '') {
+					foreach (explode(',', $envTrustedProxies) as $proxyEntry) {
+						$proxyEntry = trim($proxyEntry);
+						if ($proxyEntry !== '') {
+							$trustedProxiesList[] = $proxyEntry;
+						}
+					}
+				}
+
+				if ($envAppKey !== '') {
+					$arguments['default']['security']['app_key'] = $envAppKey;
+				} elseif (isset($arguments['default']['security']['app_key']) && trim((string) $arguments['default']['security']['app_key']) === '') {
+					unset($arguments['default']['security']['app_key']);
+				}
+
+				if (count($trustedProxiesList) > 0) {
+					$arguments['default']['security']['trusted_proxies'] = $trustedProxiesList;
+				} elseif (isset($arguments['default']['security']['trusted_proxies']) && empty($arguments['default']['security']['trusted_proxies'])) {
+					unset($arguments['default']['security']['trusted_proxies']);
+				}
+
+				if (isset($arguments['default']['security']) && empty($arguments['default']['security'])) {
+					unset($arguments['default']['security']);
+				}
+
 				$config_path = realpath(__DIR__ . '/../../../../config.yml');
 				$config = new \Noodlehaus\Config($config_path);
 				$config = $config->all();
 
 				$result = self::array_merge_recursive_distinct($config, $arguments);
+				if (count($trustedProxiesList) > 0) {
+					$result['default']['security']['trusted_proxies'] = $trustedProxiesList;
+				}
 
 				// Check if all environment variables are set before updating Nginx
 				if ($frontendUrl || $backendUrl || $analysisUrl || $plotsUrl) {
