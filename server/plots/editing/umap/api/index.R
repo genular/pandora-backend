@@ -1,5 +1,4 @@
-#* Generate umap plot
-#* @serializer contentType list(type='image/png')
+#* Generate UMAP plot with endotype clustering, marker differential table, heatmap & SIMON handoff
 #' @post /plots/editing/umap/renderPlot
 pandora$handle$plots$editing$umap$renderPlot <- expression(
     function(req, res, ...){
@@ -12,13 +11,28 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
             umap_plot = list(
                 main_plot = list(name = NULL, train = NULL)
             ),
+            umap_cluster_plot = NULL, umap_cluster_plot_png = NULL,
+            umap_cluster_heatmap_plot = NULL, umap_cluster_heatmap_plot_png = NULL,
+            cluster_marker_heatmap = NULL, cluster_marker_heatmap_png = NULL,
+            cluster_features_means = NULL, cluster_features_means_png = NULL,
+            cluster_features_means_separated = NULL, cluster_features_means_separated_png = NULL,
+            markerTable = list(),
+            markerSummary = NULL,
+            avg_silhouette_score = NULL,
+            modularity = NULL,
+            num_clusters = NULL,
+            clusterSpace = NULL,
+            clusteringMethod = NULL,
+            saveDatasetHash = NULL,
+            saveMarkerTableHash = NULL,
+            simonHandoff = NULL,
             interactiveData = stats::setNames(list(), character(0))
         )
 
-        cache_dir <- if (exists("get_plots_cache_dir", mode = "function")) {
+        cache_dir <- if (exists("resolve_plots_cache_dir", mode = "function")) {
+            resolve_plots_cache_dir()
+        } else if (exists("get_plots_cache_dir", mode = "function")) {
             get_plots_cache_dir()
-        } else if (exists("PLOTS_CACHE_DIR")) {
-            PLOTS_CACHE_DIR
         } else {
             tempdir(check = TRUE)
         }
@@ -31,6 +45,23 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
             tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
             on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
             save(data, file = tmp_f)
+            tryCatch(Sys.chmod(tmp_f, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            if (!file.rename(tmp_f, path)) {
+                file.copy(tmp_f, path, overwrite = TRUE)
+                unlink(tmp_f)
+            }
+            tryCatch(Sys.chmod(path, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            invisible(path)
+        }
+
+        safe_atomic_write_csv <- function(df, path) {
+            if (exists("atomicWriteCSV", mode = "function")) {
+                return(atomicWriteCSV(df, path))
+            }
+            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0777")
+            tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
+            on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
+            utils::write.csv(df, file = tmp_f, row.names = FALSE, na = "")
             tryCatch(Sys.chmod(tmp_f, mode = "0666", use_umask = FALSE), error = function(e) NULL)
             if (!file.rename(tmp_f, path)) {
                 file.copy(tmp_f, path, overwrite = TRUE)
@@ -121,6 +152,8 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
         if("settings" %in% names(args)){
             settings <- jsonlite::fromJSON(args$settings)
         }
+        if (!is.list(settings)) settings <- list()
+
         if(is_var_empty(settings$selectedColumns) == TRUE){
             settings$selectedColumns = NULL
         }
@@ -133,8 +166,8 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
         if(is_var_empty(settings$groupingVariables) == TRUE){
             settings$groupingVariables = NULL
         }
-        if(is_var_empty(settings$preProcessDataset) == TRUE || is.logical(settings$preProcessDataset)){
-            settings$preProcessDataset = NULL
+        if(is_var_empty(settings$colorVariables) == TRUE){
+            settings$colorVariables = NULL
         }
         if(is_var_empty(settings$fontSize) == TRUE){
             settings$fontSize <- 12
@@ -166,9 +199,6 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
         if(is_var_empty(settings$selectedPartitionSplit) == TRUE){
             settings$selectedPartitionSplit <- 85
         }
-        if(is_var_empty(settings$knn_clusters) == TRUE){
-            settings$knn_clusters <- 2
-        }
         if(is_var_empty(settings$pca_clusters) == TRUE){
             settings$pca_clusters <- 25
         }
@@ -182,26 +212,18 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
             settings$categoricalVariables <- FALSE
         }
 
-        plot_unique_hash <- list(
-            umap_plot = list(
-                main_plot = list(
-                    train = digest::digest(paste0(selectedFileID, "_",args$settings,"_umap_plot_main_plot_train"), algo="md5", serialize=F)
-                )
-            ),
+        settings <- normalize_clustering_settings(settings, default_space_mode = "auto_umap", default_knn = 30L)
 
-            saveObjectHash = digest::digest(paste0(selectedFileID, "_",args$settings,"_editing_umap_render_plot"), algo="md5", serialize=F)
-        )
-
-        if(!is.null(settings$groupingVariables)){
-            for(groupVariable in settings$groupingVariables){
-                res.data$umap_plot[[groupVariable]] <- list(name = NULL, train = NULL, test = NULL, text = NULL)
-
-                plot_unique_hash$umap_plot[[groupVariable]]$train <- digest::digest(paste0(selectedFileID, "_",args$settings,"_umap_plot_train",groupVariable), algo="md5", serialize=F)
-                plot_unique_hash$umap_plot[[groupVariable]]$test <- digest::digest(paste0(selectedFileID, "_",args$settings,"_umap_plot_test",groupVariable), algo="md5", serialize=F)
-            }
+        force_refresh <- isTRUE(if (is.list(settings)) settings$forceRefresh else FALSE) ||
+            isTRUE(if ("forceRefresh" %in% names(args)) args$forceRefresh else FALSE) ||
+            identical(tolower(trimws(as.character(if ("forceRefresh" %in% names(args)) args$forceRefresh else "")[1])), "true")
+        settings_for_hash <- settings
+        if (is.list(settings_for_hash)) {
+            settings_for_hash$forceRefresh <- NULL
         }
+        settings_hash_str <- jsonlite::toJSON(settings_for_hash, auto_unbox = TRUE, null = "null")
 
-        # Step 1 - Get file details from database
+        # Step 1 - Get file details from database (include file identity in cache key)
         message("==> Retrieving file details from database")
         db_time <- Sys.time()
 
@@ -209,6 +231,53 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
         if (is.null(selectedFileDetails) || nrow(selectedFileDetails) == 0L) {
             return(list(success = FALSE, message = FALSE))
         }
+        file_identity <- paste(c(
+            as.character(selectedFileDetails[1, ]$file_path),
+            if ("file_size" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$file_size) else "",
+            if ("updated" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$updated) else ""
+        ), collapse = "|")
+        cache_key_base <- paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_v3")
+
+        plot_unique_hash <- list(
+            umap_plot = list(
+                main_plot = list(
+                    train = digest::digest(paste0(cache_key_base, "_umap_plot_main_plot_train"), algo="md5", serialize=F)
+                )
+            ),
+            umap_cluster_plot = digest::digest(paste0(cache_key_base, "_umap_cluster_plot"), algo="md5", serialize=F),
+            umap_cluster_heatmap_plot = digest::digest(paste0(cache_key_base, "_umap_cluster_heatmap_plot"), algo="md5", serialize=F),
+            cluster_marker_heatmap = digest::digest(paste0(cache_key_base, "_umap_cluster_marker_heatmap"), algo="md5", serialize=F),
+            cluster_features_means = digest::digest(paste0(cache_key_base, "_umap_cluster_features_means"), algo="md5", serialize=F),
+            cluster_features_means_separated = digest::digest(paste0(cache_key_base, "_umap_cluster_features_means_separated"), algo="md5", serialize=F),
+            saveObjectHash = digest::digest(paste0(cache_key_base, "_editing_umap_render_plot"), algo="md5", serialize=F),
+            saveDatasetHash = digest::digest(paste0(cache_key_base, "_editing_umap_dataset_export"), algo="md5", serialize=F),
+            saveMarkerTableHash = digest::digest(paste0(cache_key_base, "_editing_umap_marker_table"), algo="md5", serialize=F)
+        )
+
+        if(!is.null(settings$groupingVariables)){
+            for(groupVariable in settings$groupingVariables){
+                res.data$umap_plot[[groupVariable]] <- list(name = NULL, train = NULL, test = NULL, text = NULL)
+
+                plot_unique_hash$umap_plot[[groupVariable]]$train <- digest::digest(paste0(cache_key_base, "_umap_plot_train",groupVariable), algo="md5", serialize=F)
+                plot_unique_hash$umap_plot[[groupVariable]]$test <- digest::digest(paste0(cache_key_base, "_umap_plot_test",groupVariable), algo="md5", serialize=F)
+            }
+        }
+
+        resp_cache_path <- file.path(cache_dir, paste0("umap_resp_v3_", digest::digest(cache_key_base, algo = "md5", serialize = FALSE), ".rds"))
+        if (isTRUE(force_refresh)) {
+            if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
+        } else if (file.exists(resp_cache_path)) {
+            resp_check <- tryCatch(readRDS(resp_cache_path), error = function(e) NULL)
+            ds_hash_ok <- !is.null(resp_check$message$saveDatasetHash) &&
+                file.exists(file.path(cache_dir, paste0(resp_check$message$saveDatasetHash, ".csv")))
+            mt_hash_ok <- is.null(resp_check$message$saveMarkerTableHash) ||
+                file.exists(file.path(cache_dir, paste0(resp_check$message$saveMarkerTableHash, ".csv")))
+            if (is.list(resp_check) && isTRUE(resp_check$success) && ds_hash_ok && mt_hash_ok) {
+                message("==> Serving UMAP response from cache")
+                return(resp_check)
+            }
+        }
+
         selectedFilePath <- downloadDataset(selectedFileDetails[1,]$file_path)
         if (isFALSE(selectedFilePath) || is.na(selectedFilePath)) {
             return(list(success = FALSE, message = FALSE))
@@ -218,37 +287,118 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
         # Step 2 - Process file header
         message("==> Processing file header")
         header_time <- Sys.time()
-        fileHeader <- jsonlite::fromJSON(selectedFileDetails[1,]$details)
-        fileHeader <- plyr::ldply (fileHeader$header$formatted, data.frame)
-        fileHeader <- subset (fileHeader, select = -c(.id))
-
-        fileHeader <- fileHeader %>% mutate(unique_count = as.numeric(unique_count)) %>% mutate(position = as.numeric(position))
-        fileHeader$remapped = as.character(fileHeader$remapped)
-        fileHeader$original = as.character(fileHeader$original)
+        fileHeaderRaw <- jsonlite::fromJSON(selectedFileDetails[1,]$details)
+        fmt_hdr <- fileHeaderRaw$header$formatted
+        if (is.null(fmt_hdr) || length(fmt_hdr) == 0L) {
+            fileHeader <- data.frame(
+                original = character(0),
+                position = numeric(0),
+                remapped = character(0),
+                unique_count = numeric(0),
+                stringsAsFactors = FALSE
+            )
+        } else if (is.data.frame(fmt_hdr)) {
+            fileHeader <- as.data.frame(fmt_hdr, stringsAsFactors = FALSE)
+        } else {
+            fmt_rows <- lapply(fmt_hdr, function(el) {
+                if (is.null(el) || length(el) == 0L) return(NULL)
+                if (is.atomic(el) && !is.null(names(el))) el <- as.list(el)
+                if (!is.list(el) || length(el) == 0L) return(NULL)
+                el_clean <- lapply(el, function(v) {
+                    if (is.null(v) || length(v) == 0L) return(NA)
+                    if (is.list(v)) {
+                        v <- unlist(v, use.names = FALSE)
+                        if (length(v) == 0L) return(NA)
+                    }
+                    v[[1L]]
+                })
+                if (length(el_clean) == 0L) return(NULL)
+                as.data.frame(el_clean, stringsAsFactors = FALSE)
+            })
+            fmt_rows <- Filter(Negate(is.null), fmt_rows)
+            fileHeader <- if (length(fmt_rows) > 0L) {
+                as.data.frame(data.table::rbindlist(fmt_rows, fill = TRUE), stringsAsFactors = FALSE)
+            } else {
+                data.frame(original = character(0), position = numeric(0), remapped = character(0), unique_count = numeric(0), stringsAsFactors = FALSE)
+            }
+        }
+        if (".id" %in% names(fileHeader)) {
+            fileHeader$.id <- NULL
+        }
+        for (req_col in c("remapped", "original")) {
+            if (!(req_col %in% names(fileHeader))) {
+                fileHeader[[req_col]] <- if (nrow(fileHeader) == 0L) character(0) else NA_character_
+            }
+            if (is.data.frame(fileHeader[[req_col]])) {
+                df_col <- fileHeader[[req_col]]
+                fileHeader[[req_col]] <- if (ncol(df_col) == 0L) {
+                    rep(NA_character_, nrow(fileHeader))
+                } else {
+                    vapply(seq_len(nrow(df_col)), function(i) {
+                        v <- unlist(df_col[i, , drop = FALSE], recursive = TRUE, use.names = FALSE)
+                        if (length(v) > 0L) v <- v[!is.na(v)]
+                        if (length(v) == 0L) return(NA_character_)
+                        as.character(v[[1L]])
+                    }, character(1))
+                }
+            } else if (is.list(fileHeader[[req_col]])) {
+                fileHeader[[req_col]] <- vapply(fileHeader[[req_col]], function(v) {
+                    if (is.null(v) || length(v) == 0L) return(NA_character_)
+                    if (is.list(v)) {
+                        v <- unlist(v, use.names = FALSE)
+                        if (length(v) == 0L) return(NA_character_)
+                    }
+                    as.character(v[[1L]])
+                }, character(1))
+            } else {
+                fileHeader[[req_col]] <- as.character(fileHeader[[req_col]])
+            }
+            fileHeader[[req_col]][is.na(fileHeader[[req_col]])] <- ""
+        }
+        for (req_col in c("unique_count", "position")) {
+            if (!(req_col %in% names(fileHeader))) {
+                fileHeader[[req_col]] <- if (nrow(fileHeader) == 0L) numeric(0) else NA_real_
+            }
+            if (is.data.frame(fileHeader[[req_col]])) {
+                df_col <- fileHeader[[req_col]]
+                fileHeader[[req_col]] <- if (ncol(df_col) == 0L) {
+                    rep(NA_real_, nrow(fileHeader))
+                } else {
+                    vapply(seq_len(nrow(df_col)), function(i) {
+                        v <- unlist(df_col[i, , drop = FALSE], recursive = TRUE, use.names = FALSE)
+                        if (length(v) > 0L) v <- v[!is.na(v)]
+                        if (length(v) == 0L) return(NA_real_)
+                        suppressWarnings(as.numeric(v[[1L]]))
+                    }, numeric(1))
+                }
+            } else if (is.list(fileHeader[[req_col]])) {
+                fileHeader[[req_col]] <- vapply(fileHeader[[req_col]], function(v) {
+                    if (is.null(v) || length(v) == 0L) return(NA_real_)
+                    if (is.list(v)) {
+                        v <- unlist(v, use.names = FALSE)
+                        if (length(v) == 0L) return(NA_real_)
+                    }
+                    suppressWarnings(as.numeric(v[[1L]]))
+                }, numeric(1))
+            } else {
+                fileHeader[[req_col]] <- suppressWarnings(as.numeric(fileHeader[[req_col]]))
+            }
+        }
+        orig_by_remapped <- umap_build_orig_by_remapped(fileHeader)
         message("==> Processed file header in ", Sys.time() - header_time)
 
         # Step 3 - Filter grouping variables in settings
         message("==> Filtering grouping variables")
         group_time <- Sys.time()
+        auto_select_cols <- is_null(settings$selectedColumns)
         if(!is.null(settings$groupingVariables)){
             settings$groupingVariables <- fileHeader %>% filter(remapped %in% settings$groupingVariables)
             settings$groupingVariables <- settings$groupingVariables$remapped
         }
 
-        # If no columns are selected, select by cutoff size
-        if(is_null(settings$selectedColumns)) {
-            cutoff_n <- max(2L, as.integer(settings$cutOffColumnSize))
-            selectedColumns <- fileHeader %>%
-                arrange(desc(unique_count), position) %>%
-                slice_head(n = cutoff_n) %>%
-                arrange(position) %>%
-                select(remapped)
-            settings$selectedColumns <- selectedColumns$remapped
-        }
-
         # Remove grouping variables from selectedColumns, excludedColumns, and colorVariables
         if(!is_null(settings$groupingVariables)) {
-            if(!is_null(settings$selectedColumns)) {
+            if(!auto_select_cols && !is_null(settings$selectedColumns)) {
                 settings$selectedColumns <- setdiff(settings$selectedColumns, settings$groupingVariables)
             }
             if(!is_null(settings$excludedColumns)) {
@@ -260,7 +410,7 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
         }
 
         # Remove any excluded columns from selected columns
-        if(!is_null(settings$excludedColumns)) {
+        if(!auto_select_cols && !is_null(settings$excludedColumns)) {
             settings$selectedColumns <- setdiff(settings$selectedColumns, settings$excludedColumns)
         }
         message("==> Grouping variables filtered in ", Sys.time() - group_time)
@@ -269,7 +419,53 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
         message("==> Loading dataset")
         load_data_time <- Sys.time()
         dataset <- loadDataFromFileSystem(selectedFilePath, header = TRUE, sep = ',', stringsAsFactors = FALSE, data.table = FALSE, retype = FALSE)
-        dataset_raw <- dataset[, names(dataset) %in% c(settings$selectedColumns, settings$groupingVariables), drop = FALSE]
+        # Drop wholly non-numeric candidate feature columns (e.g. string sample_id) before castAllStringsToNA() and complete.cases()
+        # while keeping full `dataset` intact for build_sample_labels() and preserving groupingVariables/colorVariables
+        cand_pool <- if (auto_select_cols) {
+            setdiff(fileHeader$remapped, unique(c(settings$groupingVariables, settings$excludedColumns)))
+        } else {
+            as.character(settings$selectedColumns)
+        }
+        cand_cols <- intersect(as.character(cand_pool), names(dataset))
+        if (length(cand_cols) > 0L) {
+            is_num_cand <- vapply(cand_cols, function(cn) {
+                col <- dataset[[cn]]
+                if (is.numeric(col) || is.integer(col)) {
+                    any(is.finite(col))
+                } else if (is.logical(col)) {
+                    FALSE
+                } else {
+                    any(is.finite(suppressWarnings(as.numeric(as.character(col)))))
+                }
+            }, logical(1))
+            valid_num_cols <- cand_cols[is_num_cand]
+        } else {
+            valid_num_cols <- character(0)
+        }
+
+        if (auto_select_cols) {
+            cutoff_n <- max(2L, as.integer(settings$cutOffColumnSize))
+            selectedColumns <- fileHeader %>%
+                filter(remapped %in% valid_num_cols) %>%
+                arrange(desc(unique_count), position) %>%
+                slice_head(n = cutoff_n) %>%
+                arrange(position) %>%
+                select(remapped)
+            settings$selectedColumns <- selectedColumns$remapped
+        } else {
+            settings$selectedColumns <- valid_num_cols
+        }
+        if (is.null(settings$selectedColumns) || length(settings$selectedColumns) < 2L) {
+            print("==> Not enough numeric columns to proceed with UMAP analysis")
+            return(list(success = FALSE, message = FALSE, details = FALSE))
+        }
+        keep_cols <- unique(c(settings$selectedColumns, settings$groupingVariables, settings$colorVariables))
+        dataset_raw <- dataset[, names(dataset) %in% keep_cols, drop = FALSE]
+        vars_to_cast <- unique(c(settings$groupingVariables, setdiff(settings$colorVariables, settings$selectedColumns)))
+        if (is.null(vars_to_cast) || length(vars_to_cast) == 0L) vars_to_cast <- character(0)
+        if (exists("castAllStringsToNA", mode = "function")) {
+            dataset_raw <- castAllStringsToNA(dataset_raw, vars_to_cast)
+        }
         message("==> Dataset loaded in ", Sys.time() - load_data_time)
 
         # Prefix numeric grouping variables so they are treated as categorical labels
@@ -292,7 +488,8 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
         if(has_preprocess){
             message("==> Preprocessing full dataset for main unsupervised UMAP plot")
             preprocess_time <- Sys.time()
-            preProcessMapping <- preProcessResample(dataset_filtered, settings$preProcessDataset, settings$groupingVariables, settings$groupingVariables)
+            exclude_pp <- unique(c(settings$groupingVariables, setdiff(settings$colorVariables, settings$selectedColumns)))
+            preProcessMapping <- preProcessResample(dataset_filtered, settings$preProcessDataset, settings$groupingVariables, exclude_pp)
             dataset_filtered <- preProcessMapping$datasetData
             message("==> Dataset preprocessed in ", Sys.time() - preprocess_time)
         }
@@ -311,6 +508,7 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
             print("==> Not enough rows to proceed with UMAP analysis")
             return (list(success = FALSE, message = FALSE, details = FALSE))
         }
+        dataset_aligned <- dataset[main_kept_rows, , drop = FALSE]
 
         # Ensure reproducible train/test splits and UMAP embeddings
         seed_val <- suppressWarnings(as.integer(settings$seed))
@@ -332,7 +530,6 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
                     if(groupVariable %in% names(dataset_raw)){
                         sub_rows <- which(!is.na(dataset_raw[[groupVariable]]))
                         raw_sub <- dataset_raw[sub_rows, , drop = FALSE]
-                        # If removing NAs and no imputation method is requested, drop incomplete rows prior to split
                         impute_methods <- c("bagImpute", "knnImpute", "medianImpute")
                         if (isTRUE(settings$removeNA) && (!has_preprocess || !any(settings$preProcessDataset %in% impute_methods))) {
                             cc_sub <- stats::complete.cases(raw_sub)
@@ -352,10 +549,11 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
                         te_rows <- if (nrow(te_part) > 0L) suppressWarnings(as.integer(rownames(te_part))) else integer(0)
 
                         if (has_preprocess && nrow(tr_part) > 0L) {
-                            fit_pp <- preProcessResample(tr_part, settings$preProcessDataset, settings$groupingVariables, settings$groupingVariables)
+                            exclude_pp <- unique(c(settings$groupingVariables, setdiff(settings$colorVariables, settings$selectedColumns)))
+                            fit_pp <- preProcessResample(tr_part, settings$preProcessDataset, settings$groupingVariables, exclude_pp)
                             tr_part <- fit_pp$datasetData
                             if (nrow(te_part) > 0L) {
-                                te_part <- applyPreProcessResample(te_part, fit_pp, settings$groupingVariables)
+                                te_part <- applyPreProcessResample(te_part, fit_pp, exclude_pp)
                             }
                         }
 
@@ -422,15 +620,137 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
             png = convertSVGtoPNG(tmp_path)
         )
 
+        ## Step 7B - Endotype Clustering, Marker Differential & Heatmap on Main UMAP
+        main_obj <- umap_calc[["main_plot"]]
+        emb_2d <- main_obj$umap_data$embedding[, 1:2, drop = FALSE]
+        cluster_coords <- if (identical(settings$clusterSpace, "high_dim") && !is.null(main_obj$high_dim_matrix)) {
+            main_obj$high_dim_matrix
+        } else {
+            emb_2d
+        }
+        umap_clust <- run_editing_clustering(
+            info_df = main_obj$info.norm,
+            cluster_coords = cluster_coords,
+            emb_2d = emb_2d,
+            dim1_col = "V1",
+            dim2_col = "V2",
+            dataset_aligned = dataset_aligned,
+            calc_obj = main_obj,
+            settings = settings
+        )
+
+        res.data$clusterSpace <- settings$clusterSpace
+        res.data$clusteringMethod <- settings$clusterType
+        res.data$avg_silhouette_score <- if (is.numeric(umap_clust$avg_silhouette_score) && is.finite(umap_clust$avg_silhouette_score)) {
+            round(umap_clust$avg_silhouette_score, 4)
+        } else {
+            NA_real_
+        }
+        res.data$modularity <- if (is.numeric(umap_clust$modularity) && is.finite(umap_clust$modularity)) {
+            round(umap_clust$modularity, 4)
+        } else {
+            NA_real_
+        }
+        res.data$num_clusters <- as.integer(umap_clust$num_clusters)
+
+        # Attach pandora_cluster to dataset_with_clusters with original headers
+        dataset_with_clusters <- dataset_aligned
+        names(dataset_with_clusters) <- umap_map_dataset_names(names(dataset_with_clusters), orig_by_remapped)
+        if ("pandora_cluster" %in% names(dataset_with_clusters)) {
+            orig_target <- utils::tail(make.unique(c(names(dataset_with_clusters), "pandora_cluster_orig"), sep = "_"), 1L)
+            names(dataset_with_clusters)[names(dataset_with_clusters) == "pandora_cluster"] <- orig_target
+        }
+        if (nrow(dataset_with_clusters) == nrow(umap_clust$info.norm)) {
+            dataset_with_clusters$pandora_cluster <- as.character(umap_clust$info.norm$pandora_cluster)
+            dataset_with_clusters <- remove_outliers_safe(dataset_with_clusters, settings)
+        }
+
+        data_for_heatmap <- remove_outliers_safe(umap_clust$info.norm, settings)
+
+        # Plot clustered UMAP
+        tmp_path <- plot_clustered_embedding(
+            umap_clust$info.norm,
+            umap_clust$cluster_data,
+            "V1",
+            "V2",
+            "UMAP 1",
+            "UMAP 2",
+            settings,
+            plot_unique_hash$umap_cluster_plot
+        )
+        res.data$umap_cluster_plot <- optimizeSVGFile(tmp_path)
+        res.data$umap_cluster_plot_png <- convertSVGtoPNG(tmp_path)
+
+        # Cluster heatmap
+        tmp_path <- cluster_heatmap_shared(data_for_heatmap, settings, plot_unique_hash$umap_cluster_heatmap_plot, fileHeader = fileHeader, orig_by_remapped = main_obj$orig_by_remapped)
+        if (!isFALSE(tmp_path) && !is.null(tmp_path)) {
+            res.data$umap_cluster_heatmap_plot <- optimizeSVGFile(tmp_path)
+            res.data$umap_cluster_heatmap_plot_png <- convertSVGtoPNG(tmp_path)
+        } else {
+            res.data$umap_cluster_heatmap_plot <- FALSE
+            res.data$umap_cluster_heatmap_plot_png <- FALSE
+        }
+
+        # Cluster feature means & fold-change
+        tmp_path <- plot_cluster_features_means_shared(data_for_heatmap, settings, plot_unique_hash$cluster_features_means, fileHeader = fileHeader, orig_by_remapped = main_obj$orig_by_remapped)
+        if (!isFALSE(tmp_path) && !is.null(tmp_path)) {
+            res.data$cluster_features_means <- optimizeSVGFile(tmp_path)
+            res.data$cluster_features_means_png <- convertSVGtoPNG(tmp_path)
+        } else {
+            res.data$cluster_features_means <- FALSE
+            res.data$cluster_features_means_png <- FALSE
+        }
+
+        tmp_path <- plot_cluster_features_means_separated_shared(data_for_heatmap, settings, plot_unique_hash$cluster_features_means_separated, fileHeader = fileHeader, orig_by_remapped = main_obj$orig_by_remapped)
+        if (!isFALSE(tmp_path) && !is.null(tmp_path)) {
+            res.data$cluster_features_means_separated <- optimizeSVGFile(tmp_path)
+            res.data$cluster_features_means_separated_png <- convertSVGtoPNG(tmp_path)
+        } else {
+            res.data$cluster_features_means_separated <- FALSE
+            res.data$cluster_features_means_separated_png <- FALSE
+        }
+
+        # One-vs-rest Wilcoxon + Kruskal BH-FDR marker differential table & top-marker heatmap
+        marker_res <- compute_cluster_marker_differential(
+            feature_df = data_for_heatmap,
+            cluster_vec = data_for_heatmap$pandora_cluster,
+            feat_cols = main_obj$feature_cols
+        )
+        res.data$markerTable <- marker_res$json_table
+        res.data$markerSummary <- marker_res$summary
+
+        tmp_path <- plot_cluster_marker_heatmap(
+            feature_df = data_for_heatmap,
+            cluster_vec = data_for_heatmap$pandora_cluster,
+            marker_table = marker_res$full_table,
+            feat_cols = main_obj$feature_cols,
+            settings = settings,
+            tmp_hash = plot_unique_hash$cluster_marker_heatmap
+        )
+        if (!isFALSE(tmp_path) && !is.null(tmp_path)) {
+            res.data$cluster_marker_heatmap <- optimizeSVGFile(tmp_path)
+            res.data$cluster_marker_heatmap_png <- convertSVGtoPNG(tmp_path)
+        } else {
+            res.data$cluster_marker_heatmap <- FALSE
+            res.data$cluster_marker_heatmap_png <- FALSE
+        }
+
         umap_test_coords <- list()
 
         if(!is.null(settings$groupingVariables) && length(settings$groupingVariables) > 0L){
+            raw_orig_labels <- vapply(settings$groupingVariables, function(g) {
+                mi <- match(g, fileHeader$remapped)
+                if (!is.na(mi) && nzchar(trimws(as.character(fileHeader$original[mi])))) as.character(fileHeader$original[mi]) else as.character(g)
+            }, character(1))
+            has_dup_group_labels <- anyDuplicated(raw_orig_labels) > 0L
+
             for(groupVariable in settings$groupingVariables){
                 message("==> Calculating UMAP for grouping variable: ", groupVariable)
                 group_var_time <- Sys.time()
 
-                groupingVariable <- fileHeader %>% filter(remapped %in% groupVariable)
-                groupingVariable <- groupingVariable$original[1]
+                mi_g <- match(groupVariable, fileHeader$remapped)
+                raw_lbl <- if (!is.na(mi_g) && nzchar(trimws(as.character(fileHeader$original[mi_g])))) as.character(fileHeader$original[mi_g]) else as.character(groupVariable)
+                groupingVariable_label <- if (has_dup_group_labels && (groupVariable %in% names(orig_by_remapped))) unname(orig_by_remapped[groupVariable]) else raw_lbl
 
                 if(as.numeric(settings$selectedPartitionSplit) < 100){
                     umap_train_dataset <- data_training[[groupVariable]]
@@ -438,21 +758,21 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
                     umap_train_dataset <- dataset_filtered
                 }
 
-                ## Calculate umap for each target data for supervised dimension reduction
-                umap_calc[[groupVariable]] <- calculate_umap(umap_train_dataset, groupingVariable, settings, fileHeader)
+                ## Calculate umap for each target data for supervised dimension reduction (pass unambiguous remapped ID)
+                umap_calc[[groupVariable]] <- calculate_umap(umap_train_dataset, groupVariable, settings, fileHeader)
                 tmp_path <- plot_umap(
                     umap_calc[[groupVariable]]$umap_data,
                     umap_calc[[groupVariable]]$pca_result,
                     umap_calc[[groupVariable]]$dataset,
                     "train",
-                    groupingVariable,
+                    groupVariable,
                     settings,
                     fileHeader,
                     plot_unique_hash$umap_plot[[groupVariable]]$train,
                     feature_cols = umap_calc[[groupVariable]]$feature_cols
                 )
 
-                res.data$umap_plot[[groupVariable]]$name <- groupingVariable
+                res.data$umap_plot[[groupVariable]]$name <- groupingVariable_label
                 res.data$umap_plot[[groupVariable]]$train <- list(
                     svg = optimizeSVGFile(tmp_path),
                     png = convertSVGtoPNG(tmp_path)
@@ -465,9 +785,10 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
                         umap_data = umap_calc[[groupVariable]]$umap_data,
                         pca_result = umap_calc[[groupVariable]]$pca_result,
                         umap_dataset = data_testing[[groupVariable]],
-                        groupingVariable = groupingVariable,
+                        groupingVariable = groupVariable,
                         fileHeader = fileHeader,
-                        feature_cols = umap_calc[[groupVariable]]$feature_cols
+                        feature_cols = umap_calc[[groupVariable]]$feature_cols,
+                        settings = settings
                     )
                     umap_test_coords[[groupVariable]] <- test_embed
                     tmp_path <- plot_umap(
@@ -475,14 +796,14 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
                         umap_calc[[groupVariable]]$pca_result,
                         data_testing[[groupVariable]],
                         "test",
-                        groupingVariable,
+                        groupVariable,
                         settings,
                         fileHeader,
                         plot_unique_hash$umap_plot[[groupVariable]]$test,
                         feature_cols = umap_calc[[groupVariable]]$feature_cols,
                         precomputed_embedding = test_embed
                     )
-                    res.data$umap_plot[[groupVariable]]$name <- groupingVariable
+                    res.data$umap_plot[[groupVariable]]$name <- groupingVariable_label
                     res.data$umap_plot[[groupVariable]]$test <- list(
                         svg = optimizeSVGFile(tmp_path),
                         png = convertSVGtoPNG(tmp_path)
@@ -492,7 +813,7 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
             }
         }
 
-        # Step 8 - Build compact interactive scatter payloads keyed by "main_plot" and each groupVariable (2.4)
+        # Step 8 - Build compact interactive scatter payloads keyed by "main_plot" and each groupVariable
         res.data$interactiveData <- tryCatch({
             build_umap_groups <- function(row_idx, primary_grp = NULL) {
                 g_map <- stats::setNames(list(), character(0))
@@ -500,14 +821,46 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
                 ordered_grps <- ordered_grps[!is.null(ordered_grps) & !is.na(ordered_grps) & nzchar(ordered_grps)]
                 for (remapped_grp in ordered_grps) {
                     if (!(remapped_grp %in% names(dataset))) next
-                    mi <- match(remapped_grp, fileHeader$remapped)
-                    orig_grp <- if (!is.na(mi) && nzchar(fileHeader$original[mi])) as.character(fileHeader$original[mi]) else as.character(remapped_grp)
+                    orig_grp <- if (remapped_grp %in% names(orig_by_remapped)) {
+                        unname(orig_by_remapped[remapped_grp])
+                    } else {
+                        mi <- match(remapped_grp, fileHeader$remapped)
+                        if (!is.na(mi) && nzchar(fileHeader$original[mi])) as.character(fileHeader$original[mi]) else as.character(remapped_grp)
+                    }
                     g_map[[orig_grp]] <- I(as.character(dataset[row_idx, remapped_grp, drop = TRUE]))
                 }
                 g_map
             }
 
+            build_umap_colors <- function(row_idx) {
+                c_map <- stats::setNames(list(), character(0))
+                if (!is.null(settings$colorVariables) && length(settings$colorVariables) > 0L) {
+                    for (remapped_col in settings$colorVariables) {
+                        if (!(remapped_col %in% names(dataset))) next
+                        orig_col <- if (remapped_col %in% names(orig_by_remapped)) {
+                            unname(orig_by_remapped[remapped_col])
+                        } else {
+                            mi <- match(remapped_col, fileHeader$remapped)
+                            if (!is.na(mi) && nzchar(fileHeader$original[mi])) as.character(fileHeader$original[mi]) else as.character(remapped_col)
+                        }
+                        num_vals <- round(suppressWarnings(as.numeric(dataset[row_idx, remapped_col, drop = TRUE])), 4)
+                        num_vals[!is.finite(num_vals)] <- NA_real_
+                        c_map[[orig_col]] <- I(num_vals)
+                    }
+                }
+                c_map
+            }
+
             id_out <- stats::setNames(list(), character(0))
+
+            main_cl_vec <- NULL
+            if (!is.null(umap_clust) && !is.null(umap_clust$info.norm) &&
+                "pandora_cluster" %in% names(umap_clust$info.norm) &&
+                nrow(umap_clust$info.norm) == length(main_kept_rows)) {
+                raw_cl <- as.character(umap_clust$info.norm$pandora_cluster)
+                cl_labels <- ifelse(is.na(raw_cl) | raw_cl == "100", "Outlier (100)", paste0("Cluster ", raw_cl))
+                main_cl_vec <- I(as.character(cl_labels))
+            }
 
             main_emb <- umap_calc[["main_plot"]]$umap_data$embedding
             if (!is.null(main_emb) && nrow(main_emb) == length(main_kept_rows) &&
@@ -526,9 +879,9 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
                     x = I(mx),
                     y = I(my),
                     split = I(rep("Train", length(main_kept_rows))),
-                    clusters = NULL,
+                    clusters = main_cl_vec,
                     groups = build_umap_groups(main_kept_rows),
-                    colorVars = stats::setNames(list(), character(0)),
+                    colorVars = build_umap_colors(main_kept_rows),
                     topLoadings = list()
                 )
             }
@@ -559,8 +912,18 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
                     y_all[!is.finite(y_all)] <- NA_real_
                     split_all <- c(rep("Train", length(tr_rows)), if (has_test) rep("Test", length(te_rows)) else character(0))
 
-                    mi <- match(groupVariable, fileHeader$remapped)
-                    orig_grp <- if (!is.na(mi) && nzchar(fileHeader$original[mi])) as.character(fileHeader$original[mi]) else as.character(groupVariable)
+                    orig_grp <- if (groupVariable %in% names(orig_by_remapped)) {
+                        unname(orig_by_remapped[groupVariable])
+                    } else {
+                        mi <- match(groupVariable, fileHeader$remapped)
+                        if (!is.na(mi) && nzchar(fileHeader$original[mi])) as.character(fileHeader$original[mi]) else as.character(groupVariable)
+                    }
+
+                    grp_cl_vec <- if (as.numeric(settings$selectedPartitionSplit) >= 100 && !has_test && length(all_rows) == length(main_kept_rows)) {
+                        main_cl_vec
+                    } else {
+                        NULL
+                    }
 
                     id_out[[groupVariable]] <- list(
                         mode = "umap",
@@ -572,9 +935,9 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
                         x = I(x_all),
                         y = I(y_all),
                         split = I(as.character(split_all)),
-                        clusters = NULL,
+                        clusters = grp_cl_vec,
                         groups = build_umap_groups(all_rows, primary_grp = groupVariable),
-                        colorVars = stats::setNames(list(), character(0)),
+                        colorVars = build_umap_colors(all_rows),
                         topLoadings = list()
                     )
                 }
@@ -585,27 +948,82 @@ pandora$handle$plots$editing$umap$renderPlot <- expression(
             stats::setNames(list(), character(0))
         })
 
-        # Step 9 - Cache processed data
+        # Step 9 - Cache processed data, clustered CSV, and marker DE CSV
         message("==> Caching processed data")
         cache_time <- Sys.time()
-        
+
         tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = cache_dir, fileext = ".Rdata")
         processingData <- list(
             umap_calc = umap_calc,
+            umap_clust = umap_clust,
             umap_test_coords = umap_test_coords,
             dataset_filtered = dataset_filtered,
+            dataset_with_clusters = dataset_with_clusters,
+            marker_table = marker_res$full_table,
             data_training = data_training,
             settings = settings,
             fileHeader = fileHeader,
             plot_unique_hash = plot_unique_hash
         )
         safe_atomic_save_rdata(processingData, tmp_path)
-        res.data$saveObjectHash = substr(basename(tmp_path), 1, nchar(basename(tmp_path))-6)
+        res.data$saveObjectHash <- substr(basename(tmp_path), 1, nchar(basename(tmp_path)) - 6)
+
+        ds_csv_path <- file.path(cache_dir, paste0(plot_unique_hash[["saveDatasetHash"]], ".csv"))
+        safe_atomic_write_csv(dataset_with_clusters, ds_csv_path)
+        res.data$saveDatasetHash <- plot_unique_hash[["saveDatasetHash"]]
+
+        mt_csv_path <- file.path(cache_dir, paste0(plot_unique_hash[["saveMarkerTableHash"]], ".csv"))
+        safe_atomic_write_csv(marker_res$full_table, mt_csv_path)
+        res.data$saveMarkerTableHash <- plot_unique_hash[["saveMarkerTableHash"]]
+
+        cl_vals <- sort_cluster_labels_numeric(as.character(dataset_with_clusters$pandora_cluster))
+        res.data$simonHandoff <- list(
+            saveDatasetHash = res.data$saveDatasetHash,
+            outcomeColumn = "pandora_cluster",
+            nRows = as.integer(nrow(dataset_with_clusters)),
+            nCols = as.integer(ncol(dataset_with_clusters)),
+            nClusters = as.integer(length(cl_vals)),
+            clusters = I(as.character(cl_vals)),
+            downloadUrl = paste0("/plots/general/download-saved-object?objectHash=", res.data$saveDatasetHash, "&downloadFilename=umap_clustered_dataset"),
+            tempPathUrl = paste0("/plots/general/get-temp-file-path?objectHash=", res.data$saveDatasetHash)
+        )
+
         message("==> Caching completed in ", Sys.time() - cache_time)
 
         end_time <- Sys.time()
         message("==> UMAP plot rendering completed in ", end_time - start_time)
 
-        return (list(success = TRUE, message = res.data))
+        final_response <- list(success = TRUE, message = res.data)
+        if (exists("atomicSaveRDS", mode = "function")) {
+            tryCatch(atomicSaveRDS(final_response, resp_cache_path), error = function(e) NULL)
+        }
+        top_markers_umap <- tryCatch({
+            mt <- marker_res$full_table
+            if (is.data.frame(mt) && nrow(mt) > 0L && "feature" %in% names(mt)) {
+                sig_mt <- if ("q_wilcox" %in% names(mt)) mt[!is.na(mt$q_wilcox) & mt$q_wilcox < 0.05, , drop = FALSE] else mt
+                head_feats <- unique(as.character((if (nrow(sig_mt) > 0L) sig_mt else mt)$feature))
+                if (length(head_feats) > 0L) paste0("; top markers: ", paste(utils::head(head_feats, 4L), collapse = ", ")) else ""
+            } else {
+                ""
+            }
+        }, error = function(e) "")
+        pandora_log_user(
+            uid = req$uid,
+            channel = "plots",
+            level = "SUCCESS",
+            scope = pandora_resolve_file_label(selectedFileID),
+            event = "plots.umap.done",
+            message = sprintf(
+                "Computed UMAP & %s endotype clustering - %d samples, %d cluster(s) in %s space%s",
+                as.character(settings$clustMethod %||% "Louvain"),
+                nrow(dataset_with_clusters),
+                length(cl_vals),
+                as.character(settings$clusterSpace %||% "embedding"),
+                top_markers_umap
+            ),
+            duration_ms = if (!is.null(req$t0_elapsed)) round((proc.time()[["elapsed"]] - req$t0_elapsed) * 1000) else NULL
+        )
+        req$.pandora_logged_custom <- TRUE
+        return(final_response)
     }
 )

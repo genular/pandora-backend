@@ -43,7 +43,7 @@ class UsersFiles {
 		$this->Cache = $Cache;
 		$this->Helpers = $Helpers;
 
-		$this->logger->addInfo("==> INFO: PANDORA\Users\UsersFiles constructed");
+		$this->logger->addDebug("==> INFO: PANDORA\Users\UsersFiles constructed");
 	}
 	/**
 	 * Checks if file is owned by specific user
@@ -145,7 +145,7 @@ class UsersFiles {
 	        "created" => Medoo::raw("NOW()"),
 	        "updated" => Medoo::raw("NOW()"),
 	    ];
-	    $this->logger->addInfo("==> INFO: insert_data prepared: " . json_encode($insert_data));
+	    $this->logger->addDebug("==> INFO: insert_data prepared for file: " . ($insert_data['display_filename'] ?? ''));
 
 	    // Define SQL for insertion with parameter placeholders
 	    $sql = "
@@ -204,7 +204,7 @@ class UsersFiles {
 	            $this->logger->addError("==> Throwable caught during insertion: " . $t->getMessage());
 	            $this->database->pdo->rollBack(); // Rollback transaction
 	        } finally {
-	            $this->logger->addInfo("==> INFO: Finally block reached; releasing lock.");
+	            $this->logger->addDebug("==> INFO: Finally block reached; releasing lock.");
 	            
 	            // Release file lock and close handle
 	            if (isset($file) && is_resource($file)) {
@@ -218,7 +218,7 @@ class UsersFiles {
 
 	    // Log any additional database errors if present
 	    $log = $this->database->error();
-	    $this->logger->addInfo("==> INFO: Final Database Log: " . json_encode($log));
+	    $this->logger->addDebug("==> INFO: Final Database Log: " . json_encode($log));
 
 	    return $insert_id;
 	}

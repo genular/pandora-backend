@@ -267,28 +267,172 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
     $user_id = $user_details['user_id'];
 
     $post = $request->getParsedBody();
+    $submitData = [];
     if (isset($post['submitData'])) {
         // URL Encode two times, since sometimes utf8 characters from column names are issue for JS btoa
-        $submitData = json_decode(urldecode(base64_decode(urldecode($post['submitData']))), true);
-        $submitData["selectedPartitionSplit"] = (int) $submitData["selectedPartitionSplit"];
-
-        // If selected we will select first resample and start SIMON analysis
-        if(isset($submitData["autoStartAnalysis"])){
-            $submitData["autoStartAnalysis"] = $submitData["autoStartAnalysis"];
-        }else{
-            $submitData["autoStartAnalysis"] = false;
+        $decodedSubmit = json_decode(urldecode(base64_decode(urldecode($post['submitData']))), true);
+        if (is_array($decodedSubmit)) {
+            $submitData = $decodedSubmit;
         }
     }
 
+    $normalizeColItems = function ($raw) {
+        if (empty($raw) || !is_array($raw)) {
+            return [];
+        }
+        if (isset($raw['remapped'])) {
+            return trim((string) $raw['remapped']) !== '' ? [$raw] : [];
+        }
+        $out = [];
+        foreach ($raw as $item) {
+            if (is_array($item) && isset($item['remapped']) && trim((string) $item['remapped']) !== '') {
+                $out[] = $item;
+            }
+        }
+        return $out;
+    };
 
-    $tempFilePath = $FileSystem->downloadFile($submitData["selectedFiles"][0]);
+    $submitData["selectedPartitionSplit"] = isset($submitData["selectedPartitionSplit"]) ? (int) $submitData["selectedPartitionSplit"] : 75;
+    $submitData["autoStartAnalysis"] = !empty($submitData["autoStartAnalysis"]);
+    $submitData["extraction"] = !empty($submitData["extraction"]);
+    $submitData["backwardSelection"] = !empty($submitData["backwardSelection"]);
+
+    foreach (["selectedFiles", "selectedFeatures", "excludeFeatures", "selectedOutcome", "selectedFormula", "timeSeriesDate", "selectedClasses", "selectedPreProcess", "selectedPackages"] as $arrKey) {
+        if (!isset($submitData[$arrKey]) || !is_array($submitData[$arrKey])) {
+            $submitData[$arrKey] = [];
+        }
+    }
+
+    $outcomeMode = isset($submitData["outcomeMode"]) ? strtolower(trim((string) $submitData["outcomeMode"])) : "classification";
+    if (!in_array($outcomeMode, ["classification", "regression", "survival"], true)) {
+        $outcomeMode = "classification";
+    }
+    $problemTypeMap = ["classification" => 1, "regression" => 2, "survival" => 4];
+    $problemType = $problemTypeMap[$outcomeMode];
+
+    $survivalTimeItems = $normalizeColItems($submitData["survivalTimeColumn"] ?? null);
+    $survivalTimeObj = count($survivalTimeItems) > 0 ? $survivalTimeItems[0] : null;
+    $groupColumnItems = $normalizeColItems($submitData["groupColumn"] ?? null);
+    $groupColumnObj = count($groupColumnItems) > 0 ? $groupColumnItems[0] : null;
+
+    $imbalanceSampling = isset($submitData["imbalanceSampling"]) ? strtolower(trim((string) $submitData["imbalanceSampling"])) : "none";
+    if (!in_array($imbalanceSampling, ["none", "down", "up", "smote"], true) || $outcomeMode !== "classification") {
+        $imbalanceSampling = "none";
+    }
+    $permuteLabels = ($outcomeMode === "classification") && filter_var($submitData["permuteLabels"] ?? false, FILTER_VALIDATE_BOOLEAN);
+
+    $cleanPreProcess = [];
+    foreach ($submitData["selectedPreProcess"] as $ppToken) {
+        if (is_string($ppToken)) {
+            $t = trim($ppToken);
+            if ($t !== "" && !in_array($t, $cleanPreProcess, true)) {
+                $cleanPreProcess[] = $t;
+            }
+        }
+    }
+    $submitData["selectedPreProcess"] = $cleanPreProcess;
+    $submitData["outcomeMode"] = $outcomeMode;
+    $submitData["problemType"] = $problemType;
+    $submitData["survivalTimeColumn"] = $survivalTimeObj;
+    $submitData["groupColumn"] = $groupColumnObj;
+    $submitData["imbalanceSampling"] = $imbalanceSampling;
+    $submitData["permuteLabels"] = $permuteLabels;
+
+    // Validate mutually exclusive preprocessing transforms
+    $domainTransforms = array_values(array_intersect(["asinh5", "asinh150", "log2_lod", "clr"], $cleanPreProcess));
+    if (count($domainTransforms) > 1) {
+        array_push($queue_message, ["msg_info" => "conflicting_preprocess", "data" => "Conflicting assay transforms selected (" . implode(", ", $domainTransforms) . "). Select at most one domain transform."]);
+    }
+    if (in_array("pareto", $cleanPreProcess, true) && !empty(array_intersect(["center", "scale", "range"], $cleanPreProcess))) {
+        array_push($queue_message, ["msg_info" => "conflicting_preprocess", "data" => "Pareto scaling is mutually exclusive with center, scale, and range."]);
+    }
+    if (in_array("BoxCox", $cleanPreProcess, true) && in_array("YeoJohnson", $cleanPreProcess, true)) {
+        array_push($queue_message, ["msg_info" => "conflicting_preprocess", "data" => "BoxCox and YeoJohnson transforms are mutually exclusive."]);
+    }
+
+    $outcomeRemapped = isset($submitData["selectedOutcome"][0]["remapped"]) ? trim((string) $submitData["selectedOutcome"][0]["remapped"]) : "";
+    $groupRemapped = $groupColumnObj ? trim((string) $groupColumnObj["remapped"]) : "";
+    $survTimeRemapped = $survivalTimeObj ? trim((string) $survivalTimeObj["remapped"]) : "";
+
+    if ($outcomeMode === "survival" && $survTimeRemapped === "") {
+        array_push($queue_message, ["msg_info" => "missing_survival_time", "data" => "Survival mode requires a follow-up time column."]);
+    } elseif ($survTimeRemapped !== "" && $survTimeRemapped === $outcomeRemapped) {
+        array_push($queue_message, ["msg_info" => "invalid_survival_time_column", "data" => "Follow-up time column cannot be the same as the event outcome column."]);
+    }
+    if ($groupRemapped !== "" && ($groupRemapped === $outcomeRemapped || ($survTimeRemapped !== "" && $groupRemapped === $survTimeRemapped))) {
+        array_push($queue_message, ["msg_info" => "invalid_group_column", "data" => "Grouping column must be distinct from outcome and survival time columns."]);
+    }
+
+    if (empty($queue_message) && !empty($submitData["selectedPackages"])) {
+        $ModelsPackages = $this->get('PANDORA\Models\ModelsPackages');
+        $selectedPkgRows = $ModelsPackages->getPackages(1, $submitData["selectedPackages"]);
+        if ($outcomeMode === "survival") {
+            $survValidCount = 0;
+            $hasNonSurvival = false;
+            foreach ($selectedPkgRows as $pkgRow) {
+                if (!empty($pkgRow["survival"])) {
+                    $survValidCount++;
+                } else {
+                    $hasNonSurvival = true;
+                }
+            }
+            if ($survValidCount === 0 || $hasNonSurvival) {
+                array_push($queue_message, ["msg_info" => "invalid_survival_packages", "data" => "Survival mode only supports survival-capable packages (coxnet_lasso, coxnet_elastic, coxnet_ridge, coxph)."]);
+            }
+        } elseif ($outcomeMode === "regression") {
+            $regValidCount = 0;
+            $hasNonRegression = false;
+            foreach ($selectedPkgRows as $pkgRow) {
+                if (!empty($pkgRow["regression"])) {
+                    $regValidCount++;
+                } else {
+                    $hasNonRegression = true;
+                }
+            }
+            if ($regValidCount === 0 || $hasNonRegression) {
+                array_push($queue_message, ["msg_info" => "invalid_regression_packages", "data" => "Regression mode only supports regression-compatible packages."]);
+            }
+        }
+    }
+
+    if (!empty($queue_message)) {
+        $warnReasons = [];
+        foreach ($queue_message as $qm) {
+            if (is_array($qm)) {
+                $warnReasons[] = isset($qm['data']) && is_string($qm['data'])
+                    ? $qm['data']
+                    : (string) ($qm['msg_info'] ?? 'validation_error');
+            }
+        }
+        $this->get('PANDORA\System\UserActivityLogger')->log(
+            (int) $user_id,
+            'api-backend',
+            'WARN',
+            'SIMON pre-analysis configuration check: ' . implode('; ', $warnReasons),
+            'SIMON Setup',
+            (int) round((microtime(true) - $start) * 1000),
+            'simon.preanalysis.validation_warn'
+        );
+        return $response->withJson([
+            "success" => $success,
+            "details" => [
+                "queueID" => 0,
+                "sparsity" => 0,
+                "dataset_queues" => [],
+                "message" => $queue_message,
+            ],
+            "message" => $message,
+            "time_elapsed_secs" => microtime(true) - $start,
+            "initial_db_connect" => $initial_db_connect,
+        ]);
+    }
+
+    $tempFilePath = !empty($submitData["selectedFiles"][0]) ? $FileSystem->downloadFile($submitData["selectedFiles"][0]) : false;
 
     $queuesGenerated = [];
     $queueID = 0;
     $sparsity = 0;
 
-
-        
     if ($tempFilePath !== false && file_exists($tempFilePath)) {
         $totalDatasetsGenerated = 0;
 
@@ -297,17 +441,23 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
         // Check if user has selected ALL Switch, in that case just exclude other Features from Header
         $selectALLSwitch = array_search("ALL", array_column($submitData["selectedFeatures"], 'remapped'));
         if ($selectALLSwitch !== false) {
-            $excludeKeys = ["excludeFeatures", "selectedOutcome", "selectedFormula", "timeSeriesDate", "selectedClasses"];
+            $excludeItemsAll = array_merge(
+                $submitData["excludeFeatures"],
+                $submitData["selectedOutcome"],
+                $submitData["selectedFormula"],
+                $submitData["timeSeriesDate"],
+                $submitData["selectedClasses"],
+                $groupColumnItems,
+                $survivalTimeItems
+            );
 
             $selectedFeatures = $mainFileDetails["details"]["header"]["formatted"];
-            foreach ($excludeKeys as $excludeValue) {
-                $excludeItems = $submitData[$excludeValue];
-
-                foreach ($excludeItems as $excludeItem) {
-                    foreach ($selectedFeatures as $selectedFeaturesKey => $selectedFeaturesValue) {
-                        if ($selectedFeaturesValue["position"] === $excludeItem["position"]) {
-                            unset($selectedFeatures[$selectedFeaturesKey]);
-                        }
+            foreach ($excludeItemsAll as $excludeItem) {
+                foreach ($selectedFeatures as $selectedFeaturesKey => $selectedFeaturesValue) {
+                    $posMatch = isset($excludeItem["position"]) && isset($selectedFeaturesValue["position"]) && $selectedFeaturesValue["position"] === $excludeItem["position"];
+                    $remappedMatch = isset($excludeItem["remapped"]) && isset($selectedFeaturesValue["remapped"]) && $selectedFeaturesValue["remapped"] === $excludeItem["remapped"];
+                    if ($posMatch || $remappedMatch) {
+                        unset($selectedFeatures[$selectedFeaturesKey]);
                     }
                 }
             }
@@ -315,12 +465,37 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
             $submitData["selectedFeatures"] = array_values($selectedFeatures);
         }
 
+        // Unconditionally strip outcome, groupColumn, and survivalTimeColumn from predictors
+        $protectedNonPredictors = [];
+        if ($outcomeRemapped !== "") {
+            $protectedNonPredictors[$outcomeRemapped] = true;
+        }
+        if ($groupRemapped !== "") {
+            $protectedNonPredictors[$groupRemapped] = true;
+        }
+        if ($survTimeRemapped !== "") {
+            $protectedNonPredictors[$survTimeRemapped] = true;
+        }
+        if (!empty($protectedNonPredictors)) {
+            $submitData["selectedFeatures"] = array_values(array_filter($submitData["selectedFeatures"], function ($feat) use ($protectedNonPredictors) {
+                $rem = isset($feat["remapped"]) ? trim((string) $feat["remapped"]) : "";
+                return $rem !== "" && !isset($protectedNonPredictors[$rem]);
+            }));
+        }
+
         $submitData["display_filename"] = $mainFileDetails["display_filename"];
 
-        $allOtherOptions = array_merge($submitData["selectedOutcome"], $submitData["selectedFormula"], $submitData["timeSeriesDate"], $submitData["selectedClasses"]);
+        $allOtherOptions = array_merge(
+            $submitData["selectedOutcome"],
+            $submitData["selectedFormula"],
+            $submitData["timeSeriesDate"],
+            $submitData["selectedClasses"],
+            $groupColumnItems,
+            $survivalTimeItems
+        );
         $allOtherSelections = [];
         foreach ($allOtherOptions as $option) {
-            if (!isset($allOtherSelections[$option["remapped"]])) {
+            if (isset($option["remapped"]) && !isset($allOtherSelections[$option["remapped"]])) {
                 $allOtherSelections[$option["remapped"]] = true;
             }
         }
@@ -329,7 +504,7 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
 
         $allSelectedFeatures = [];
         foreach ($submitData["selectedFeatures"] as $feature) {
-            if (!isset($allSelectedFeatures[$feature["remapped"]])) {
+            if (isset($feature["remapped"]) && !isset($protectedNonPredictors[$feature["remapped"]]) && !isset($allSelectedFeatures[$feature["remapped"]])) {
                 $allSelectedFeatures[$feature["remapped"]] = true;
             }
         }
@@ -339,17 +514,30 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
         // Are we doing impute on analysis
         $isImpute = !empty(array_intersect(["medianImpute", "bagImpute", "knnImpute"], $submitData["selectedPreProcess"]));
         $backwardSelection = $submitData["backwardSelection"];
-  
 
         $queueID = $DatasetQueue->createQueue($user_id, $submitData, $allOtherSelections, $allSelectedFeatures, $isImpute);
 
         $queueSparsity = true;
         if ($queueID !== 0) {
+            $presetOptions = [
+                "outcomeMode" => $outcomeMode,
+                "survivalTimeColumn" => $survTimeRemapped,
+                "groupColumn" => $groupRemapped,
+                "partitionSplit" => $submitData["selectedPartitionSplit"],
+            ];
+
             // CALCULATE INTERSECTIONS
             foreach ($submitData["selectedOutcome"] as $selectedOutcome) {
 
-                $resamples = $DatasetIntersection->generateDataPresets($tempFilePath, $selectedOutcome, $allSelectedFeatures, $submitData["extraction"], $backwardSelection, $isImpute);
+                $resamples = $DatasetIntersection->generateDataPresets($tempFilePath, $selectedOutcome, $allSelectedFeatures, $submitData["extraction"], $backwardSelection, $isImpute, $presetOptions);
 
+                if (!empty($resamples["info"]["invalidOutcome"])) {
+                    array_push($queue_message, [
+                        "msg_info" => $resamples["info"]["invalidOutcome"]["code"],
+                        "data" => $resamples["info"]["invalidOutcome"]["message"],
+                    ]);
+                    continue;
+                }
 
                 // If we didn't do multi-set intersection, check if some selected feature columns contain invalid non-numeric text
                 // (Under imputation, missing tokens are allowed, while genuine non-numeric text columns are still flagged)
@@ -367,9 +555,8 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
                     continue;
                 }
 
-
                 // Check if have good amount of samples and adjust appropriate status and message variables
-                $resamples["resamples"] = $DatasetCalculations->validateSampleSize($resamples["resamples"], $submitData["selectedPartitionSplit"]);
+                $resamples["resamples"] = $DatasetCalculations->validateSampleSize($resamples["resamples"], $submitData["selectedPartitionSplit"], $presetOptions);
 
                 // Update sparsity values only once per main queue not for each resample
                 if ($queueSparsity === true) {
@@ -418,6 +605,7 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
 
                         unset($queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["listFeatures"]);
                         unset($queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["resamplePath"]);
+                        unset($queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["outcomeStats"]);
                     }
                 }
             } else {
@@ -435,20 +623,102 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
     }
     $time_elapsed_secs = microtime(true) - $start;
 
-
-
-    if(isset($submitData["autoStartAnalysis"]) && $submitData["autoStartAnalysis"] === true){
+    if (isset($submitData["autoStartAnalysis"]) && $submitData["autoStartAnalysis"] === true && $queueID > 0) {
         $updateCount = 0;
         foreach ($queuesGenerated as $resamples) {
+            if (!isset($resamples['data']) || !is_array($resamples['data'])) {
+                continue;
+            }
             foreach ($resamples['data'] as $resample) {
-                if($updateCount === 0){
-                    $updateCount += $DatasetResamples->updateStatus($resample, $queueID);    
+                if (!is_array($resample) || !isset($resample['id'])) {
+                    continue;
+                }
+                if (!empty($resample['isSelected']) && $resample['isSelected'] === true) {
+                    if ($updateCount === 0) {
+                        $updatedRows = $DatasetResamples->updateStatus($resample, $queueID);
+                        if ($updatedRows > 0) {
+                            $updateCount += $updatedRows;
+                            if ($permuteLabels && $outcomeMode === "classification" && !$backwardSelection) {
+                                $DatasetResamples->ensurePermutedTwin($queueID, intval($resample['id']), 2);
+                            }
+                        }
+                    }
+                } else {
+                    $DatasetResamples->updateStatus($resample, $queueID);
                 }
             }
         }
         if ($updateCount > 0) {
             $DatasetQueue->setProcessingStatus($queueID, 1);
         }
+    }
+
+    /** @var \PANDORA\System\UserActivityLogger $UserActivityLogger */
+    $UserActivityLogger = $this->get('PANDORA\System\UserActivityLogger');
+    $elapsedMs = (int) round($time_elapsed_secs * 1000);
+    if ($queueID > 0 && empty($queue_message)) {
+        $qTitle = isset($submitData["display_filename"]) ? (string) $submitData["display_filename"] : ('Queue #' . $queueID);
+        $targetCol = isset($submitData["selectedOutcome"][0]["original"]) ? (string) $submitData["selectedOutcome"][0]["original"] : $outcomeRemapped;
+        $pkgCount = count($submitData["selectedPackages"]);
+        $featCount = isset($allSelectedFeatures) ? count($allSelectedFeatures) : 0;
+        $ppTxt = !empty($cleanPreProcess) ? implode(', ', $cleanPreProcess) : 'none';
+        $flags = [];
+        if (!empty($groupColumnObj['original'])) {
+            $flags[] = 'GroupKFold(' . $groupColumnObj['original'] . ')';
+        }
+        if ($imbalanceSampling !== 'none') {
+            $flags[] = 'sampling=' . strtoupper($imbalanceSampling);
+        }
+        if ($permuteLabels) {
+            $flags[] = 'permuted-null';
+        }
+        if (!empty($submitData["backwardSelection"])) {
+            $flags[] = 'RFE';
+        }
+        $flagTxt = !empty($flags) ? (' [' . implode(', ', $flags) . ']') : '';
+        $isQueuedNow = !empty($submitData["autoStartAnalysis"]);
+
+        $UserActivityLogger->log(
+            (int) $user_id,
+            'api-backend',
+            $isQueuedNow ? 'SUCCESS' : 'INFO',
+            sprintf(
+                '%s SIMON Task #%d "%s" — %s on "%s" (%d/%d split, %d features, %d algorithm%s, preprocess: %s, sparsity: %s%%)%s',
+                $isQueuedNow ? 'Submitted & queued' : 'Prepared',
+                (int) $queueID,
+                $qTitle,
+                ucfirst($outcomeMode),
+                $targetCol !== '' ? $targetCol : 'outcome',
+                (int) $submitData["selectedPartitionSplit"],
+                100 - (int) $submitData["selectedPartitionSplit"],
+                $featCount,
+                $pkgCount,
+                $pkgCount === 1 ? '' : 's',
+                $ppTxt,
+                round((float) $sparsity, 1),
+                $flagTxt
+            ),
+            'Queue #' . $queueID,
+            $elapsedMs,
+            $isQueuedNow ? 'simon.queue.submitted' : 'simon.queue.prepared',
+            ['queueID' => (int) $queueID]
+        );
+    } elseif (!empty($queue_message)) {
+        $reasons = [];
+        foreach ($queue_message as $qm) {
+            if (is_array($qm)) {
+                $reasons[] = (string) ($qm['msg_info'] ?? 'warning') . (isset($qm['data']) && is_scalar($qm['data']) ? (': ' . $qm['data']) : '');
+            }
+        }
+        $UserActivityLogger->log(
+            (int) $user_id,
+            'api-backend',
+            'WARN',
+            'SIMON dataset preparation reported warnings — ' . implode('; ', $reasons),
+            $queueID > 0 ? ('Queue #' . $queueID) : 'SIMON Setup',
+            $elapsedMs,
+            'simon.queue.prepare_warn'
+        );
     }
 
     return $response->withJson(["success" => $success,
@@ -496,17 +766,59 @@ $app->post('/backend/system/pandora/dataset-queue', function (Request $request, 
         $submitData = json_decode(base64_decode(urldecode($post['submitData'])), true);
     }
 
-    if (isset($submitData['resamples'])) {
+    $queueID = isset($submitData['queueID']) ? intval($submitData['queueID']) : 0;
+    if ($queueID <= 0) {
+        return $response->withJson(["success" => false, "message" => "Invalid queue ID."], 400);
+    }
+
+    $queueDetails = $DatasetQueue->isOwner($user_id, $queueID);
+    if (!$queueDetails) {
+        return $response->withJson(["success" => false, "message" => "Queue not found or access denied."], 403);
+    }
+
+    $queueOptions = json_decode((string) ($queueDetails['selectedOptions'] ?? ''), true);
+    if (!is_array($queueOptions)) {
+        $queueOptions = [];
+    }
+    $isPermuteEnabled = !empty($queueOptions['permuteLabels'])
+        && (($queueOptions['outcomeMode'] ?? 'classification') === 'classification')
+        && intval($queueDetails['backwardSelection'] ?? 0) === 0;
+
+    if (isset($submitData['resamples']) && is_array($submitData['resamples'])) {
         // 1. Activate or deactivate each resample
         foreach ($submitData['resamples'] as $resamples) {
+            if (!isset($resamples['data']) || !is_array($resamples['data'])) {
+                continue;
+            }
             foreach ($resamples['data'] as $resample) {
-                $updateCount += $DatasetResamples->updateStatus($resample, $submitData['queueID']);
+                if (!is_array($resample) || !isset($resample['id'])) {
+                    continue;
+                }
+                $updateCount += $DatasetResamples->updateStatus($resample, $queueID);
+                if ($isPermuteEnabled) {
+                    if (!empty($resample['isSelected']) && $resample['isSelected'] === true) {
+                        $DatasetResamples->ensurePermutedTwin($queueID, intval($resample['id']), 2);
+                    } else {
+                        $DatasetResamples->updateTwinStatus($queueID, intval($resample['id']), 1);
+                    }
+                }
             }
         }
         // 2. Change status in Dataset Queue
         if ($updateCount > 0) {
             // Set Queue as active for cron to pick it up
-            $DatasetQueue->setProcessingStatus($submitData['queueID'], 1);
+            $DatasetQueue->setProcessingStatus($queueID, 1);
+            $qName = isset($queueDetails['queueName']) ? (string) $queueDetails['queueName'] : ('Queue #' . $queueID);
+            $this->get('PANDORA\System\UserActivityLogger')->log(
+                (int) $user_id,
+                'api-backend',
+                'SUCCESS',
+                sprintf('Queued SIMON Task #%d "%s" (%d dataset split%s activated for execution)', $queueID, $qName, $updateCount, $updateCount === 1 ? '' : 's'),
+                'Queue #' . $queueID,
+                null,
+                'simon.queue.started',
+                ['queueID' => $queueID]
+            );
         }
     }
 
@@ -554,6 +866,17 @@ $app->post('/backend/system/pandora/dataset-queue/cancel', function (Request $re
     }
 
     $DatasetQueue->setProcessingStatus($queueID, 2);
+    $qName = isset($queueDetails['queueName']) ? (string) $queueDetails['queueName'] : ('Queue #' . $queueID);
+    $this->get('PANDORA\System\UserActivityLogger')->log(
+        (int) $user_id,
+        'api-backend',
+        'WARN',
+        sprintf('Canceled SIMON Task #%d "%s"', $queueID, $qName),
+        'Queue #' . $queueID,
+        null,
+        'simon.queue.canceled',
+        ['queueID' => $queueID]
+    );
 
     return $response->withJson(["success" => true, "message" => "Task canceled."]);
 });
@@ -604,6 +927,17 @@ $app->post('/backend/system/pandora/dataset-queue/pause', function (Request $req
     @chmod($stopFlagPath, 0666);
 
     $DatasetQueue->setProcessingStatus($queueID, 7);
+    $qName = isset($queueDetails['queueName']) ? (string) $queueDetails['queueName'] : ('Queue #' . $queueID);
+    $this->get('PANDORA\System\UserActivityLogger')->log(
+        (int) $user_id,
+        'api-backend',
+        'WARN',
+        sprintf('Paused SIMON Task #%d "%s" (cooperative stop signal dispatched)', $queueID, $qName),
+        'Queue #' . $queueID,
+        null,
+        'simon.queue.paused',
+        ['queueID' => $queueID]
+    );
 
     return $response->withJson(["success" => true, "message" => "Task pause requested."]);
 });
@@ -656,6 +990,17 @@ $app->post('/backend/system/pandora/dataset-queue/resume', function (Request $re
     }
 
     $DatasetQueue->setProcessingStatus($queueID, 8);
+    $qName = isset($queueDetails['queueName']) ? (string) $queueDetails['queueName'] : ('Queue #' . $queueID);
+    $this->get('PANDORA\System\UserActivityLogger')->log(
+        (int) $user_id,
+        'api-backend',
+        'INFO',
+        sprintf('Resumed SIMON Task #%d "%s"', $queueID, $qName),
+        'Queue #' . $queueID,
+        null,
+        'simon.queue.resumed',
+        ['queueID' => $queueID]
+    );
 
     return $response->withJson(["success" => true, "message" => "Task resumed."]);
 });
@@ -688,8 +1033,10 @@ $app->post('/backend/system/pandora/dataset-queue/delete', function (Request $re
 
     $queueIDs = false;
     if (isset($post['submitData'])) {
-        $submitData = json_decode(base64_decode(urldecode($post['submitData'])), true);
-        $queueIDs = $submitData['queueID'];
+        $decoded = json_decode(base64_decode(urldecode($post['submitData'])), true);
+        if (is_array($decoded) && isset($decoded['queueID'])) {
+            $queueIDs = $decoded['queueID'];
+        }
     }
 
     if ($queueIDs !== false) {
@@ -697,9 +1044,21 @@ $app->post('/backend/system/pandora/dataset-queue/delete', function (Request $re
             $queueIDs = [$queueIDs];
         }
 
-        $this->get('Monolog\Logger')->info("PANDORA '/backend/system/pandora/dataset-queue/delete' processing queueIDs:" . count($queueIDs));
+        $validatedQueueIDs = [];
+        foreach ($queueIDs as $rawQueueID) {
+            $qid = intval($rawQueueID);
+            if ($qid <= 0) {
+                return $response->withJson(["success" => false, "message" => "Invalid queue ID."], 400);
+            }
+            if (!$DatasetQueue->isOwner($user_id, $qid)) {
+                return $response->withJson(["success" => false, "message" => "Queue not found or access denied."], 403);
+            }
+            $validatedQueueIDs[] = $qid;
+        }
 
-        foreach ($queueIDs as $queueID) {
+        $this->get('Monolog\Logger')->info("PANDORA '/backend/system/pandora/dataset-queue/delete' processing queueIDs:" . count($validatedQueueIDs));
+
+        foreach ($validatedQueueIDs as $queueID) {
             $this->get('Monolog\Logger')->info("PANDORA '/backend/system/pandora/dataset-queue/delete' processing queueID:" . $queueID);
 
             $files = [];
@@ -770,6 +1129,15 @@ $app->post('/backend/system/pandora/dataset-queue/delete', function (Request $re
         }
 
         $success = true;
+        $this->get('PANDORA\System\UserActivityLogger')->log(
+            (int) $user_id,
+            'api-backend',
+            'INFO',
+            sprintf('Deleted SIMON Task%s #%s and associated trained model artifacts', count($validatedQueueIDs) === 1 ? '' : 's', implode(', #', $validatedQueueIDs)),
+            count($validatedQueueIDs) === 1 ? ('Queue #' . $validatedQueueIDs[0]) : 'Queue Cleanup',
+            null,
+            'simon.queue.deleted'
+        );
     }
 
     return $response->withJson(["success" => $success]);
@@ -832,15 +1200,30 @@ $app->get('/backend/system/pandora/dataset-resample/delete/{submitData:.*}', fun
  */
 $app->get('/backend/system/pandora/generate-log-file/{submitData:.*}', function (Request $request, Response $response, array $args) {
     $success = false;
-
     $message = false;
+
+    $user_details = $request->getAttribute('user');
+    $user_id = is_array($user_details) ? (int) ($user_details['user_id'] ?? 0) : 0;
+    if ($user_id <= 0) {
+        return $response->withJson(["success" => false, "message" => "Authentication required."], 401);
+    }
+
+    $UsersDetails = $this->get('PANDORA\Users\UsersDetails');
+    $uDet = $UsersDetails->getUsersDetailsByUserId($user_id);
+    $isGlobalAdmin = is_array($uDet) && (
+        in_array(1, $uDet['account_roles'] ?? [], true) ||
+        (int) ($uDet['account_type'] ?? 0) === 1
+    );
+    if (!$isGlobalAdmin) {
+        return $response->withJson([
+            "success" => false,
+            "message" => "Administrator privileges required to export system log archives."
+        ], 403);
+    }
 
     $FileSystem = $this->get('PANDORA\System\FileSystem');
 
     $UsersFiles = $this->get('PANDORA\Users\UsersFiles');
-
-    $user_details = $request->getAttribute('user');
-    $user_id = $user_details['user_id'];
 
     $downloadLinks = [];
 

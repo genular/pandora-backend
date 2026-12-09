@@ -23,7 +23,7 @@ class ModelsPerformanceVariables {
 		$this->database = $database;
 		$this->logger = $logger;
 		// Log anything.
-		$this->logger->addInfo("==> INFO: PANDORA\Models\ModelsPerformanceVariables constructed");
+		$this->logger->addDebug("==> INFO: PANDORA\Models\ModelsPerformanceVariables constructed");
 	}
 
 }

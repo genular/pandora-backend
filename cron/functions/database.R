@@ -11,13 +11,21 @@ getProcessingEntries <- function(){
     # 3 - Marked for processing
     # 4 - Processing
     # 8 - User resumes
-    query <- "SELECT id, uid, packages, selectedOptions  FROM dataset_queue WHERE status IN(1,3,4,8) ORDER BY id ASC LIMIT 1"
+    query <- "SELECT id, uid, name, packages, selectedOptions FROM dataset_queue WHERE status IN(1,3,4,8) ORDER BY id ASC LIMIT 1"
     
     results <- dbGetQuery(databasePool, query)
 
     if(nrow(results) > 0){
         packages <- as.numeric(jsonlite::fromJSON(results[1, ]$packages)$packageID)
-        queue <- list("queueID" = results[1, ]$id, "internalServerID" = 0, "packages" = packages, "initialization_time" = NULL, "selectedOptions" = jsonlite::fromJSON(results[1, ]$selectedOptions) )
+        queue <- list(
+            "queueID" = results[1, ]$id,
+            "uid" = as.integer(results[1, ]$uid),
+            "queueName" = as.character(results[1, ]$name),
+            "internalServerID" = 0,
+            "packages" = packages,
+            "initialization_time" = NULL,
+            "selectedOptions" = jsonlite::fromJSON(results[1, ]$selectedOptions)
+        )
     }
 
     return(queue)
@@ -643,7 +651,15 @@ db.apps.pandora.saveMethodAnalysisData <- function(resampleID, trainModel,
         print(paste0("===> INFO: Inserting model performance variables for modelID: ", modelID))
 
         if (trainModel$status == TRUE) {
-            preferencies <- caret::getTrainPerf(trainModel$data)
+            if (isTRUE(trainModel$data$isSurvival)) {
+                preferencies <- if (!is.null(trainModel$data$trainPerf) && is.data.frame(trainModel$data$trainPerf)) {
+                    trainModel$data$trainPerf
+                } else {
+                    data.frame(TrainCIndex = NA_real_, stringsAsFactors = FALSE)
+                }
+            } else {
+                preferencies <- caret::getTrainPerf(trainModel$data)
+            }
             preferencies <- preferencies[, !(names(preferencies) %in% c("method")), drop = FALSE]
             performanceVariables <- getPerformanceVariable(names(preferencies), performanceVariables)
 
@@ -862,6 +878,10 @@ db.apps.pandora.saveRecursiveFeatureElimination <- function(modelData, modelPred
         return(FALSE)
     }
 
+    orig_pt <- suppressWarnings(as.integer(originalResample$problemType[1]))
+    if (is.na(orig_pt) || !(orig_pt %in% c(1L, 2L, 4L))) {
+        orig_pt <- 1L
+    }
 
     sql <- "INSERT INTO `dataset_resamples`
                 (
@@ -871,13 +891,14 @@ db.apps.pandora.saveRecursiveFeatureElimination <- function(modelData, modelPred
                     `ufid_train`,
                     `ufid_test`,
                     `data_source`,
+                    `parent_resample_id`,
                     `samples_total`,
                     `samples_training`,
                     `samples_testing`,
                     `features_total`,
                     `selectedOptions`,
                     `datapoints`,
-                    `problemtype`,
+                    `problemType`,
                     `status`,
                     `servers_finished`,
                     `processing_time`,
@@ -893,13 +914,14 @@ db.apps.pandora.saveRecursiveFeatureElimination <- function(modelData, modelPred
                     NULL,
                     NULL,
                     '1',
+                    ?parent_resample_id,
                     ?samples_total,
                     ?samples_training,
                     ?samples_testing,
                     ?features_total,
                     ?selected_options,
                     ?datapoints,
-                    NULL,
+                    ?problem_type,
                     '3',
                     '0',
                     NULL,
@@ -907,7 +929,6 @@ db.apps.pandora.saveRecursiveFeatureElimination <- function(modelData, modelPred
                     NOW(),
                     NOW()
                 );"
-
 
     selectedOptions <- list(jsonlite::fromJSON(originalResample$selectedOptions, simplifyVector = TRUE))
     selectedOptions[[1]]$features <- I(as.character(modelPredictors))
@@ -919,14 +940,14 @@ db.apps.pandora.saveRecursiveFeatureElimination <- function(modelData, modelPred
     query <- pool::sqlInterpolate(databasePool, sql, 
             dqid=originalResample$dqid, 
             ufid=originalResample$ufid, 
-            # ufid_train=originalResample$ufid_train, 
-            # ufid_test=originalResample$ufid_test, 
+            parent_resample_id=as.integer(resampleID),
             samples_total=as.numeric(originalResample$samples_total), 
             samples_training=as.numeric(originalResample$samples_training), 
             samples_testing=as.numeric(originalResample$samples_testing), 
             features_total=as.numeric(length(modelPredictors)), 
             selected_options=as.character(jsonlite::toJSON(selectedOptions[[1]], auto_unbox = TRUE)), 
-            datapoints=as.numeric(length(modelPredictors) * as.numeric(originalResample$samples_total))
+            datapoints=as.numeric(length(modelPredictors) * as.numeric(originalResample$samples_total)),
+            problem_type=as.integer(orig_pt)
         )
 
     exec_res <- dbExecuteGetLastId(query, accept_counts = c(1L))
@@ -935,6 +956,84 @@ db.apps.pandora.saveRecursiveFeatureElimination <- function(modelData, modelPred
     }
     
     return(newResampleID)
+}
+
+#' @title Fetch partition info and file paths for a resample row
+#' @keywords internal
+db.apps.getResamplePartitionInfo <- function(resampleID) {
+    sql <- "SELECT
+                dr.id,
+                dr.dqid,
+                dr.ufid,
+                dr.ufid_train,
+                dr.ufid_test,
+                dr.data_source,
+                dr.parent_resample_id,
+                dr.samples_total,
+                dr.samples_training,
+                dr.samples_testing,
+                dr.features_total,
+                dr.selectedOptions,
+                dr.datapoints,
+                dr.problemType,
+                dr.status,
+                uft.file_path AS remotePathTrain,
+                ufte.file_path AS remotePathTest
+            FROM dataset_resamples dr
+            LEFT JOIN users_files uft ON uft.id = dr.ufid_train
+            LEFT JOIN users_files ufte ON ufte.id = dr.ufid_test
+            WHERE dr.id = ?resampleID
+            LIMIT 1;"
+    query <- sqlInterpolate(databasePool, sql, resampleID = as.integer(resampleID))
+    dbGetQuery(databasePool, query)
+}
+
+#' @title Ensure a data_source = 3 permuted twin row exists for a post-RFE child resample
+#' @keywords internal
+db.apps.pandora.ensureRfePermutedTwin <- function(queueID, rfeResampleID, origResampleID = NULL) {
+    q_chk <- "SELECT id FROM dataset_resamples WHERE dqid = ?dqid AND data_source = 3 AND parent_resample_id IN (?rfe_id, ?orig_id) LIMIT 1;"
+    orig_id_val <- if (!is.null(origResampleID) && is.finite(as.numeric(origResampleID))) as.integer(origResampleID) else as.integer(rfeResampleID)
+    chk <- dbGetQuery(databasePool, sqlInterpolate(databasePool, q_chk, dqid = as.integer(queueID), rfe_id = as.integer(rfeResampleID), orig_id = orig_id_val))
+    if (nrow(chk) > 0L) {
+        return(as.integer(chk$id[1]))
+    }
+
+    rfe_row <- db.apps.getResamplePartitionInfo(rfeResampleID)
+    if (nrow(rfe_row) == 0L) {
+        return(NULL)
+    }
+    rfe_opts <- tryCatch(jsonlite::fromJSON(as.character(rfe_row$selectedOptions[1]), simplifyVector = TRUE), error = function(e) list())
+    if (!is.list(rfe_opts)) rfe_opts <- list()
+    if (!is.null(rfe_opts$features)) rfe_opts$features <- I(as.character(rfe_opts$features))
+    if (!is.null(rfe_opts$subjects)) rfe_opts$subjects <- I(as.character(rfe_opts$subjects))
+    rfe_opts$parentResampleID <- as.integer(rfeResampleID)
+    rfe_opts$isPermutedNull <- TRUE
+
+    pt <- suppressWarnings(as.integer(rfe_row$problemType[1]))
+    if (is.na(pt) || !(pt %in% c(1L, 2L, 4L))) pt <- 1L
+
+    ins_sql <- "INSERT INTO `dataset_resamples`
+        (`id`, `dqid`, `ufid`, `ufid_train`, `ufid_test`, `data_source`, `parent_resample_id`,
+         `samples_total`, `samples_training`, `samples_testing`, `features_total`, `selectedOptions`,
+         `datapoints`, `problemType`, `status`, `servers_finished`, `processing_time`, `error`, `created`, `updated`)
+        VALUES
+        (NULL, ?dqid, ?ufid, NULL, NULL, 3, ?parent_resample_id,
+         ?samples_total, 0, 0, ?features_total, ?selected_options,
+         ?datapoints, ?problem_type, 2, 0, NULL, NULL, NOW(), NOW());"
+
+    ins_q <- pool::sqlInterpolate(
+        databasePool, ins_sql,
+        dqid = as.integer(queueID),
+        ufid = as.integer(rfe_row$ufid[1]),
+        parent_resample_id = as.integer(rfeResampleID),
+        samples_total = as.integer(rfe_row$samples_total[1]),
+        features_total = as.integer(rfe_row$features_total[1]),
+        selected_options = as.character(jsonlite::toJSON(rfe_opts, auto_unbox = TRUE)),
+        datapoints = as.integer(rfe_row$datapoints[1]),
+        problem_type = as.integer(pt)
+    )
+    exec_res <- dbExecuteGetLastId(ins_q, accept_counts = c(1L))
+    if (!is.null(exec_res$last_id)) as.integer(exec_res$last_id) else NULL
 }
 
 #' @title copyResampleMappings

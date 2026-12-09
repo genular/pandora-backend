@@ -37,7 +37,7 @@ class ResumableUpload {
 
 		$this->temp_dir = sys_get_temp_dir() . "/" . $this->Config->get('default.salt') . "/uploads";
 
-		$this->logger->addInfo("==> INFO: PANDORA\System\ResumableUpload constructed: " . $this->temp_dir);
+		$this->logger->addDebug("==> INFO: PANDORA\System\ResumableUpload constructed: " . $this->temp_dir);
 		// Create temporary directory if it doesn't exists
 		if (!file_exists($this->temp_dir)) {
 			$check = $this->Helpers->createDirectory($this->temp_dir);

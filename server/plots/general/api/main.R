@@ -45,23 +45,19 @@ pandora$handle$plots$general$downloadSavedObject <- expression(
             fallback_dir <- normalizePath(tempdir(check = FALSE), winslash = "/", mustWork = FALSE)
             search_dirs <- unique(c(base_dir, fallback_dir))
 
+            allowed_exts <- c("Rdata", "csv", "R", "md", "html", "bib")
             for (cur_dir in search_dirs) {
-                ## .Rdata
-                tmp_path <- file.path(cur_dir, paste0(objectHash, ".Rdata"))
-                print(paste0("Download data from temp path: ", tmp_path, "\r\n"))
-
-                if(file.exists(tmp_path) && startsWith(normalizePath(tmp_path, winslash = "/", mustWork = FALSE), paste0(cur_dir, "/"))){
-                    res$setHeader("Content-Disposition", paste0("attachment; filename=\"", downloadFilename, ".Rdata\""))
-                    return(readBin(tmp_path, "raw", n = file.info(tmp_path)$size))
-                }
-
-                ## .csv
-                tmp_path <- file.path(cur_dir, paste0(objectHash, ".csv"))
-                print(paste0("Download data from temp path: ", tmp_path, "\r\n"))
-
-                if(file.exists(tmp_path) && startsWith(normalizePath(tmp_path, winslash = "/", mustWork = FALSE), paste0(cur_dir, "/"))){
-                    res$setHeader("Content-Disposition", paste0("attachment; filename=\"", downloadFilename, ".csv\""))
-                    return(readBin(tmp_path, "raw", n = file.info(tmp_path)$size))
+                for (ext in allowed_exts) {
+                    tmp_path <- file.path(cur_dir, paste0(objectHash, ".", ext))
+                    if (ext %in% c("Rdata", "csv")) {
+                        print(paste0("Download data from temp path: ", tmp_path, "\r\n"))
+                    }
+                    if (file.exists(tmp_path) && startsWith(normalizePath(tmp_path, winslash = "/", mustWork = FALSE), paste0(cur_dir, "/"))) {
+                        base_dl <- sub(paste0("\\.", ext, "$"), "", downloadFilename, ignore.case = TRUE)
+                        if (!nzchar(base_dl)) base_dl <- "datasetExport"
+                        res$setHeader("Content-Disposition", paste0("attachment; filename=\"", base_dl, ".", ext, "\""))
+                        return(readBin(tmp_path, "raw", n = file.info(tmp_path)$size))
+                    }
                 }
             }
         } else if (!is.null(objectHash) && nzchar(objectHash[1])) {

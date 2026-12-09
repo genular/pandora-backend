@@ -525,11 +525,6 @@ is_var_empty <- function(variable, variable_name = NULL){
         is_empty <- TRUE
     }
 
-    # Optionally print variable name
-    if (!is.null(variable_name)) {
-        print(paste0("=====> INFO: Variable '", variable_name, "' is_empty: ", is_empty))
-    }
-    
     return(is_empty)
 }
 
@@ -647,8 +642,14 @@ executeSystemCommand <- function(cmd_string, time_out = 300){
         cmd_out <- process.execution$message
     }
 
-    if (!isFALSE(cmd_out) && !identical(cmd_out, 0L) && !identical(cmd_out, 0)) {
-        print(cmd_out)
+    if (
+        !isFALSE(cmd_out) &&
+        !identical(cmd_out, 0L) &&
+        !identical(cmd_out, 0) &&
+        length(cmd_out) > 0L &&
+        any(nzchar(trimws(as.character(cmd_out))))
+    ) {
+        cat(paste(pandora_sanitize_log(cmd_out), collapse = " "), "\n")
     }
 
     return(cmd_out_status)
@@ -806,7 +807,6 @@ loadDataFromFileSystem <- function(selectedFilePath, header = T, sep = ',', stri
 
     # auto-detect column types
     if(retype == TRUE){
-        print("Retyping columns (loadDataFromFileSystem)")
         dataset <- dataset %>% hablar::retype()
         dataset <- convert_to_numeric(dataset)
     }

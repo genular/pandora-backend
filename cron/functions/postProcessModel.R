@@ -321,10 +321,38 @@ getConfusionMatrix <- function(predictionProcessed, referenceData, model_details
 #' @param model Model Fit from caret::train function
 #' @param scale 
 #' @return data frame
+getRegressionCorrelations <- function(pred, obs) {
+    p <- suppressWarnings(as.numeric(pred))
+    o <- suppressWarnings(as.numeric(obs))
+    ok <- is.finite(p) & is.finite(o)
+    if (sum(ok) < 3L || stats::sd(p[ok]) <= 0 || stats::sd(o[ok]) <= 0) {
+        return(c(PearsonR = NA_real_, SpearmanRho = NA_real_))
+    }
+    c(
+        PearsonR = suppressWarnings(as.numeric(stats::cor(o[ok], p[ok], method = "pearson"))),
+        SpearmanRho = suppressWarnings(as.numeric(stats::cor(o[ok], p[ok], method = "spearman")))
+    )
+}
+
 getVariableImportance <- function(model, scale = TRUE) {
+    model_for_vi <- model
+    fold_pp <- if (!is.null(model$finalModel)) attr(model$finalModel, "pandora_fold_pp") else NULL
+    has_proj <- !is.null(fold_pp) && !is.null(fold_pp$pp4)
+    if (is.list(model_for_vi) &&
+        (is.null(model_for_vi$modelInfo) || is.null(model_for_vi$modelInfo$varImp)) &&
+        !is.null(model_for_vi$pandora_assay_fit) &&
+        !is.null(model_for_vi$trainingData) &&
+        !has_proj &&
+        exists("pandoraAssayTransformApply", mode = "function")) {
+        model_for_vi$trainingData <- tryCatch(
+            pandoraAssayTransformApply(model_for_vi$trainingData, model_for_vi$pandora_assay_fit),
+            error = function(e) model_for_vi$trainingData
+        )
+    }
+
     out <- tryCatch(
         withCallingHandlers(
-            caret::varImp(model, scale = scale),
+            caret::varImp(model_for_vi, scale = scale),
             warning = function(w) {
                 cat(paste0("===> WARNING: getVariableImportance (scale=", scale, "): ", conditionMessage(w), "\n"))
                 invokeRestart("muffleWarning")
@@ -345,6 +373,10 @@ getVariableImportance <- function(model, scale = TRUE) {
 #' @return data frame
 prepareVariableImportance <- function(model, outcome_mapping) {
     importance <- NULL
+
+    if (is.null(outcome_mapping) || !is.data.frame(outcome_mapping) || nrow(outcome_mapping) == 0L) {
+        outcome_mapping <- data.frame(id = integer(0), class_remapped = character(0), stringsAsFactors = FALSE)
+    }
 
     # Get variable importance
     imp_perc <- getVariableImportance(model, TRUE)  # Scaled importance
@@ -370,7 +402,11 @@ prepareVariableImportance <- function(model, outcome_mapping) {
             class_cols <- setdiff(perc_cols, 'Overall')
             
             # Identify matching class columns
-            matching_class_cols <- intersect(class_cols, outcome_mapping$class_remapped)
+            matching_class_cols <- if (nrow(outcome_mapping) > 0L && "class_remapped" %in% names(outcome_mapping)) {
+                intersect(class_cols, as.character(outcome_mapping$class_remapped))
+            } else {
+                character(0)
+            }
             
             # Initialize importance data frames
             importance_perc <- NULL
@@ -471,22 +507,27 @@ prepareVariableImportance <- function(model, outcome_mapping) {
                 dplyr::ungroup()
 
             # Deduplicate outcome_mapping by class_remapped and align integer types for dplyr::if_else
-            om_dedup <- outcome_mapping %>%
-                dplyr::mutate(
-                    id = as.integer(id),
-                    class_remapped = as.character(class_remapped)
-                ) %>%
-                dplyr::distinct(class_remapped, .keep_all = TRUE)
+            if (nrow(outcome_mapping) > 0L) {
+                om_dedup <- outcome_mapping %>%
+                    dplyr::mutate(
+                        id = as.integer(id),
+                        class_remapped = as.character(class_remapped)
+                    ) %>%
+                    dplyr::distinct(class_remapped, .keep_all = TRUE)
 
-            # Join with outcome mapping
-            importance <- importance %>%
-                dplyr::left_join(om_dedup, by = c("outcome_class" = "class_remapped")) %>%
-                dplyr::mutate(drm_id = dplyr::if_else(is.na(id), 0L, as.integer(id))) %>%
-                dplyr::select(-outcome_class, -id)
+                importance <- importance %>%
+                    dplyr::left_join(om_dedup, by = c("outcome_class" = "class_remapped")) %>%
+                    dplyr::mutate(drm_id = dplyr::if_else(is.na(id), 0L, as.integer(id))) %>%
+                    dplyr::select(-outcome_class, -id)
+            } else {
+                importance <- importance %>%
+                    dplyr::mutate(drm_id = 0L) %>%
+                    dplyr::select(-outcome_class)
+            }
             
-                importance <- as.data.frame(importance)
+            importance <- as.data.frame(importance)
 
-                importance  # Return the computed importance
+            importance  # Return the computed importance
         }, error = function(e) {
             cat(paste0("===> ERROR in prepareVariableImportance: ", e$message, "\n"))
             NULL  # Return NULL in case of error

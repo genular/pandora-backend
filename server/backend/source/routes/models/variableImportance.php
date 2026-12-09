@@ -44,7 +44,10 @@ $app->get('/backend/queue/exploration/variableImportance', function (Request $re
 	$variableImportanceData = $ModelsVariables->getVariableImportance($modelsID, intval($page), intval($page_size), $sort, $sort_by, $selectedOutcomeOptionsIDs);
 
 	$DatasetQueue = $this->get('PANDORA\Dataset\DatasetQueue');
-	$queueDetails = $DatasetQueue->getDetailsByID($pqid, $user_id);
+	/** @var \PANDORA\System\AdminService $AdminService */
+	$AdminService = $this->get('PANDORA\System\AdminService');
+	$effectiveUid = $AdminService->resolveEffectiveQueueOwner((int) $user_id, (int) $pqid);
+	$queueDetails = $DatasetQueue->getDetailsByID($pqid, $effectiveUid);
 
 	if ($queueDetails !== false && isset($queueDetails["selectedOptions"])) {
 		$selectedOptions = json_decode($queueDetails["selectedOptions"], true);

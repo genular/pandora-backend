@@ -5,7 +5,7 @@ plot_tableplot = function(dataset, settings, fileHeader){
     results <- list(status = FALSE, data = NULL)
 
     names(dataset) <- plyr::mapvalues(names(dataset), from = fileHeader$remapped, to = fileHeader$original, warn_missing = FALSE)
-    input_args <- list(dataset, fontsize = settings$fontSize)
+    input_args <- list(dataset, fontsize = settings$fontSize, plot = FALSE)
 
     model.execution <- tryCatch(
         garbage <- R.utils::captureOutput(

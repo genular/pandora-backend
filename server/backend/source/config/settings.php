@@ -38,7 +38,7 @@ return [
         'logger' => [
             'name' => 'pandora-backend',
             'path' => __DIR__ . '/../logs/pandora.log',
-            'level' => \Monolog\Logger::DEBUG,
+            'level' => \Monolog\Logger::INFO,
         ],
 
         // Set the application's timezone, defaulting to the system's timezone if not specified via an environment variable.

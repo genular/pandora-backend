@@ -31,7 +31,7 @@ class DatasetResamples {
 		$this->FileSystem = $FileSystem;
 		$this->Helpers = $Helpers;
 		// Log anything.
-		$this->logger->addInfo("==> INFO: PANDORA\Dataset\DatasetResamples constructed");
+		$this->logger->addDebug("==> INFO: PANDORA\Dataset\DatasetResamples constructed");
 	}
 
 	/**
@@ -51,11 +51,12 @@ class DatasetResamples {
 	/**
 	 * [updateStatus description]
 	 * @param  [type] $resample [description]
+	 * @param  [type] $queueID  [description]
 	 * @return [type]           [description]
 	 */
-	public function updateStatus($resample) {
+	public function updateStatus($resample, $queueID = null) {
 
-		if ($resample['isSelected'] === true) {
+		if (!empty($resample['isSelected']) && $resample['isSelected'] === true) {
 			// User selected
 			$status = 2;
 		} else {
@@ -71,11 +72,19 @@ class DatasetResamples {
 		// 5 Finished Success
 		// 6 Finished Errors
 
+		$where = [
+			"id" => intval($resample['id']),
+			"data_source[!]" => 3,
+		];
+		if ($queueID !== null && intval($queueID) > 0) {
+			$where["dqid"] = intval($queueID);
+		}
+
 		$data = $this->database->update($this->table_name, [
 			"status" => $status,
 			"updated" => Medoo::raw("NOW()"),
 		], [
-			"id" => $resample['id'],
+			"AND" => $where,
 		]);
 
 		// Returns the number of rows affected by the last SQL statement
@@ -93,31 +102,58 @@ class DatasetResamples {
 	public function createResample($queueID, $fileID, $resample, $outcome, $submitData = []) {
 
 		$data_source = 1;
-		if(isset($submitData["backwardSelection"])){
-			if($submitData["backwardSelection"] === true){
+		if (isset($submitData["backwardSelection"])) {
+			if ($submitData["backwardSelection"] === true) {
 				$data_source = 0;
 			}
 		}
 		// Timelimit in seconds
 		$model_processing_time_limit = 300;
-		if(isset($submitData["modelProcessingTimeLimit"])){
+		if (isset($submitData["modelProcessingTimeLimit"])) {
 			$submitData["modelProcessingTimeLimit"] = (int) $submitData["modelProcessingTimeLimit"];
-			if($submitData["modelProcessingTimeLimit"] >= 1){
+			if ($submitData["modelProcessingTimeLimit"] >= 1) {
 				// Convert minutes to seconds
 				$model_processing_time_limit = round($submitData["modelProcessingTimeLimit"] * 60);
 			}
 		}
 
+		$outcomeMode = $submitData["outcomeMode"] ?? "classification";
+		if (isset($submitData["problemType"])) {
+			$problemType = intval($submitData["problemType"]);
+		} elseif ($outcomeMode === "regression") {
+			$problemType = 2;
+		} elseif ($outcomeMode === "survival") {
+			$problemType = 4;
+		} else {
+			$problemType = 1;
+		}
+
+		$resampleOpts = [
+			"outcome" => $outcome,
+			"features" => $resample["listFeatures"],
+			"subjects" => $resample["listSamples"],
+			"modelProcessingTimeLimit" => $model_processing_time_limit,
+			"outcomeMode" => $outcomeMode,
+		];
+		if (!empty($submitData["survivalTimeColumn"])) {
+			$resampleOpts["survivalTimeColumn"] = $submitData["survivalTimeColumn"];
+		}
+		if (!empty($submitData["groupColumn"])) {
+			$resampleOpts["groupColumn"] = $submitData["groupColumn"];
+		}
+
 		$this->database->insert($this->table_name, [
 			"dqid" => $queueID,
 			"ufid" => $fileID,
-			"data_source" => $data_source, // 0 - shadow  - we use it for RFE or something else - it is not displayed to user, 1 - normal - use it to display it to user
+			"data_source" => $data_source, // 0 - shadow - RFE pending, 1 - normal, 2 - RFE original hidden, 3 - paired permuted-label null twin
+			"parent_resample_id" => Medoo::raw("NULL"),
 			"samples_total" => $resample["totalSamples"],
 			"samples_training" => 0,
 			"samples_testing" => 0,
 			"features_total" => intval($resample["totalFeatures"]),
-			"selectedOptions" => json_encode(["outcome" => $outcome, "features" => $resample["listFeatures"], "subjects" => $resample["listSamples"], "modelProcessingTimeLimit" => $model_processing_time_limit]),
+			"selectedOptions" => json_encode($resampleOpts),
 			"datapoints" => intval($resample["totalDatapoints"]),
+			"problemType" => $problemType,
 			"status" => 0, // 0 - Created
 			"servers_finished" => 0,
 			"processing_time" => 0,
@@ -129,6 +165,101 @@ class DatasetResamples {
 		$resampleID = $this->database->id();
 
 		return ($resampleID);
+	}
+
+	/**
+	 * Ensure a paired permuted-label null twin (data_source = 3) exists for a normal real resample.
+	 */
+	public function ensurePermutedTwin(int $queueID, int $parentResampleID, int $status = 2): int {
+		if ($queueID <= 0 || $parentResampleID <= 0) {
+			return 0;
+		}
+
+		$parent = $this->database->query(
+			"SELECT id, dqid, ufid, data_source, samples_total, features_total, selectedOptions, datapoints, problemType
+			 FROM dataset_resamples
+			 WHERE id = :pid AND dqid = :dqid
+			 LIMIT 1;",
+			[":pid" => $parentResampleID, ":dqid" => $queueID]
+		)->fetch(\PDO::FETCH_ASSOC);
+
+		if (!$parent || intval($parent["data_source"]) !== 1) {
+			return 0;
+		}
+
+		$existing = $this->database->query(
+			"SELECT id FROM dataset_resamples
+			 WHERE dqid = :dqid AND parent_resample_id = :pid AND data_source = 3
+			 LIMIT 1;",
+			[":dqid" => $queueID, ":pid" => $parentResampleID]
+		)->fetch(\PDO::FETCH_ASSOC);
+
+		if ($existing && !empty($existing["id"])) {
+			$twinId = intval($existing["id"]);
+			$this->database->update($this->table_name, [
+				"status" => $status,
+				"updated" => Medoo::raw("NOW()"),
+			], [
+				"AND" => [
+					"id" => $twinId,
+					"dqid" => $queueID,
+				],
+			]);
+			return $twinId;
+		}
+
+		$parentOpts = json_decode((string) $parent["selectedOptions"], true);
+		if (!is_array($parentOpts)) {
+			$parentOpts = [];
+		}
+		$parentOpts["parentResampleID"] = $parentResampleID;
+		$parentOpts["isPermutedNull"] = true;
+
+		$problemType = !empty($parent["problemType"]) ? intval($parent["problemType"]) : 1;
+
+		$this->database->insert($this->table_name, [
+			"dqid" => $queueID,
+			"ufid" => intval($parent["ufid"]),
+			"ufid_train" => Medoo::raw("NULL"),
+			"ufid_test" => Medoo::raw("NULL"),
+			"data_source" => 3,
+			"parent_resample_id" => $parentResampleID,
+			"samples_total" => intval($parent["samples_total"]),
+			"samples_training" => 0,
+			"samples_testing" => 0,
+			"features_total" => intval($parent["features_total"]),
+			"selectedOptions" => json_encode($parentOpts),
+			"datapoints" => intval($parent["datapoints"]),
+			"problemType" => $problemType,
+			"status" => $status,
+			"servers_finished" => 0,
+			"processing_time" => 0,
+			"error" => Medoo::raw("NULL"),
+			"created" => Medoo::raw("NOW()"),
+			"updated" => Medoo::raw("NOW()"),
+		]);
+
+		return intval($this->database->id());
+	}
+
+	/**
+	 * Update status of any paired data_source = 3 twin when parent resample is selected/deselected.
+	 */
+	public function updateTwinStatus(int $queueID, int $parentResampleID, int $status): int {
+		if ($queueID <= 0 || $parentResampleID <= 0) {
+			return 0;
+		}
+		$data = $this->database->update($this->table_name, [
+			"status" => $status,
+			"updated" => Medoo::raw("NOW()"),
+		], [
+			"AND" => [
+				"dqid" => $queueID,
+				"parent_resample_id" => $parentResampleID,
+				"data_source" => 3,
+			],
+		]);
+		return intval($data->rowCount());
 	}
 
 	/**
@@ -175,6 +306,8 @@ class DatasetResamples {
 				       dataset_resamples.ufid_train       AS ufid_train,
 				       dataset_resamples.ufid_test        AS ufid_test,
 				       dataset_resamples.data_source      AS dataSource,
+				       dataset_resamples.parent_resample_id AS parentResampleID,
+				       dataset_resamples.problemType      AS problemType,
 				       dataset_resamples.samples_total    AS samplesTotal,
 				       dataset_resamples.samples_training AS samplesTraining,
 				       dataset_resamples.samples_testing  AS samplesTesting,
@@ -202,7 +335,7 @@ class DatasetResamples {
 				              ON dataset_resamples.id = models.drid
 				WHERE  dataset_queue.uid = :user_id
 				       AND dataset_resamples.dqid = :queueID
-				ORDER  BY models.modelsTotal DESC;";
+				ORDER  BY models.modelsTotal DESC, dataset_resamples.data_source ASC, dataset_resamples.id ASC;";
 
 		$details = $this->database->query($sql, [
 			":user_id" => $user_id,

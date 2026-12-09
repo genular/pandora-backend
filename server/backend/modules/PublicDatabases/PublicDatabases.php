@@ -43,7 +43,7 @@ class PublicDatabases {
 		$this->Helpers = $Helpers;
 		$this->FileSystem = $FileSystem;
 
-		$this->logger->addInfo("==> INFO: PANDORA\PublicDatabases\PublicDatabases constructed");
+		$this->logger->addDebug("==> INFO: PANDORA\PublicDatabases\PublicDatabases constructed");
 	}
 
 	/**

@@ -31,10 +31,10 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
             interactiveData = NULL
         )
 
-        cache_dir <- if (exists("get_plots_cache_dir", mode = "function")) {
+        cache_dir <- if (exists("resolve_plots_cache_dir", mode = "function")) {
+            resolve_plots_cache_dir()
+        } else if (exists("get_plots_cache_dir", mode = "function")) {
             get_plots_cache_dir()
-        } else if (exists("PLOTS_CACHE_DIR")) {
-            PLOTS_CACHE_DIR
         } else {
             tempdir(check = TRUE)
         }
@@ -235,6 +235,10 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
 
         if(is_var_empty(settings$preProcessDataset) == TRUE || is.logical(settings$preProcessDataset)){
             settings$preProcessDataset = NULL
+        } else {
+            pp <- as.character(unlist(settings$preProcessDataset))
+            pp <- pp[!is.na(pp) & nzchar(trimws(pp))]
+            settings$preProcessDataset <- if (length(pp) > 0L) pp else NULL
         }
 
         if(is_var_empty(settings$removeNA) == TRUE){
@@ -517,8 +521,8 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         ## START PCA
         print(paste("==> Selected Columns 7: ", length(settings$selectedColumns), " PCA Dataset columns:",ncol(input_data), " Dataset rows: ", nrow(dataset_filtered)))
 
-        # Only disable FactoMineR unit scaling when the user actually scaled/range-normalized columns
-        scale.unit <- !(is.character(settings$preProcessDataset) && any(c("scale", "range") %in% settings$preProcessDataset))
+        # Only disable FactoMineR unit scaling when the user actually scaled, range-normalized, or pareto-scaled columns
+        scale.unit <- !(is.character(settings$preProcessDataset) && any(c("scale", "range", "pareto") %in% settings$preProcessDataset))
         
         print(paste("==> Using METHOD: ", settings$analysis_method))
 
@@ -915,6 +919,34 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
 
         final_response <- list(success = TRUE, message = res.data, details = res.info.response)
         tryCatch(safe_atomic_save_rds(final_response, resp_cache_path), error = function(e) NULL)
+
+        eig_pct <- tryCatch(as.numeric(res.info$eig[, 2]), error = function(e) numeric(0))
+        var_txt <- if (length(eig_pct) >= 2L && all(is.finite(eig_pct[1:2]))) {
+            sprintf(" (PC1: %.1f%%, PC2: %.1f%% variance)", eig_pct[1], eig_pct[2])
+        } else {
+            ""
+        }
+        pp_txt <- if (!is.null(settings$preProcessDataset) && length(settings$preProcessDataset) > 0L) {
+            paste(settings$preProcessDataset, collapse = ", ")
+        } else {
+            "standard scale"
+        }
+        pandora_log_user(
+            uid = req$uid,
+            channel = "plots",
+            level = "SUCCESS",
+            scope = pandora_resolve_file_label(selectedFileID),
+            event = "plots.pca.done",
+            message = sprintf(
+                "Rendered PCA (%d samples x %d features, preprocess: %s)%s",
+                nrow(input_data),
+                ncol(input_data),
+                pp_txt,
+                var_txt
+            ),
+            duration_ms = if (!is.null(req$t0_elapsed)) round((proc.time()[["elapsed"]] - req$t0_elapsed) * 1000) else NULL
+        )
+        req$.pandora_logged_custom <- TRUE
 
         return(final_response)
     }

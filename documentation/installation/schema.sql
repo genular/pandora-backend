@@ -78,14 +78,15 @@ CREATE TABLE `dataset_resamples` (
   `ufid` int(11) DEFAULT NULL COMMENT 'User File ID, if Extraction is on new Files are genereated from main File in Queue',
   `ufid_train` int(11) DEFAULT NULL COMMENT 'Train set User File ID',
   `ufid_test` int(11) DEFAULT NULL COMMENT 'Test set User File ID',
-  `data_source` tinyint(6) DEFAULT NULL COMMENT 'What kind of resmaple is this?\n0 - shadow  - we use it for RFE or something else - it is not displayed to user\n1 - normal - use it to display it to user\n',
+  `data_source` tinyint(6) DEFAULT NULL COMMENT 'What kind of resample is this?\n0 - shadow - RFE pending\n1 - normal - displayed to user\n2 - RFE original hidden\n3 - paired permuted-label null twin',
+  `parent_resample_id` int(11) DEFAULT NULL COMMENT 'Parent dataset_resamples.id for paired permuted-label null twin (data_source = 3)',
   `samples_total` int(11) DEFAULT NULL COMMENT 'Total samples in Set',
   `samples_training` int(11) DEFAULT NULL COMMENT 'Total samples in Training Set',
   `samples_testing` int(11) DEFAULT NULL COMMENT 'Total samples in Testing Set',
   `features_total` int(11) DEFAULT NULL COMMENT 'Total number of Features',
   `selectedOptions` longtext DEFAULT NULL COMMENT 'JSON Remapped Predictor Variables for specific intersection if extraction is used',
   `datapoints` int(11) DEFAULT NULL COMMENT '(Features * rows)',
-  `problemType` tinyint(6) DEFAULT NULL COMMENT 'Type of problem:\n1- classification\n2- regression\n3- nn',
+  `problemType` tinyint(6) DEFAULT NULL COMMENT 'Type of problem:\n1- classification\n2- regression\n3- nn\n4- survival',
   `status` tinyint(6) DEFAULT NULL COMMENT '0 Created\n1 Deselected\n2 Selected\n3 R train/test partitions created\n4 R cron started processing\n5 Finished Success\n6 Finished Errors',
   `servers_finished` int(11) DEFAULT 0 COMMENT 'Total number of cloud servers that finished processing',
   `processing_time` int(11) DEFAULT NULL COMMENT 'Total processing time in miliseconds',
@@ -163,6 +164,7 @@ CREATE TABLE `models_packages` (
   `dependencies` longtext DEFAULT NULL COMMENT 'JSON - R librarys needed to load for model processing',
   `classification` tinyint(4) DEFAULT 0 COMMENT '1 - yes\n0 - no',
   `regression` tinyint(4) DEFAULT 0 COMMENT '1 - yes\n0 - no',
+  `survival` tinyint(4) NOT NULL DEFAULT 0 COMMENT '1 - yes\n0 - no',
   `tags` longtext DEFAULT NULL COMMENT 'JSON list of model tags',
   `tuning_parameters` longtext DEFAULT NULL COMMENT 'JSON - model tuning parametars',
   `citations` longtext DEFAULT NULL COMMENT 'JSON of citations for all libraries needed for this model',
@@ -510,7 +512,8 @@ ALTER TABLE `dataset_queue`
 --
 ALTER TABLE `dataset_resamples`
   ADD PRIMARY KEY (`id`),
-  ADD KEY `dataset_resamples_dqidx` (`dqid`);
+  ADD KEY `dataset_resamples_dqidx` (`dqid`),
+  ADD KEY `dataset_resamples_parentx` (`parent_resample_id`);
 
 --
 -- Indexes for table `dataset_resamples_components`
@@ -828,6 +831,71 @@ ALTER TABLE `users_organization`
 --
 ALTER TABLE `users_sessions`
   MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
+
+--
+-- Built-in Cox survival modeling engines
+--
+INSERT INTO `models_packages` (
+  `internal_id`, `label`, `dependencies`, `classification`, `regression`, `survival`,
+  `tags`, `tuning_parameters`, `citations`, `licenses`,
+  `time_per_million`, `documentation`, `r_version`, `installed`, `created`
+) VALUES
+(
+  'coxnet_lasso',
+  'Coxnet Penalized Cox Regression (Lasso)',
+  '["glmnet","survival","Matrix"]',
+  0, 0, 1,
+  '["Survival","Cox Proportional Hazards","Regularization","L1 Regularization","Implicit Feature Selection"]',
+  '[{"id":null,"class":null,"label":null}]',
+  '{"glmnet":"Simon N, Friedman J, Hastie T, Tibshirani R (2011). Regularization Paths for Cox''s Proportional Hazards Model via Coordinate Descent. Journal of Statistical Software, 39(5), 1-13. doi:10.18637/jss.v039.i05.","survival":"Therneau T (2026). A Package for Survival Analysis in R. R package version 3.8-6, https://CRAN.R-project.org/package=survival."}',
+  '{"glmnet":"GPL-2","survival":"LGPL (>= 2)","Matrix":"GPL (>= 2) | file LICENCE"}',
+  NULL, NULL, 4.5, 1, NOW()
+),
+(
+  'coxnet_elastic',
+  'Coxnet Penalized Cox Regression (Elastic Net)',
+  '["glmnet","survival","Matrix"]',
+  0, 0, 1,
+  '["Survival","Cox Proportional Hazards","Regularization","L1 Regularization","L2 Regularization","Implicit Feature Selection"]',
+  '[{"id":null,"class":null,"label":null}]',
+  '{"glmnet":"Simon N, Friedman J, Hastie T, Tibshirani R (2011). Regularization Paths for Cox''s Proportional Hazards Model via Coordinate Descent. Journal of Statistical Software, 39(5), 1-13. doi:10.18637/jss.v039.i05.","survival":"Therneau T (2026). A Package for Survival Analysis in R. R package version 3.8-6, https://CRAN.R-project.org/package=survival."}',
+  '{"glmnet":"GPL-2","survival":"LGPL (>= 2)","Matrix":"GPL (>= 2) | file LICENCE"}',
+  NULL, NULL, 4.5, 1, NOW()
+),
+(
+  'coxnet_ridge',
+  'Coxnet Penalized Cox Regression (Ridge)',
+  '["glmnet","survival","Matrix"]',
+  0, 0, 1,
+  '["Survival","Cox Proportional Hazards","Regularization","L2 Regularization"]',
+  '[{"id":null,"class":null,"label":null}]',
+  '{"glmnet":"Simon N, Friedman J, Hastie T, Tibshirani R (2011). Regularization Paths for Cox''s Proportional Hazards Model via Coordinate Descent. Journal of Statistical Software, 39(5), 1-13. doi:10.18637/jss.v039.i05.","survival":"Therneau T (2026). A Package for Survival Analysis in R. R package version 3.8-6, https://CRAN.R-project.org/package=survival."}',
+  '{"glmnet":"GPL-2","survival":"LGPL (>= 2)","Matrix":"GPL (>= 2) | file LICENCE"}',
+  NULL, NULL, 4.5, 1, NOW()
+),
+(
+  'coxph',
+  'Multivariable Cox Proportional Hazards',
+  '["survival"]',
+  0, 0, 1,
+  '["Survival","Cox Proportional Hazards","Linear Model","Univariate Screened"]',
+  '[{"id":null,"class":null,"label":null}]',
+  '{"survival":"Therneau T (2026). A Package for Survival Analysis in R. R package version 3.8-6, https://CRAN.R-project.org/package=survival. Therneau TM, Grambsch PM (2000). Modeling Survival Data: Extending the Cox Model. Springer, New York. ISBN 0-387-98784-3."}',
+  '{"survival":"LGPL (>= 2)"}',
+  NULL, NULL, 4.5, 1, NOW()
+)
+ON DUPLICATE KEY UPDATE
+  `label` = VALUES(`label`),
+  `dependencies` = VALUES(`dependencies`),
+  `classification` = VALUES(`classification`),
+  `regression` = VALUES(`regression`),
+  `survival` = VALUES(`survival`),
+  `tags` = VALUES(`tags`),
+  `tuning_parameters` = VALUES(`tuning_parameters`),
+  `citations` = VALUES(`citations`),
+  `licenses` = VALUES(`licenses`),
+  `r_version` = VALUES(`r_version`),
+  `installed` = VALUES(`installed`);
 COMMIT;
 
 /*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;

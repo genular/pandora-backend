@@ -15,6 +15,130 @@ umap_build_palette <- function(n, palette_name = "RdPu") {
     return(grDevices::colorRampPalette(base_colors)(n))
 }
 
+umap_build_orig_by_remapped <- function(fileHeader, fallback_names = NULL) {
+    if (is.null(fileHeader) || !is.data.frame(fileHeader) ||
+        !all(c("remapped", "original") %in% names(fileHeader)) || nrow(fileHeader) == 0L) {
+        if (is.null(fallback_names)) return(stats::setNames(character(0), character(0)))
+        fn <- as.character(fallback_names)
+        u_fn <- if (anyDuplicated(fn)) make.unique(fn, sep = "_") else fn
+        return(stats::setNames(u_fn, fn))
+    }
+    fh <- fileHeader
+    if ("position" %in% names(fh)) {
+        pos_num <- suppressWarnings(as.numeric(fh$position))
+        if (any(is.finite(pos_num))) {
+            pos_num[!is.finite(pos_num)] <- Inf
+            fh <- fh[order(pos_num, seq_len(nrow(fh))), , drop = FALSE]
+        }
+    }
+    rem_vec <- as.character(fh$remapped)
+    keep_idx <- !is.na(rem_vec) & nzchar(rem_vec) & !duplicated(rem_vec)
+    fh <- fh[keep_idx, , drop = FALSE]
+    rem_vec <- as.character(fh$remapped)
+    orig_vec <- as.character(fh$original)
+    empty_orig <- is.na(orig_vec) | !nzchar(trimws(orig_vec))
+    if (any(empty_orig)) {
+        orig_vec[empty_orig] <- rem_vec[empty_orig]
+    }
+    if (anyDuplicated(orig_vec)) {
+        orig_vec <- make.unique(orig_vec, sep = "_")
+    }
+    stats::setNames(orig_vec, rem_vec)
+}
+
+umap_map_dataset_names <- function(col_names, orig_by_remapped) {
+    cn <- as.character(col_names)
+    out <- cn
+    if (length(orig_by_remapped) > 0L && !is.null(names(orig_by_remapped))) {
+        hit <- cn %in% names(orig_by_remapped)
+        out[hit] <- unname(orig_by_remapped[cn[hit]])
+    }
+    if (anyDuplicated(out)) {
+        out <- make.unique(out, sep = "_")
+    }
+    out
+}
+
+umap_resolve_group_col <- function(groupingVariable, fileHeader, orig_by_remapped, settings = NULL, df_for_tiebreak = NULL, available_remapped = NULL) {
+    if (is.null(groupingVariable) || length(groupingVariable) == 0L || is.na(groupingVariable[1L])) {
+        return(list(remapped = NULL, canonical = NULL, label = NULL))
+    }
+    gv_chr <- as.character(groupingVariable)[1L]
+    if (!nzchar(gv_chr)) return(list(remapped = NULL, canonical = NULL, label = NULL))
+
+    avail_chr <- if (!is.null(available_remapped)) as.character(available_remapped) else NULL
+    has_fh <- !is.null(fileHeader) && is.data.frame(fileHeader) && all(c("remapped", "original") %in% names(fileHeader)) && nrow(fileHeader) > 0L
+
+    # Exact remapped column ID match takes precedence (when not solely an original-name collision or when present in available_remapped)
+    is_remapped_hit <- (gv_chr %in% names(orig_by_remapped)) && (is.null(avail_chr) || (gv_chr %in% avail_chr) || !(gv_chr %in% unname(orig_by_remapped)))
+    if (is_remapped_hit) {
+        canon <- unname(orig_by_remapped[gv_chr])
+        lbl <- canon
+        if (has_fh) {
+            mi <- match(gv_chr, as.character(fileHeader$remapped))
+            if (!is.na(mi) && nzchar(trimws(as.character(fileHeader$original[mi])))) {
+                lbl <- as.character(fileHeader$original[mi])
+            }
+        }
+        return(list(remapped = gv_chr, canonical = canon, label = lbl))
+    }
+
+    # Legacy fallback for direct callers passing original column name (e.g., verify_ml_fixes.R:327)
+    if (has_fh) {
+        fh_rem <- as.character(fileHeader$remapped)
+        fh_orig <- as.character(fileHeader$original)
+        cand <- fh_rem[fh_orig == gv_chr]
+        if (!is.null(avail_chr)) {
+            cand_avail <- intersect(cand, avail_chr)
+            if (length(cand_avail) > 0L) cand <- cand_avail
+        }
+        if (length(cand) > 1L && !is.null(settings) && !is.null(settings$groupingVariables)) {
+            cand_g <- intersect(cand, as.character(settings$groupingVariables))
+            if (length(cand_g) >= 1L) cand <- cand_g
+        }
+        if (length(cand) > 1L && !is.null(df_for_tiebreak)) {
+            df_names <- names(df_for_tiebreak)
+            use_remapped <- all(cand %in% df_names)
+            cand_df_cols <- if (use_remapped) {
+                cand
+            } else {
+                vapply(cand, function(r) {
+                    if (r %in% names(orig_by_remapped)) {
+                        cn <- unname(orig_by_remapped[r])
+                        if (cn %in% df_names) return(cn)
+                    }
+                    if (r %in% df_names) return(r)
+                    NA_character_
+                }, character(1))
+            }
+            valid_idx <- !is.na(cand_df_cols) & (cand_df_cols %in% df_names)
+            if (any(valid_idx)) {
+                cand_valid <- cand[valid_idx]
+                cols_valid <- cand_df_cols[valid_idx]
+                non_num_mask <- !vapply(cols_valid, function(cn) is.numeric(df_for_tiebreak[[cn]]), logical(1))
+                if (any(non_num_mask)) {
+                    cand <- cand_valid[non_num_mask]
+                } else {
+                    cand <- cand_valid
+                }
+            }
+        }
+        if (length(cand) >= 1L) {
+            rem <- cand[1L]
+            canon <- if (rem %in% names(orig_by_remapped)) unname(orig_by_remapped[rem]) else gv_chr
+            return(list(remapped = rem, canonical = canon, label = gv_chr))
+        }
+    }
+
+    if (gv_chr %in% unname(orig_by_remapped)) {
+        mi <- match(gv_chr, unname(orig_by_remapped))
+        rem <- names(orig_by_remapped)[mi]
+        return(list(remapped = rem, canonical = gv_chr, label = gv_chr))
+    }
+
+    list(remapped = gv_chr, canonical = gv_chr, label = gv_chr)
+}
+
 calculate_umap <- function(dataset, groupingVariable = NULL, settings, fileHeader){
 
     seed_val <- suppressWarnings(as.integer(settings$seed))
@@ -28,22 +152,70 @@ calculate_umap <- function(dataset, groupingVariable = NULL, settings, fileHeade
     cpu_cores <- if (!is.na(env_max_cores) && env_max_cores >= 1L) min(detected_cores, env_max_cores) else detected_cores
     message(paste("==> Using CPU cores:", cpu_cores))
 
-    names(dataset) <- plyr::mapvalues(names(dataset), from = fileHeader$remapped, to = fileHeader$original, warn_missing = FALSE)
-
-    if(!is.null(groupingVariable)){
-        print(paste0("====> Removing grouping variable: ", groupingVariable))
-        umap_data <- dataset %>% select(-any_of(groupingVariable))
-
-        if(isFALSE(settings$includeOtherGroups)){
-            print("====> Removing all other grouping variables")
-            other_groups <- fileHeader %>% filter(remapped %in% settings$groupingVariables)
-            other_groups <- other_groups$original
-
-            umap_data <- umap_data %>% select(-any_of(other_groups))
-        }
-    }else{
-        umap_data <- dataset
+    orig_by_remapped <- umap_build_orig_by_remapped(fileHeader, names(dataset))
+    grp_info <- umap_resolve_group_col(
+        groupingVariable = groupingVariable,
+        fileHeader = fileHeader,
+        orig_by_remapped = orig_by_remapped,
+        settings = settings,
+        df_for_tiebreak = dataset,
+        available_remapped = names(dataset)
+    )
+    y_vec <- if (!is.null(grp_info$remapped) && grp_info$remapped %in% names(dataset)) {
+        as.factor(dataset[[grp_info$remapped]])
+    } else if (!is.null(groupingVariable) && length(groupingVariable) == 1L && as.character(groupingVariable) %in% names(dataset)) {
+        as.factor(dataset[[as.character(groupingVariable)]])
+    } else {
+        NULL
     }
+
+    umap_data <- dataset
+    if (!is.null(grp_info$remapped)) {
+        print(paste0("====> Removing grouping variable: ", grp_info$remapped))
+        umap_data <- umap_data %>% select(-any_of(grp_info$remapped))
+
+        if (isFALSE(settings$includeOtherGroups) && !is.null(settings$groupingVariables)) {
+            print("====> Removing all other grouping variables")
+            other_vars <- setdiff(as.character(settings$groupingVariables), grp_info$remapped)
+            if (length(other_vars) > 0L) {
+                drop_other <- intersect(other_vars, names(umap_data))
+                if (length(drop_other) == 0L && !is.null(fileHeader) && is.data.frame(fileHeader) && all(c("remapped", "original") %in% names(fileHeader))) {
+                    cand_other <- as.character(fileHeader$remapped[fileHeader$original %in% other_vars])
+                    if (!is.null(settings$selectedColumns)) {
+                        cand_other <- setdiff(cand_other, as.character(settings$selectedColumns))
+                    }
+                    drop_other <- intersect(cand_other, names(umap_data))
+                }
+                if (length(drop_other) > 0L) {
+                    umap_data <- umap_data %>% select(-any_of(drop_other))
+                }
+            }
+        }
+    } else if (!is.null(settings$groupingVariables)) {
+        other_vars <- as.character(settings$groupingVariables)
+        drop_grps <- intersect(other_vars, names(umap_data))
+        if (length(drop_grps) == 0L && !is.null(fileHeader) && is.data.frame(fileHeader) && all(c("remapped", "original") %in% names(fileHeader))) {
+            cand_grps <- as.character(fileHeader$remapped[fileHeader$original %in% other_vars])
+            if (!is.null(settings$selectedColumns)) {
+                cand_grps <- setdiff(cand_grps, as.character(settings$selectedColumns))
+            }
+            drop_grps <- intersect(cand_grps, names(umap_data))
+        }
+        if (length(drop_grps) > 0L) {
+            umap_data <- umap_data %>% select(-any_of(drop_grps))
+        }
+    }
+
+    # Exclude color-only variables that were not selected as UMAP features (by remapped ID before renaming)
+    if (!is.null(settings$colorVariables) && !is.null(settings$selectedColumns)) {
+        extra_color_remapped <- setdiff(as.character(settings$colorVariables), as.character(settings$selectedColumns))
+        if (length(extra_color_remapped) > 0L) {
+            umap_data <- umap_data %>% select(-any_of(extra_color_remapped))
+        }
+    }
+
+    names(dataset) <- umap_map_dataset_names(names(dataset), orig_by_remapped)
+    names(umap_data) <- umap_map_dataset_names(names(umap_data), orig_by_remapped)
 
     umap_data <- umap_data %>% select(where(is.numeric))
 
@@ -65,6 +237,12 @@ calculate_umap <- function(dataset, groupingVariable = NULL, settings, fileHeade
     if (n_samples < 3L || n_features < 2L) {
         stop(paste0("Insufficient data for UMAP: ", n_samples, " samples and ", n_features, " non-constant numeric features."))
     }
+    if (anyNA(umap_data)) {
+        stop("Input data for UMAP contains missing values. Enable removeNA or an imputation method.")
+    }
+
+    # Suppress double scaling when user already applied scale, range, or pareto preprocessing
+    pca_scale <- !(is.character(settings$preProcessDataset) && any(c("scale", "range", "pareto") %in% settings$preProcessDataset))
 
     # Cap PCA components strictly below min(n_samples, n_features) when reducing dimensionality,
     # and pass pca = NULL to uwot::umap() to eliminate double PCA!
@@ -76,8 +254,12 @@ calculate_umap <- function(dataset, groupingVariable = NULL, settings, fileHeade
 
     if (n_features > pca_clusters && n_samples > pca_clusters) {
         message("==> Reducing dimensions with PCA (", n_features, " -> ", pca_clusters, ")")
-        pca_result <- stats::prcomp(umap_data, center = TRUE, scale. = TRUE, rank. = pca_clusters)
+        pca_result <- stats::prcomp(umap_data, center = TRUE, scale. = pca_scale, rank. = pca_clusters)
         umap_data <- as.data.frame(pca_result$x)
+        high_dim_matrix <- as.matrix(pca_result$x)
+    } else {
+        high_dim_matrix <- base::scale(as.matrix(umap_data), center = TRUE, scale = pca_scale)
+        high_dim_matrix[!is.finite(high_dim_matrix)] <- 0
     }
 
     # Set UMAP parameters dynamically and clamp n_neighbors strictly below n_samples
@@ -97,7 +279,7 @@ calculate_umap <- function(dataset, groupingVariable = NULL, settings, fileHeade
     message("==> Running UMAP with dynamically adjusted parameters (n=", n_samples, ", p=", ncol(umap_data), ", k=", n_neighbors, ")")
     reduced_umap <- uwot::umap(
         X = umap_data,
-        y = if (!is.null(groupingVariable)) as.factor(dataset[[groupingVariable]]) else NULL,
+        y = y_vec,
         n_neighbors = n_neighbors,
         n_components = 2L,
         metric = metric,
@@ -117,33 +299,92 @@ calculate_umap <- function(dataset, groupingVariable = NULL, settings, fileHeade
         verbose = TRUE
     )
 
+    info.norm <- cbind(
+        dataset,
+        V1 = as.numeric(reduced_umap$embedding[, 1L]),
+        V2 = as.numeric(reduced_umap$embedding[, 2L])
+    )
+
     message("==> UMAP completed successfully")
 
     return(list(
         umap_data = reduced_umap,
         umap_dataset = umap_data,
         dataset = dataset,
+        info.norm = info.norm,
         pca_result = pca_result,
-        feature_cols = feature_cols
+        pca_scale = pca_scale,
+        high_dim_matrix = high_dim_matrix,
+        feature_cols = feature_cols,
+        orig_by_remapped = orig_by_remapped,
+        group_col_remapped = grp_info$remapped,
+        group_col_canonical = grp_info$canonical,
+        group_col_label = grp_info$label
     ))
 }
 
 
-transform_umap_test <- function(umap_data, pca_result = NULL, umap_dataset, groupingVariable = NULL, fileHeader, feature_cols = NULL) {
+transform_umap_test <- function(umap_data, pca_result = NULL, umap_dataset, groupingVariable = NULL, fileHeader, feature_cols = NULL, settings = NULL) {
     ds <- umap_dataset
-    names(ds) <- plyr::mapvalues(names(ds), from = fileHeader$remapped, to = fileHeader$original, warn_missing = FALSE)
+    raw_names <- names(ds)
+    orig_by_remapped <- umap_build_orig_by_remapped(fileHeader, raw_names)
 
     if (!is.null(feature_cols) && length(feature_cols) > 0L) {
+        names(ds) <- umap_map_dataset_names(raw_names, orig_by_remapped)
         missing_cols <- setdiff(feature_cols, names(ds))
         if (length(missing_cols) > 0L) {
             stop(paste0("Test dataset is missing required UMAP feature columns: ", paste(missing_cols, collapse = ", ")))
         }
         data_input_test <- ds[, feature_cols, drop = FALSE]
     } else {
-        data_input_test <- ds %>% dplyr::select(where(is.numeric))
-        if (!is.null(groupingVariable)) {
-            data_input_test <- data_input_test %>% dplyr::select(-dplyr::any_of(groupingVariable))
+        grp_info <- umap_resolve_group_col(
+            groupingVariable = groupingVariable,
+            fileHeader = fileHeader,
+            orig_by_remapped = orig_by_remapped,
+            settings = settings,
+            df_for_tiebreak = ds,
+            available_remapped = raw_names
+        )
+        if (!is.null(grp_info$remapped)) {
+            ds <- ds %>% dplyr::select(-dplyr::any_of(grp_info$remapped))
+            if (isFALSE(settings$includeOtherGroups) && !is.null(settings$groupingVariables)) {
+                other_vars <- setdiff(as.character(settings$groupingVariables), grp_info$remapped)
+                if (length(other_vars) > 0L) {
+                    drop_other <- intersect(other_vars, names(ds))
+                    if (length(drop_other) == 0L && !is.null(fileHeader) && is.data.frame(fileHeader) && all(c("remapped", "original") %in% names(fileHeader))) {
+                        cand_other <- as.character(fileHeader$remapped[fileHeader$original %in% other_vars])
+                        if (!is.null(settings$selectedColumns)) {
+                            cand_other <- setdiff(cand_other, as.character(settings$selectedColumns))
+                        }
+                        drop_other <- intersect(cand_other, names(ds))
+                    }
+                    if (length(drop_other) > 0L) {
+                        ds <- ds %>% dplyr::select(-dplyr::any_of(drop_other))
+                    }
+                }
+            }
+        } else if (!is.null(settings$groupingVariables)) {
+            other_vars <- as.character(settings$groupingVariables)
+            drop_grps <- intersect(other_vars, names(ds))
+            if (length(drop_grps) == 0L && !is.null(fileHeader) && is.data.frame(fileHeader) && all(c("remapped", "original") %in% names(fileHeader))) {
+                cand_grps <- as.character(fileHeader$remapped[fileHeader$original %in% other_vars])
+                if (!is.null(settings$selectedColumns)) {
+                    cand_grps <- setdiff(cand_grps, as.character(settings$selectedColumns))
+                }
+                drop_grps <- intersect(cand_grps, names(ds))
+            }
+            if (length(drop_grps) > 0L) {
+                ds <- ds %>% dplyr::select(-dplyr::any_of(drop_grps))
+            }
         }
+        if (!is.null(settings$colorVariables) && !is.null(settings$selectedColumns)) {
+            extra_color_remapped <- setdiff(as.character(settings$colorVariables), as.character(settings$selectedColumns))
+            if (length(extra_color_remapped) > 0L) {
+                ds <- ds %>% dplyr::select(-dplyr::any_of(extra_color_remapped))
+            }
+        }
+        names(ds) <- umap_map_dataset_names(names(ds), orig_by_remapped)
+        data_input_test <- ds %>% dplyr::select(where(is.numeric))
     }
 
     if (!is.null(pca_result)) {
@@ -161,8 +402,17 @@ transform_umap_test <- function(umap_data, pca_result = NULL, umap_dataset, grou
 plot_umap <- function(umap_data, pca_result = NULL, umap_dataset, type = "train", groupingVariable = NULL, settings, fileHeader, tmp_hash, feature_cols = NULL, precomputed_embedding = NULL){
     theme_set(safe_ggplot_theme(settings$theme))
 
+    orig_by_remapped <- umap_build_orig_by_remapped(fileHeader, names(umap_dataset))
+
     if(type == "train"){
         inputData <- if (!is.null(precomputed_embedding)) as.data.frame(precomputed_embedding) else as.data.frame(umap_data$embedding)
+        grp_info <- umap_resolve_group_col(
+            groupingVariable = groupingVariable,
+            fileHeader = fileHeader,
+            orig_by_remapped = orig_by_remapped,
+            settings = settings,
+            df_for_tiebreak = umap_dataset
+        )
     }else if(type == "test"){
         if (!is.null(precomputed_embedding)) {
             inputData <- as.data.frame(precomputed_embedding)
@@ -173,10 +423,22 @@ plot_umap <- function(umap_data, pca_result = NULL, umap_dataset, type = "train"
                 umap_dataset = umap_dataset,
                 groupingVariable = groupingVariable,
                 fileHeader = fileHeader,
-                feature_cols = feature_cols
+                feature_cols = feature_cols,
+                settings = settings
             )
         }
-        names(umap_dataset) <- plyr::mapvalues(names(umap_dataset), from = fileHeader$remapped, to = fileHeader$original, warn_missing = FALSE)
+        grp_info <- umap_resolve_group_col(
+            groupingVariable = groupingVariable,
+            fileHeader = fileHeader,
+            orig_by_remapped = orig_by_remapped,
+            settings = settings,
+            df_for_tiebreak = umap_dataset,
+            available_remapped = names(umap_dataset)
+        )
+        names(umap_dataset) <- umap_map_dataset_names(names(umap_dataset), orig_by_remapped)
+    } else {
+        inputData <- if (!is.null(precomputed_embedding)) as.data.frame(precomputed_embedding) else as.data.frame(umap_data$embedding)
+        grp_info <- umap_resolve_group_col(groupingVariable, fileHeader, orig_by_remapped, settings = settings, df_for_tiebreak = umap_dataset)
     }
 
     colnames(inputData)[1:2] <- c("V1", "V2")
@@ -184,18 +446,18 @@ plot_umap <- function(umap_data, pca_result = NULL, umap_dataset, type = "train"
     raw_pt <- suppressWarnings(as.numeric(settings$pointSize))
     pt_size <- if (length(raw_pt) == 1L && !is.na(raw_pt) && is.finite(raw_pt)) min(10, max(0.5, raw_pt)) else 2.5
 
-    # Resolve human-readable legend label for groupingVariable if remapped code was supplied
-    group_label <- groupingVariable
-    if (!is.null(groupingVariable) && !is.null(fileHeader) && "remapped" %in% names(fileHeader) && "original" %in% names(fileHeader)) {
-        match_idx <- match(as.character(groupingVariable)[1], as.character(fileHeader$remapped))
-        if (!is.na(match_idx) && nzchar(as.character(fileHeader$original[match_idx]))) {
-            group_label <- as.character(fileHeader$original[match_idx])
-        }
+    group_col_name <- if (!is.null(grp_info$canonical) && grp_info$canonical %in% names(umap_dataset)) {
+        grp_info$canonical
+    } else if (!is.null(grp_info$remapped) && grp_info$remapped %in% names(umap_dataset)) {
+        grp_info$remapped
+    } else {
+        groupingVariable
     }
+    group_label <- if (!is.null(grp_info$label) && nzchar(grp_info$label)) grp_info$label else groupingVariable
 
     # If a grouping variable is provided, use it for coloring
-    if(!is.null(groupingVariable)){
-        inputData$Categories <- as.factor(umap_dataset[[groupingVariable]])
+    if(!is.null(group_col_name) && length(group_col_name) == 1L && group_col_name %in% names(umap_dataset)){
+        inputData$Categories <- as.factor(umap_dataset[[group_col_name]])
 
         num_categories <- max(1L, nlevels(inputData$Categories))
         palette <- umap_build_palette(num_categories, settings$colorPalette)
@@ -229,7 +491,7 @@ plot_umap <- function(umap_data, pca_result = NULL, umap_dataset, type = "train"
     }
 
     # Save plot to SVG
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)

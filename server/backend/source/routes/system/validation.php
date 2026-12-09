@@ -49,7 +49,18 @@ $app->get('/backend/system/validation/database/{validationTable:.*}/{validationF
 
 	if ($success !== false) {
 		if($validationField === 'registration_key'){
-			$recordAvaliable = $system->checkRegistrationKey($validationValue);
+			/** @var \PANDORA\System\AdminService $AdminService */
+			$AdminService = $this->get('PANDORA\System\AdminService');
+			/** @var \PANDORA\Users\Users $Users */
+			$Users = $this->get('PANDORA\Users\Users');
+			$eval = $AdminService->evaluateRegistrationCode((string) $validationValue, (int) $Users->countTotalUsers());
+			if ($eval['valid'] === true) {
+				$recordAvaliable = true;
+			} elseif ($eval['valid'] === false) {
+				$recordAvaliable = false;
+			} else {
+				$recordAvaliable = $system->checkRegistrationKey($validationValue);
+			}
 		}else{
 			$dbResults = $system->databaseAvailability($validationTable, $validationField, $validationValue);
 			if (!$dbResults) {

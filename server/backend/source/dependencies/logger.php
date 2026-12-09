@@ -13,3 +13,7 @@ $container->share('Monolog\Logger', function () use ($container) {
 	$logger->pushHandler(new \Monolog\Handler\StreamHandler($settings['path'], $settings['level']));
 	return $logger;
 });
+
+$container->share('PANDORA\System\UserActivityLogger', function () use ($container) {
+	return new \PANDORA\System\UserActivityLogger($container->get('Noodlehaus\Config'));
+});

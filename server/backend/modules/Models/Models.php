@@ -27,7 +27,7 @@ class Models {
 		$this->logger = $logger;
 		$this->Helpers = $Helpers;
 		// Log anything.
-		$this->logger->addInfo("==> INFO: PANDORA\Models constructed");
+		$this->logger->addDebug("==> INFO: PANDORA\Models constructed");
 	}
 
 	/**
@@ -140,10 +140,17 @@ class Models {
 
 			foreach ($modelPackagesDetails as $packageKey => $packageValue) {
 				if ($packageValue["internal_id"] === $modelName) {
+					$citationsArr = (isset($packageValue["citations"]) && is_array($packageValue["citations"]))
+						? $packageValue["citations"]
+						: [];
+					$tagsArr = (isset($packageValue["tags"]) && is_array($packageValue["tags"]))
+						? $packageValue["tags"]
+						: [];
 					$modelsList[$modelKey]["packageDetails"] = [
 						"label" => $packageValue["label"],
-						"citations" => implode(', ', $packageValue["citations"]),
-						"tags" => implode(', ', $packageValue["tags"]),
+						"citations" => implode(', ', $citationsArr),
+						"citationsMap" => (count($citationsArr) === 0 ? (object) [] : $citationsArr),
+						"tags" => implode(', ', $tagsArr),
 					];
 				}
 			}
@@ -175,13 +182,18 @@ class Models {
 
 		$sql = " SELECT
 				       dataset_resamples.id AS resampleID,
+				       dataset_resamples.data_source AS dataSource,
+				       dataset_resamples.parent_resample_id AS parentResampleID,
+				       dataset_resamples.problemType AS problemType,
 				       models.id         AS modelID,
+				       models.mpid       AS mpid,
 				       models.ufid         AS ufid,
 				       models.status     AS status,
 				       models.error      AS error,
 				       models.processing_time    AS processing_time,
 				       models.training_time    AS training_time,
-				       models_packages.internal_id AS modelName
+				       models_packages.internal_id AS modelName,
+				       models_packages.label AS modelLabel
 
 				FROM   models
 				       INNER JOIN dataset_resamples

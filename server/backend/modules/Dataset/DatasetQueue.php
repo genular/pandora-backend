@@ -33,7 +33,7 @@ class DatasetQueue {
 		$this->ModelsPackages = $ModelsPackages;
 		$this->Helpers = $Helpers;
 		// Log anything.
-		$this->logger->addInfo("==> INFO: PANDORA\Dataset\DatasetQueue constructed");
+		$this->logger->addDebug("==> INFO: PANDORA\Dataset\DatasetQueue constructed");
 	}
 	/**
 	 * Checks if file is owned by specific user
@@ -174,7 +174,13 @@ class DatasetQueue {
 		} while ($counter < $totalPackages);
 
 		/** hash of selected files details */
-		$queueHashString = $user_id . $submitData["selectedFilesHash"] . json_encode($allSelectedFeatures) . json_encode($allOtherSelections) . json_encode($submitData["selectedPackages"]) . json_encode($submitData["backwardSelection"]) . json_encode($submitData["extraction"]);
+		$outcomeMode = $submitData["outcomeMode"] ?? "classification";
+		$survivalTimeColumn = $submitData["survivalTimeColumn"] ?? null;
+		$groupColumn = $submitData["groupColumn"] ?? null;
+		$imbalanceSampling = $submitData["imbalanceSampling"] ?? "none";
+		$permuteLabels = !empty($submitData["permuteLabels"]);
+
+		$queueHashString = $user_id . $submitData["selectedFilesHash"] . json_encode($allSelectedFeatures) . json_encode($allOtherSelections) . json_encode($submitData["selectedPreProcess"]) . json_encode($submitData["selectedPartitionSplit"]) . json_encode($submitData["selectedPackages"]) . json_encode($submitData["backwardSelection"]) . json_encode($submitData["extraction"]) . $outcomeMode . $imbalanceSampling . ($permuteLabels ? "1" : "0") . json_encode($groupColumn) . json_encode($survivalTimeColumn);
 		// TODO: development override
 		$queueHash = hash('sha256', $queueHashString . time());
 
@@ -195,7 +201,12 @@ class DatasetQueue {
 					"formula" => $submitData["selectedFormula"],
 					"time_series" => $submitData["timeSeriesDate"],
 					"preProcess" => $submitData["selectedPreProcess"],
-					"partitionSplit" => $submitData["selectedPartitionSplit"]]),
+					"partitionSplit" => $submitData["selectedPartitionSplit"],
+					"outcomeMode" => $outcomeMode,
+					"survivalTimeColumn" => $survivalTimeColumn,
+					"groupColumn" => $groupColumn,
+					"imbalanceSampling" => $imbalanceSampling,
+					"permuteLabels" => $permuteLabels]),
 				"impute" => intval($isImpute),
 				"extraction" => intval($submitData["extraction"]),
 				"backwardSelection" => intval($submitData["backwardSelection"]),
@@ -244,12 +255,16 @@ class DatasetQueue {
 		$sql = "SELECT
 	                dataset_queue.id    AS id,
 	                dataset_queue.ufid   AS ufid,
+	                dataset_queue.name   AS queueName,
 	                dataset_queue.created   AS created,
 	                dataset_queue.updated   AS updated,
 	                dataset_queue.selectedOptions   AS selectedOptions,
+	                dataset_queue.packages   AS packages,
+	                dataset_queue.impute   AS impute,
 	                dataset_queue.processing_time    AS queueProcessingTime,
 	                dataset_queue.status AS status,
 	                dataset_queue.extraction AS queueExtraction,
+	                dataset_queue.backwardSelection AS backwardSelection,
 	                dataset_queue.sparsity AS sparsity,
 	                users.username  AS username,
 	                COUNT(DISTINCT dataset_resamples.id) AS resamplesTotal,

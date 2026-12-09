@@ -57,31 +57,83 @@ checkSelectedOutcomeValues <- function(datasetData, selectedOutcomeColumns){
     return(success)
 }
 
-generateResampleMappings <- function(datasetData, selectedOutcomeColumns, outcome_and_classes, queueID, resampleID){
-    outcome_vals <- as.character(datasetData[[selectedOutcomeColumns]])
-    outcome_unique <- unique(outcome_vals[!is.na(outcome_vals)])
-    if (length(outcome_unique) > 1L) {
-        outcome_unique <- stringr::str_sort(outcome_unique, numeric = TRUE)
+checkRegressionOutcomeValues <- function(df, outcome_col, min_unique = 5L, min_rows = 5L) {
+    if (is.null(df) || !is.data.frame(df) || !(outcome_col %in% names(df)) || nrow(df) < min_rows) {
+        return(FALSE)
     }
-    outcome_unique_count <- length(outcome_unique)
+    y <- suppressWarnings(as.numeric(as.character(df[[outcome_col]])))
+    if (any(is.na(y) | !is.finite(y))) {
+        cat(paste0("===> ERROR: Regression outcome column contains NA/non-finite values: ", outcome_col, "\r\n"))
+        return(FALSE)
+    }
+    if (length(unique(y)) < min_unique) {
+        cat(paste0("===> ERROR: Regression outcome requires >= ", min_unique, " unique finite values (found ", length(unique(y)), ")\r\n"))
+        return(FALSE)
+    }
+    sd_y <- stats::sd(y)
+    if (!is.finite(sd_y) || sd_y <= 0) {
+        cat("===> ERROR: Regression outcome has zero variance\r\n")
+        return(FALSE)
+    }
+    TRUE
+}
 
-    ## Generate letters: LIMIT: 702 letters (A..Z, AA..ZZ)
-    outcome_remapping <- c(LETTERS, as.vector(sapply(LETTERS, function(x) paste0(x, LETTERS))))
+checkSurvivalOutcomeAndTime <- function(df, event_col, time_col, min_events = 3L, min_censored = 1L, min_rows = 5L) {
+    if (is.null(df) || !is.data.frame(df) || nrow(df) < min_rows) {
+        return(FALSE)
+    }
+    if (is.null(event_col) || is.null(time_col) || !nzchar(event_col) || !nzchar(time_col) || identical(event_col, time_col)) {
+        return(FALSE)
+    }
+    if (!(event_col %in% names(df)) || !(time_col %in% names(df))) {
+        return(FALSE)
+    }
+    ev_raw <- suppressWarnings(as.numeric(as.character(df[[event_col]])))
+    if (any(is.na(ev_raw) | !is.finite(ev_raw)) || !all(ev_raw %in% c(0, 1))) {
+        cat(paste0("===> ERROR: Survival event column must contain binary 0/1 values only: ", event_col, "\r\n"))
+        return(FALSE)
+    }
+    tm_raw <- suppressWarnings(as.numeric(as.character(df[[time_col]])))
+    if (any(is.na(tm_raw) | !is.finite(tm_raw)) || any(tm_raw <= 0)) {
+        cat(paste0("===> ERROR: Survival follow-up time column must contain strictly positive finite numeric values (> 0): ", time_col, "\r\n"))
+        return(FALSE)
+    }
+    ev <- as.integer(ev_raw)
+    if (sum(ev == 1L) < min_events || sum(ev == 0L) < min_censored) {
+        cat(paste0("===> ERROR: Survival outcome requires >= ", min_events, " events and >= ", min_censored, " censored observations\r\n"))
+        return(FALSE)
+    }
+    TRUE
+}
 
+generateResampleMappings <- function(datasetData, selectedOutcomeColumns, outcome_and_classes, queueID, resampleID, skipOutcome = FALSE){
     mapping_rows <- list()
-    if (outcome_unique_count > 0) {
-        mapping_rows[[1]] <- data.frame(
-            class_column = rep(as.character(selectedOutcomeColumns), outcome_unique_count),
-            class_type = rep("2", outcome_unique_count),
-            class_original = outcome_unique,
-            class_remapped = outcome_remapping[seq_len(outcome_unique_count)],
-            stringsAsFactors = FALSE
-        )
-        # Simultaneous remapping via match() avoids sequential collision (e.g. B->A then A->B)
-        idx <- match(outcome_vals, outcome_unique)
-        matched <- !is.na(idx)
-        outcome_vals[matched] <- outcome_remapping[idx[matched]]
-        datasetData[[selectedOutcomeColumns]] <- outcome_vals
+
+    if (!isTRUE(skipOutcome)) {
+        outcome_vals <- as.character(datasetData[[selectedOutcomeColumns]])
+        outcome_unique <- unique(outcome_vals[!is.na(outcome_vals)])
+        if (length(outcome_unique) > 1L) {
+            outcome_unique <- stringr::str_sort(outcome_unique, numeric = TRUE)
+        }
+        outcome_unique_count <- length(outcome_unique)
+
+        ## Generate letters: LIMIT: 702 letters (A..Z, AA..ZZ)
+        outcome_remapping <- c(LETTERS, as.vector(sapply(LETTERS, function(x) paste0(x, LETTERS))))
+
+        if (outcome_unique_count > 0) {
+            mapping_rows[[1]] <- data.frame(
+                class_column = rep(as.character(selectedOutcomeColumns), outcome_unique_count),
+                class_type = rep("2", outcome_unique_count),
+                class_original = outcome_unique,
+                class_remapped = outcome_remapping[seq_len(outcome_unique_count)],
+                stringsAsFactors = FALSE
+            )
+            # Simultaneous remapping via match() avoids sequential collision (e.g. B->A then A->B)
+            idx <- match(outcome_vals, outcome_unique)
+            matched <- !is.na(idx)
+            outcome_vals[matched] <- outcome_remapping[idx[matched]]
+            datasetData[[selectedOutcomeColumns]] <- outcome_vals
+        }
     }
 
     ## Extract any remaining non-numeric predictor columns safely (without recycled boolean indexing)
@@ -167,21 +219,43 @@ ramapColumnValuesByMappings <- function(datasetData, resampleMappings, mapFrom =
 
 
 preProcessResample <- function(datasetData, preProcess, selectedOutcomeColumns, outcome_and_classes, corr_cutoff = 0.9){
-    # ==> 2 PREPROCESSING: Imputation, skewness, scaling, dimensionality reduction of numeric predictors
+    # ==> 2 PREPROCESSING: Assay Stage 1 -> Imputation -> Caret Stage 2 -> Assay Stage 3 (pareto) -> Caret Stage 4 (PCA/ICA/corr)
     preProcessMapping <- NULL
     imputeParams <- NULL
     transformParams <- NULL
+    projParams <- NULL
+    assayStage1Fit <- NULL
+    assayStage3Fit <- NULL
 
-    methods_clean <- normalizePreProcessMethods(preProcess)
+    pp_split <- if (exists("splitPreProcessMethods", mode = "function")) {
+        splitPreProcessMethods(preProcess)
+    } else {
+        m <- normalizePreProcessMethods(preProcess)
+        list(all = m, assay_stage1 = character(0), caret_stage2 = m, assay_stage3 = character(0), caret_stage4 = character(0))
+    }
+
+    methods_clean <- pp_split$all
     if (length(methods_clean) > 0) {
         transformations <- paste(methods_clean, collapse = ",")
         cat(paste0("===> INFO: Pre-processing transformation(s) (", transformations, ") \r\n"))
 
-        impute_idx <- grepl("impute", tolower(methods_clean), fixed = FALSE)
-        methods_impute <- methods_clean[impute_idx]
-        methods_no_impute <- methods_clean[!impute_idx]
+        present_exclude <- if (!is.null(outcome_and_classes)) intersect(as.character(outcome_and_classes), names(datasetData)) else character(0)
+        cand_cols <- setdiff(names(datasetData), present_exclude)
+        pred_cols <- if (length(cand_cols) > 0L) {
+            cand_cols[vapply(datasetData[, cand_cols, drop = FALSE], is.numeric, logical(1))]
+        } else {
+            character(0)
+        }
 
-        cat(paste0("===> INFO: Pre-processing methods_impute: ", length(methods_impute), " methods_no_impute ", length(methods_no_impute), "\r\n"))
+        if (length(pp_split$assay_stage1) > 0L && length(pred_cols) > 0L) {
+            assayStage1Fit <- pandoraAssayTransformFit(datasetData, pp_split$assay_stage1, pred_cols)
+            datasetData <- pandoraAssayTransformApply(datasetData, assayStage1Fit)
+        }
+
+        caret_s2 <- pp_split$caret_stage2
+        impute_idx <- grepl("impute", tolower(caret_s2), fixed = FALSE)
+        methods_impute <- caret_s2[impute_idx]
+        methods_no_impute <- caret_s2[!impute_idx]
 
         if (length(methods_impute) > 0) {
             imputedRes <- preProcessData(datasetData, selectedOutcomeColumns, outcome_and_classes, methods_impute, corr_cutoff = corr_cutoff)
@@ -198,12 +272,30 @@ preProcessResample <- function(datasetData, preProcess, selectedOutcomeColumns, 
             if (!is.null(transformRes) && !is.null(transformRes$processedMat)) {
                 datasetData <- transformRes$processedMat
                 transformParams <- transformRes$preprocessParams
-
-                if ("pca" %in% methods_no_impute && !is.null(transformParams$rotation)) {
-                    preProcessMapping <- transformParams$rotation
-                }
             } else {
                 cat("===> WARNING: Could not apply non-impute preprocessing transformations, continuing without them..\r\n")
+            }
+        }
+
+        cand_cols3 <- setdiff(names(datasetData), present_exclude)
+        pred_cols3 <- if (length(cand_cols3) > 0L) {
+            cand_cols3[vapply(datasetData[, cand_cols3, drop = FALSE], is.numeric, logical(1))]
+        } else {
+            character(0)
+        }
+        if (length(pp_split$assay_stage3) > 0L && length(pred_cols3) > 0L) {
+            assayStage3Fit <- pandoraAssayTransformFit(datasetData, pp_split$assay_stage3, pred_cols3)
+            datasetData <- pandoraAssayTransformApply(datasetData, assayStage3Fit)
+        }
+
+        if (length(pp_split$caret_stage4) > 0L) {
+            projRes <- preProcessData(datasetData, selectedOutcomeColumns, outcome_and_classes, pp_split$caret_stage4, corr_cutoff = corr_cutoff)
+            if (!is.null(projRes) && !is.null(projRes$processedMat)) {
+                datasetData <- projRes$processedMat
+                projParams <- projRes$preprocessParams
+                if ("pca" %in% pp_split$caret_stage4 && !is.null(projParams$rotation)) {
+                    preProcessMapping <- projParams$rotation
+                }
             }
         }
     }
@@ -212,6 +304,9 @@ preProcessResample <- function(datasetData, preProcess, selectedOutcomeColumns, 
         preProcessMapping = preProcessMapping,
         imputeParams = imputeParams,
         transformParams = transformParams,
+        projParams = projParams,
+        assayStage1Fit = assayStage1Fit,
+        assayStage3Fit = assayStage3Fit,
         excludeClasses = outcome_and_classes,
         datasetData = datasetData
     ))
@@ -236,11 +331,20 @@ applyPreProcessResample <- function(newdata, fit, excludeClasses = NULL) {
         newdata
     }
 
+    if (!is.null(fit$assayStage1Fit)) {
+        cur <- pandoraAssayTransformApply(cur, fit$assayStage1Fit)
+    }
     if (!is.null(fit$imputeParams)) {
         cur <- stats::predict(fit$imputeParams, newdata = cur)
     }
     if (!is.null(fit$transformParams)) {
         cur <- stats::predict(fit$transformParams, newdata = cur)
+    }
+    if (!is.null(fit$assayStage3Fit)) {
+        cur <- pandoraAssayTransformApply(cur, fit$assayStage3Fit)
+    }
+    if (!is.null(fit$projParams)) {
+        cur <- stats::predict(fit$projParams, newdata = cur)
     }
     if (!is.null(saved_exclude)) {
         for (col in names(saved_exclude)) {

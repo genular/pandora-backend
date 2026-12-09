@@ -31,7 +31,7 @@ class DatasetResamplesMappings {
 		$this->FileSystem = $FileSystem;
 		$this->Helpers = $Helpers;
 		// Log anything.
-		$this->logger->addInfo("==> INFO: PANDORA\Dataset\DatasetResamplesMappings constructed");
+		$this->logger->addDebug("==> INFO: PANDORA\Dataset\DatasetResamplesMappings constructed");
 	}
 
 	/**

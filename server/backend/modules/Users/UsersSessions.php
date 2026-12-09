@@ -20,7 +20,7 @@ class UsersSessions {
 	) {
 		$this->database = $database;
 		$this->logger = $logger;
-		// $this->logger->addInfo("==> INFO: PANDORA\Users\UsersSessions constructed");
+		// $this->logger->addDebug("==> INFO: PANDORA\Users\UsersSessions constructed");
 	}
 
 	/**
@@ -55,21 +55,25 @@ class UsersSessions {
 	}
 
 	/**
-	 * Retrieve user ID from Database by Session ID
+	 * Retrieve active (non-suspended) user ID from Database by Session ID
 	 * @param  [string] $sessionId
-	 * @return [array]
+	 * @return [array|false]
 	 */
 	public function getUserIdBySessionId($sessionId) {
-		$columns = [
-			'uid [Int]',
-		];
-		$conditions = [
-			'session' => $sessionId,
-		];
+		$stmt = $this->database->pdo->prepare("
+			SELECT us.uid, COALESCE(u.email_status, 0) AS email_status
+			FROM users_sessions us
+			INNER JOIN users u ON us.uid = u.id
+			WHERE us.session = :sess
+			LIMIT 1
+		");
+		$stmt->execute([':sess' => (string) $sessionId]);
+		$row = $stmt->fetch(\PDO::FETCH_ASSOC);
+		if (!is_array($row) || (int) $row['email_status'] < 0) {
+			return false;
+		}
 
-		$user_id = $this->database->get('users_sessions', $columns, $conditions);
-
-		return ($user_id);
+		return ['uid' => (int) $row['uid']];
 	}
 
 	/**
@@ -80,12 +84,22 @@ class UsersSessions {
 		$random_number = intval("0" . rand(1, 9) . rand(0, 9) . rand(0, 9) . rand(0, 9) . rand(0, 9));
 		$timestamp = microtime(true);
 
-		$sessionHash = hash('sha256', $random_number . $timestamp);
+		$sessionHash = hash('sha256', $random_number . $timestamp . bin2hex(random_bytes(8)));
+
+		$remoteIp = '127.0.0.1';
+		if (!empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
+			$remoteIp = trim(explode(',', (string) $_SERVER['HTTP_CF_CONNECTING_IP'])[0]);
+		} elseif (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+			$remoteIp = trim(explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR'])[0]);
+		} elseif (!empty($_SERVER['REMOTE_ADDR'])) {
+			$remoteIp = trim((string) $_SERVER['REMOTE_ADDR']);
+		}
+		$remoteIp = substr($remoteIp, 0, 45);
 
 		$this->database->insert("users_sessions", [
 			"uid" => $userId,
 			"session" => $sessionHash,
-			"remote_ip" => "127.0.0.1",
+			"remote_ip" => $remoteIp !== '' ? $remoteIp : "127.0.0.1",
 			"created" => Medoo::raw("NOW()"),
 		]);
 

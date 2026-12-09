@@ -24,7 +24,7 @@ class DatasetCalculations {
 		$this->database = $database;
 		$this->logger = $logger;
 		// Log anything.
-		$this->logger->addInfo("==> INFO: PANDORA\Dataset\DatasetCalculations constructed");
+		$this->logger->addDebug("==> INFO: PANDORA\Dataset\DatasetCalculations constructed");
 	}
 	/**
 	 * Checks if we have good sample size
@@ -32,7 +32,10 @@ class DatasetCalculations {
 	 * @param  [type] $partitionSplit [description]
 	 * @return [type]                 [description]
 	 */
-	public function validateSampleSize($resamples, $partitionSplit) {
+	public function validateSampleSize($resamples, $partitionSplit, $options = []) {
+		$outcomeMode = isset($options["outcomeMode"]) ? strtolower(trim((string) $options["outcomeMode"])) : "classification";
+		$groupColumn = isset($options["groupColumn"]) ? trim((string) $options["groupColumn"]) : "";
+
 		// Loop all created intersections
 		foreach ($resamples as $resampleGroupDataKey => $resampleGroupDataValue) {
 			$isResampleValid = true;
@@ -47,6 +50,30 @@ class DatasetCalculations {
 				array_push($message, ["msg_info" => "invalid_sample_count_test", "data" => $minimumSamples]);
 				$isResampleValid = false;
 			}
+
+			if (isset($resampleGroupDataValue["outcomeStats"]) && is_array($resampleGroupDataValue["outcomeStats"])) {
+				$stats = $resampleGroupDataValue["outcomeStats"];
+				if ($outcomeMode === "regression") {
+					if (intval($stats["uniqueOutcomeCount"] ?? 0) < 5) {
+						array_push($message, ["msg_info" => "invalid_regression_unique_values", "data" => intval($stats["uniqueOutcomeCount"] ?? 0)]);
+						$isResampleValid = false;
+					}
+				} elseif ($outcomeMode === "survival") {
+					$uCount = intval($stats["uniqueOutcomeCount"] ?? 0);
+					$evCount = intval($stats["eventCount"] ?? 0);
+					$censCount = intval($stats["censorCount"] ?? 0);
+					$expTestEvents = (int) round(($evCount * (100 - $partitionSplit)) / 100);
+					if ($uCount !== 2 || $evCount < 3 || $censCount < 1 || $expTestEvents < 1) {
+						array_push($message, ["msg_info" => "insufficient_survival_events", "data" => $evCount]);
+						$isResampleValid = false;
+					}
+				}
+				if ($groupColumn !== "" && intval($stats["uniqueGroupCount"] ?? 0) < 2) {
+					array_push($message, ["msg_info" => "insufficient_group_levels", "data" => intval($stats["uniqueGroupCount"] ?? 0)]);
+					$isResampleValid = false;
+				}
+			}
+
 			if ($isResampleValid === false) {
 				$resamples[$resampleGroupDataKey]["isValid"] = false;
 				$resamples[$resampleGroupDataKey]["isSelected"] = false;

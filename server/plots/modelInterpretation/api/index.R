@@ -97,6 +97,16 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
         print(paste0("===> INFO: Processing plots: ", paste(settings$selectedPlots, collapse = ", ")))
 
 
+        force_refresh <- isTRUE(if (is.list(settings)) settings$forceRefresh else FALSE) ||
+            isTRUE(if ("forceRefresh" %in% names(args)) args$forceRefresh else FALSE) ||
+            identical(tolower(trimws(as.character(if ("forceRefresh" %in% names(args)) args$forceRefresh else "")[1])), "true")
+        settings_for_hash <- settings
+        if (is.list(settings_for_hash)) {
+            settings_for_hash$forceRefresh <- NULL
+        }
+        settings_hash_str <- jsonlite::toJSON(settings_for_hash, auto_unbox = TRUE, null = "null")
+        norm_model_ids <- paste(sort(suppressWarnings(as.integer(unlist(modelsIDs)))), collapse = ",")
+
         plot_unique_hash <- list(
             scatter =  list(),
             heatmap =  list(),
@@ -107,8 +117,26 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
             iml_featureeffect_ale =  list(),
             iml_featureeffect_pdp_ice =  list(),
 
-            saveObjectHash = digest::digest(paste0(resampleID, "_",args$settings,"_exploration_interpretation"), algo="md5", serialize=F)
+            saveObjectHash = digest::digest(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_exploration_interpretation"), algo="md5", serialize=F)
         )
+
+        cache_dir <- if (exists("resolve_plots_cache_dir", mode = "function")) {
+            resolve_plots_cache_dir()
+        } else if (exists("get_plots_cache_dir", mode = "function")) {
+            get_plots_cache_dir()
+        } else {
+            tempdir(check = TRUE)
+        }
+        resp_cache_path <- file.path(cache_dir, paste0("model_interp_resp_v1_", plot_unique_hash[["saveObjectHash"]], ".rds"))
+        if (isTRUE(force_refresh)) {
+            if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
+        } else if (file.exists(resp_cache_path)) {
+            resp_check <- tryCatch(readRDS(resp_cache_path), error = function(e) NULL)
+            if (is.list(resp_check) && isTRUE(as.logical(resp_check$success)[1])) {
+                print("==> Serving model interpretation response from cache")
+                return(resp_check)
+            }
+        }
 
         ## 1st - Get all saved models for selected IDs
         modelsDetails <- db.apps.getModelsDetailsData(modelsIDs)
@@ -652,7 +680,7 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
 
         print("===> INFO: Done processing all methods")
 
-        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = get_plots_cache_dir(), fileext = ".Rdata")
+        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = cache_dir, fileext = ".Rdata")
 
         res.data <- unbox_nested_scalars(res.data)
 
@@ -670,6 +698,10 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
         saveCachedList(tmp_path, processingData)
         res.data$saveObjectHash <- substr(basename(tmp_path), 1, nchar(basename(tmp_path)) - 6)
 
-        return (list(success = jsonlite::unbox(TRUE), message = res.data))
+        final_response <- list(success = jsonlite::unbox(TRUE), message = res.data)
+        if (exists("atomicSaveRDS", mode = "function")) {
+            tryCatch(atomicSaveRDS(final_response, resp_cache_path), error = function(e) NULL)
+        }
+        return(final_response)
     }
 )

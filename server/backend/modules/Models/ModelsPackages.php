@@ -23,7 +23,7 @@ class ModelsPackages {
 		$this->database = $database;
 		$this->logger = $logger;
 		// Log anything.
-		$this->logger->addInfo("==> INFO: PANDORA\Models\ModelsPackages constructed");
+		$this->logger->addDebug("==> INFO: PANDORA\Models\ModelsPackages constructed");
 	}
 
 	/**
@@ -39,6 +39,7 @@ class ModelsPackages {
 			"label",
 			"classification [Bool]",
 			"regression [Bool]",
+			"survival [Bool]",
 			"tags [JSON]",
 			"tuning_parameters [JSON]",
 			"citations [JSON]",

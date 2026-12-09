@@ -18,6 +18,7 @@ require 'source/routes/system/main.php';
 require 'source/routes/system/validation.php';
 require 'source/routes/system/filesystem.php';
 require 'source/routes/system/pandora.php';
+require 'source/routes/system/admin.php';
 
 // Organization-related route definitions
 require 'source/routes/organization/main.php';

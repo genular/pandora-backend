@@ -123,6 +123,21 @@ $app->get('/backend/dataset/import/public/import/{submitData:.*}', function (Req
 			$remote_path = $FileSystem->uploadFile($user_id, $gzipped_path, "uploads");
 			// Save reference to Database
 			$file_id = $UsersFiles->insertFileToDatabase($user_id, $details, $remote_path);
+			if ($file_id) {
+				$dispName = ($details['filename'] ?? ('Dataset #' . $datasetID)) . ($details['extension'] ?? '.csv');
+				$dimTxt = (!empty($details['rows_total']) && !empty($details['columns_total']))
+					? sprintf(' (%d samples x %d columns)', (int) $details['rows_total'], (int) $details['columns_total'])
+					: '';
+				$this->get('PANDORA\System\UserActivityLogger')->log(
+					(int) $user_id,
+					'api-backend',
+					'SUCCESS',
+					sprintf('Imported public dataset "%s" (#%d)%s into workspace', $dispName, (int) $file_id, $dimTxt),
+					$dispName,
+					null,
+					'workspace.public_dataset.imported'
+				);
+			}
 
 			// Delete and cleanup local files
 			if (file_exists($initial_path)) {

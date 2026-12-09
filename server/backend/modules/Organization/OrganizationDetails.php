@@ -23,7 +23,7 @@ class OrganizationDetails {
 		$this->database = $database;
 		$this->logger = $logger;
 		// Log anything.
-		$this->logger->addInfo("==> INFO: PANDORA\OrganizationDetails constructed");
+		$this->logger->addDebug("==> INFO: PANDORA\OrganizationDetails constructed");
 	}
 
 	/**

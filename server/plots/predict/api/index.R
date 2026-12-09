@@ -1,10 +1,368 @@
+predict_round_or_null <- function(val, digits = 4L) {
+    if (is.null(val) || length(val) == 0L) return(NULL)
+    num <- suppressWarnings(as.numeric(val)[1])
+    if (is.na(num) || !is.finite(num)) return(NULL)
+    round(num, digits)
+}
+
+predict_compute_delong_and_chance <- function(truth_mapped, pred_vec, prob_mat, classes) {
+    k_cls <- length(classes)
+    eval_n <- length(truth_mapped)
+    delong_ci <- NULL
+    per_cls_delong <- NULL
+
+    if (!is.null(prob_mat) && is.matrix(prob_mat) && nrow(prob_mat) >= eval_n) {
+        if (k_cls == 2L && classes[1L] %in% colnames(prob_mat)) {
+            pos_cls <- classes[1L]
+            resp <- ifelse(truth_mapped == pos_cls, 1L, 0L)
+            scores <- suppressWarnings(as.numeric(prob_mat[, pos_cls]))
+            ok <- is.finite(scores) & !is.na(resp)
+            if (sum(resp[ok] == 1L) >= 1L && sum(resp[ok] == 0L) >= 1L) {
+                roc_obj <- tryCatch(
+                    pROC::roc(response = resp[ok], predictor = scores[ok], levels = c(0L, 1L), direction = "<", quiet = TRUE),
+                    error = function(e) NULL
+                )
+                if (!is.null(roc_obj)) {
+                    ci_v <- tryCatch(suppressWarnings(as.numeric(pROC::ci.auc(roc_obj, method = "delong"))), error = function(e) NULL)
+                    auc_v <- suppressWarnings(as.numeric(pROC::auc(roc_obj)))
+                    delong_ci <- list(
+                        auc = predict_round_or_null(if (!is.null(ci_v) && length(ci_v) >= 3L) ci_v[2L] else auc_v, 4L),
+                        lower95 = predict_round_or_null(if (!is.null(ci_v) && length(ci_v) >= 3L) ci_v[1L] else NA_real_, 4L),
+                        upper95 = predict_round_or_null(if (!is.null(ci_v) && length(ci_v) >= 3L) ci_v[3L] else NA_real_, 4L)
+                    )
+                }
+            }
+        } else if (k_cls > 2L) {
+            per_cls <- list()
+            for (cls in classes) {
+                if (!(cls %in% colnames(prob_mat))) next
+                resp <- ifelse(truth_mapped == cls, 1L, 0L)
+                scores <- suppressWarnings(as.numeric(prob_mat[, cls]))
+                ok <- is.finite(scores) & !is.na(resp)
+                if (sum(resp[ok] == 1L) >= 1L && sum(resp[ok] == 0L) >= 1L) {
+                    roc_obj <- tryCatch(
+                        pROC::roc(response = resp[ok], predictor = scores[ok], levels = c(0L, 1L), direction = "<", quiet = TRUE),
+                        error = function(e) NULL
+                    )
+                    if (!is.null(roc_obj)) {
+                        ci_v <- tryCatch(suppressWarnings(as.numeric(pROC::ci.auc(roc_obj, method = "delong"))), error = function(e) NULL)
+                        auc_v <- suppressWarnings(as.numeric(pROC::auc(roc_obj)))
+                        per_cls[[cls]] <- list(
+                            auc = predict_round_or_null(if (!is.null(ci_v) && length(ci_v) >= 3L) ci_v[2L] else auc_v, 4L),
+                            lower95 = predict_round_or_null(if (!is.null(ci_v) && length(ci_v) >= 3L) ci_v[1L] else NA_real_, 4L),
+                            upper95 = predict_round_or_null(if (!is.null(ci_v) && length(ci_v) >= 3L) ci_v[3L] else NA_real_, 4L)
+                        )
+                    }
+                }
+            }
+            if (length(per_cls) > 0L) per_cls_delong <- per_cls
+        }
+    }
+
+    p_theo <- NULL
+    p_nir <- NULL
+    thr_05 <- NULL
+    passes_05 <- NULL
+    if (eval_n >= 1L && k_cls >= 2L) {
+        k_correct <- as.integer(sum(as.character(truth_mapped) == as.character(pred_vec)))
+        acc_val <- k_correct / eval_n
+        p_theo <- tryCatch(
+            as.numeric(stats::binom.test(k_correct, eval_n, p = 1.0 / k_cls, alternative = "greater")$p.value),
+            error = function(e) NA_real_
+        )
+        tbl <- as.numeric(table(factor(as.character(truth_mapped), levels = classes)))
+        nir <- max(tbl) / eval_n
+        p_nir <- if (is.finite(nir) && nir > 0 && nir < 1) {
+            tryCatch(as.numeric(stats::binom.test(k_correct, eval_n, p = nir, alternative = "greater")$p.value), error = function(e) NA_real_)
+        } else if (is.finite(nir) && nir >= 1) {
+            1.0
+        } else {
+            NA_real_
+        }
+        thr_05 <- as.numeric(stats::qbinom(0.95, size = eval_n, prob = 1.0 / k_cls)) / eval_n
+        passes_05 <- is.finite(p_theo) && (p_theo < 0.05) && (acc_val > thr_05)
+    }
+
+    list(
+        delongCI = delong_ci,
+        perClassDelongCI = per_cls_delong,
+        chancePValue = predict_round_or_null(p_theo, 6L),
+        chancePValueNIR = predict_round_or_null(p_nir, 6L),
+        chanceThresholdAlpha05 = predict_round_or_null(thr_05, 4L),
+        passesSmallSampleAlpha05 = passes_05
+    )
+}
+
+predict_map_truth_labels <- function(truth_raw, classes, remap_to_orig = NULL) {
+    if (is.null(truth_raw) || length(truth_raw) == 0L || length(classes) == 0L) {
+        return(character(0))
+    }
+    t_trim <- trimws(as.character(truth_raw))
+    t_trim[!nzchar(t_trim)] <- NA_character_
+
+    t_mapped <- rep(NA_character_, length(t_trim))
+    ex_idx <- match(t_trim, classes)
+    t_mapped[!is.na(ex_idx)] <- classes[ex_idx[!is.na(ex_idx)]]
+
+    rem <- is.na(t_mapped) & !is.na(t_trim)
+    if (any(rem)) {
+        lc_classes <- tolower(trimws(classes))
+        ci_idx <- match(tolower(t_trim[rem]), lc_classes)
+        ok_ci <- !is.na(ci_idx)
+        if (any(ok_ci)) {
+            t_mapped[which(rem)[ok_ci]] <- classes[ci_idx[ok_ci]]
+        }
+    }
+
+    rem2 <- is.na(t_mapped) & !is.na(t_trim)
+    if (any(rem2) && length(remap_to_orig) > 0L) {
+        mi_r <- match(t_trim[rem2], names(remap_to_orig))
+        ok_r <- !is.na(mi_r)
+        if (any(ok_r)) {
+            mapped_vals <- unname(remap_to_orig[mi_r[ok_r]])
+            in_cls <- mapped_vals %in% classes
+            if (any(in_cls)) {
+                t_mapped[which(rem2)[ok_r][in_cls]] <- mapped_vals[in_cls]
+            }
+        }
+    }
+    t_mapped
+}
+
+predict_compute_classification_eval <- function(truth_raw, pred_vec, prob_mat, classes, remap_to_orig = NULL) {
+    if (is.null(truth_raw) || length(classes) == 0L) {
+        return(list(metrics = NULL, confusionMatrix = NULL, evaluatedRows = 0L, unmatchedTruthRows = 0L))
+    }
+    t_trim <- trimws(as.character(truth_raw))
+    t_trim[!nzchar(t_trim)] <- NA_character_
+    t_mapped <- predict_map_truth_labels(truth_raw, classes, remap_to_orig = remap_to_orig)
+
+    unmatched_n <- as.integer(sum(!is.na(t_trim) & is.na(t_mapped)))
+    valid <- !is.na(t_mapped) & (t_mapped %in% classes) & !is.na(pred_vec) & (pred_vec %in% classes)
+    eval_n <- as.integer(sum(valid))
+    if (eval_n == 0L) {
+        return(list(metrics = NULL, confusionMatrix = NULL, evaluatedRows = 0L, unmatchedTruthRows = unmatched_n))
+    }
+
+    tf <- factor(t_mapped[valid], levels = classes)
+    pf <- factor(pred_vec[valid], levels = classes)
+    cm_tbl <- base::table(Truth = tf, Predicted = pf)
+    k_cls <- length(classes)
+    total_n <- sum(cm_tbl)
+
+    cm_rows <- lapply(seq_len(k_cls), function(r) I(as.integer(cm_tbl[r, ])))
+    cm_out <- list(
+        labels = I(as.character(classes)),
+        matrix = cm_rows
+    )
+
+    acc <- sum(diag(cm_tbl)) / total_n
+    row_sums <- rowSums(cm_tbl)
+    col_sums <- colSums(cm_tbl)
+    pe <- sum(row_sums * col_sums) / (total_n^2)
+    kappa_val <- if ((1 - pe) > 0) (acc - pe) / (1 - pe) else NA_real_
+
+    rec_vec <- rep(NA_real_, k_cls)
+    spec_vec <- rep(NA_real_, k_cls)
+    f1_vec <- rep(NA_real_, k_cls)
+    for (k in seq_len(k_cls)) {
+        tp <- cm_tbl[k, k]
+        fn <- row_sums[k] - tp
+        fp <- col_sums[k] - tp
+        tn <- total_n - tp - fn - fp
+        rec_vec[k] <- if ((tp + fn) > 0) tp / (tp + fn) else NA_real_
+        spec_vec[k] <- if ((tn + fp) > 0) tn / (tn + fp) else NA_real_
+        prec_k <- if ((tp + fp) > 0) tp / (tp + fp) else NA_real_
+        f1_vec[k] <- if (is.finite(prec_k) && is.finite(rec_vec[k]) && (prec_k + rec_vec[k]) > 0) {
+            2 * prec_k * rec_vec[k] / (prec_k + rec_vec[k])
+        } else {
+            NA_real_
+        }
+    }
+
+    bal_acc <- if (any(is.finite(rec_vec))) mean(rec_vec, na.rm = TRUE) else NA_real_
+    if (k_cls == 2L) {
+        sens_val <- rec_vec[1]
+        spec_val <- spec_vec[1]
+        f1_val <- f1_vec[1]
+    } else {
+        sens_val <- if (any(is.finite(rec_vec))) mean(rec_vec, na.rm = TRUE) else NA_real_
+        spec_val <- if (any(is.finite(spec_vec))) mean(spec_vec, na.rm = TRUE) else NA_real_
+        f1_val <- if (any(is.finite(f1_vec))) mean(f1_vec, na.rm = TRUE) else NA_real_
+    }
+
+    prob_sub <- if (!is.null(prob_mat) && is.matrix(prob_mat) && nrow(prob_mat) == length(truth_raw)) prob_mat[valid, , drop = FALSE] else NULL
+    dc <- predict_compute_delong_and_chance(t_mapped[valid], pred_vec[valid], prob_sub, classes)
+
+    auroc_val <- NA_real_
+    if (!is.null(dc$delongCI) && !is.null(dc$delongCI$auc)) {
+        auroc_val <- dc$delongCI$auc
+    } else if (!is.null(dc$perClassDelongCI) && length(dc$perClassDelongCI) > 0L) {
+        aucs <- vapply(dc$perClassDelongCI, function(x) if (!is.null(x$auc)) as.numeric(x$auc) else NA_real_, numeric(1))
+        if (any(is.finite(aucs))) auroc_val <- mean(aucs, na.rm = TRUE)
+    }
+
+    list(
+        metrics = list(
+            accuracy = predict_round_or_null(acc, 4L),
+            balancedAccuracy = predict_round_or_null(bal_acc, 4L),
+            kappa = predict_round_or_null(kappa_val, 4L),
+            sensitivity = predict_round_or_null(sens_val, 4L),
+            specificity = predict_round_or_null(spec_val, 4L),
+            f1 = predict_round_or_null(f1_val, 4L),
+            auroc = predict_round_or_null(auroc_val, 4L),
+            delongCI = dc$delongCI,
+            perClassDelongCI = dc$perClassDelongCI,
+            chancePValue = dc$chancePValue,
+            chancePValueNIR = dc$chancePValueNIR,
+            chanceThresholdAlpha05 = dc$chanceThresholdAlpha05,
+            passesSmallSampleAlpha05 = dc$passesSmallSampleAlpha05
+        ),
+        delongCI = dc$delongCI,
+        chancePValue = dc$chancePValue,
+        confusionMatrix = cm_out,
+        evaluatedRows = eval_n,
+        unmatchedTruthRows = unmatched_n
+    )
+}
+
+predict_compute_regression_eval <- function(truth_raw, pred_num) {
+    if (is.null(truth_raw)) {
+        return(list(metrics = NULL, confusionMatrix = NULL, evaluatedRows = 0L, unmatchedTruthRows = 0L))
+    }
+    t_trim <- trimws(as.character(truth_raw))
+    t_num <- suppressWarnings(as.numeric(t_trim))
+    unmatched_n <- as.integer(sum(!is.na(t_trim) & nzchar(t_trim) & !is.finite(t_num)))
+    valid <- is.finite(t_num) & is.finite(pred_num)
+    eval_n <- as.integer(sum(valid))
+    if (eval_n == 0L) {
+        return(list(metrics = NULL, confusionMatrix = NULL, evaluatedRows = 0L, unmatchedTruthRows = unmatched_n))
+    }
+    o <- t_num[valid]
+    p <- pred_num[valid]
+    err <- p - o
+    rmse <- sqrt(mean(err^2))
+    mae <- mean(abs(err))
+    has_var <- (eval_n >= 2L && stats::sd(o) > 0 && stats::sd(p) > 0)
+    rsq <- if (has_var) suppressWarnings(stats::cor(o, p)^2) else NA_real_
+    pr <- if (eval_n >= 3L && has_var) suppressWarnings(stats::cor(o, p, method = "pearson")) else NA_real_
+    sr <- if (eval_n >= 3L && has_var) suppressWarnings(stats::cor(o, p, method = "spearman")) else NA_real_
+    list(
+        metrics = list(
+            rmse = predict_round_or_null(rmse, 4L),
+            rsquared = predict_round_or_null(rsq, 4L),
+            mae = predict_round_or_null(mae, 4L),
+            pearsonR = predict_round_or_null(pr, 4L),
+            spearmanRho = predict_round_or_null(sr, 4L)
+        ),
+        confusionMatrix = NULL,
+        evaluatedRows = eval_n,
+        unmatchedTruthRows = unmatched_n
+    )
+}
+
+predict_compute_survival_eval <- function(event_raw, time_raw, risk_score, risk_median_train) {
+    if (is.null(event_raw) || is.null(time_raw) || is.null(risk_score)) {
+        return(list(metrics = NULL, riskGroups = NULL, evaluatedRows = 0L, unmatchedTruthRows = 0L))
+    }
+    ev_num <- suppressWarnings(as.integer(as.numeric(trimws(as.character(event_raw)))))
+    tm_num <- suppressWarnings(as.numeric(trimws(as.character(time_raw))))
+    lp_num <- suppressWarnings(as.numeric(risk_score))
+    valid <- !is.na(ev_num) & (ev_num %in% c(0L, 1L)) & is.finite(tm_num) & tm_num > 0 & is.finite(lp_num)
+    unmatched_n <- as.integer(length(lp_num) - sum(valid))
+    eval_n <- as.integer(sum(valid))
+    if (eval_n < 2L) {
+        return(list(metrics = NULL, riskGroups = NULL, evaluatedRows = eval_n, unmatchedTruthRows = unmatched_n))
+    }
+
+    ev <- ev_num[valid]
+    tm <- tm_num[valid]
+    lp <- lp_num[valid]
+
+    med_cut <- suppressWarnings(as.numeric(risk_median_train)[1L])
+    if (!is.finite(med_cut)) {
+        med_cut <- as.numeric(stats::median(lp, na.rm = TRUE))
+    }
+    grp <- factor(ifelse(lp >= med_cut, "High", "Low"), levels = c("Low", "High"))
+    n_low <- as.integer(sum(grp == "Low", na.rm = TRUE))
+    n_high <- as.integer(sum(grp == "High", na.rm = TRUE))
+
+    cidx <- tryCatch(
+        as.numeric(survival::concordance(survival::Surv(tm, ev) ~ lp, reverse = TRUE)$concordance),
+        error = function(e) NA_real_
+    )
+
+    lr_p <- NA_real_
+    hr_val <- NA_real_
+    hr_lo <- NA_real_
+    hr_hi <- NA_real_
+
+    grp_drop <- droplevels(grp[!is.na(grp)])
+    if (nlevels(grp_drop) == 2L) {
+        lr_p <- tryCatch(
+            as.numeric(survival::survdiff(survival::Surv(tm, ev) ~ grp)$pvalue),
+            error = function(e) NA_real_
+        )
+        hr_fit <- tryCatch(
+            suppressWarnings(survival::coxph(survival::Surv(tm, ev) ~ grp)),
+            error = function(e) NULL
+        )
+        if (!is.null(hr_fit)) {
+            b <- suppressWarnings(as.numeric(stats::coef(hr_fit)[1L]))
+            if (is.finite(b) && abs(b) < 15) {
+                hr_val <- exp(b)
+                ci <- tryCatch(suppressWarnings(stats::confint(hr_fit)), error = function(e) NULL)
+                if (!is.null(ci) && nrow(ci) >= 1L && all(is.finite(ci[1L, ]))) {
+                    hr_lo <- exp(as.numeric(ci[1L, 1L]))
+                    hr_hi <- exp(as.numeric(ci[1L, 2L]))
+                }
+            }
+        }
+    }
+
+    if (!is.finite(hr_val) && eval_n >= 3L && stats::sd(lp) > 0) {
+        sc_lp <- as.numeric(scale(lp))
+        hr_cont <- tryCatch(
+            suppressWarnings(survival::coxph(survival::Surv(tm, ev) ~ sc_lp)),
+            error = function(e) NULL
+        )
+        if (!is.null(hr_cont)) {
+            b <- suppressWarnings(as.numeric(stats::coef(hr_cont)[1L]))
+            if (is.finite(b) && abs(b) < 15) {
+                hr_val <- exp(b)
+                ci <- tryCatch(suppressWarnings(stats::confint(hr_cont)), error = function(e) NULL)
+                if (!is.null(ci) && nrow(ci) >= 1L && all(is.finite(ci[1L, ]))) {
+                    hr_lo <- exp(as.numeric(ci[1L, 1L]))
+                    hr_hi <- exp(as.numeric(ci[1L, 2L]))
+                }
+            }
+        }
+    }
+
+    list(
+        metrics = list(
+            cIndex = predict_round_or_null(cidx, 4L),
+            logRankPValue = predict_round_or_null(lr_p, 6L),
+            hazardRatio = predict_round_or_null(hr_val, 4L),
+            hrLower95 = predict_round_or_null(hr_lo, 4L),
+            hrUpper95 = predict_round_or_null(hr_hi, 4L)
+        ),
+        riskMedianTrain = predict_round_or_null(med_cut, 5L),
+        riskGroups = list(Low = n_low, High = n_high),
+        evaluatedRows = eval_n,
+        unmatchedTruthRows = unmatched_n
+    )
+}
+
 #* Multi-model cohort inference and optional ground-truth validation
 #' @post /plots/exploration/predict-cohort
 pandora$handle$plots$exploration$predictCohort <- expression(
     function(req, res, ...) {
         args <- as.list(match.call())
 
-        cache_dir <- if (exists("get_plots_cache_dir", mode = "function")) {
+        cache_dir <- if (exists("resolve_plots_cache_dir", mode = "function")) {
+            resolve_plots_cache_dir()
+        } else if (exists("get_plots_cache_dir", mode = "function")) {
             get_plots_cache_dir()
         } else if (exists("PLOTS_CACHE_DIR")) {
             PLOTS_CACHE_DIR
@@ -61,12 +419,7 @@ pandora$handle$plots$exploration$predictCohort <- expression(
             out[!is.na(out)]
         }
 
-        round_or_null <- function(val, digits = 4L) {
-            if (is.null(val) || length(val) == 0L) return(NULL)
-            num <- suppressWarnings(as.numeric(val)[1])
-            if (is.na(num) || !is.finite(num)) return(NULL)
-            round(num, digits)
-        }
+        round_or_null <- predict_round_or_null
 
         as_df_safe <- function(obj) {
             if (is.null(obj)) return(NULL)
@@ -155,17 +508,13 @@ pandora$handle$plots$exploration$predictCohort <- expression(
                 return(NA_integer_)
             }
             req_str <- as.character(req_orig)[1]
-            # 1) Exact match
             idx <- match(req_str, target_orig)
             if (!is.na(idx)) return(as.integer(idx))
-            # 2) Trimmed case-insensitive match
             idx <- match(tolower(trimws(req_str)), target_orig_lc)
             if (!is.na(idx)) return(as.integer(idx))
-            # 3) Sanitized exact match
             req_san <- local_sanitize_name(req_str)
             idx <- match(req_san, target_san)
             if (!is.na(idx)) return(as.integer(idx))
-            # 4) Sanitized case-insensitive match
             idx <- match(tolower(req_san), target_san_lc)
             if (!is.na(idx)) return(as.integer(idx))
             NA_integer_
@@ -192,167 +541,9 @@ pandora$handle$plots$exploration$predictCohort <- expression(
             counts_map
         }
 
-        compute_classification_eval <- function(truth_raw, pred_vec, prob_mat, classes) {
-            if (is.null(truth_raw) || length(classes) == 0L) {
-                return(list(metrics = NULL, confusionMatrix = NULL, evaluatedRows = 0L, unmatchedTruthRows = 0L))
-            }
-            t_trim <- trimws(as.character(truth_raw))
-            t_trim[!nzchar(t_trim)] <- NA_character_
-            # Exact match to classes, fallback to trimmed case-insensitive match
-            t_mapped <- rep(NA_character_, length(t_trim))
-            ex_idx <- match(t_trim, classes)
-            t_mapped[!is.na(ex_idx)] <- classes[ex_idx[!is.na(ex_idx)]]
-            rem <- is.na(t_mapped) & !is.na(t_trim)
-            if (any(rem)) {
-                lc_classes <- tolower(trimws(classes))
-                ci_idx <- match(tolower(t_trim[rem]), lc_classes)
-                ok_ci <- !is.na(ci_idx)
-                if (any(ok_ci)) {
-                    t_mapped[which(rem)[ok_ci]] <- classes[ci_idx[ok_ci]]
-                }
-            }
-
-            unmatched_n <- as.integer(sum(!is.na(t_trim) & is.na(t_mapped)))
-            valid <- !is.na(t_mapped) & (t_mapped %in% classes) & !is.na(pred_vec) & (pred_vec %in% classes)
-            eval_n <- as.integer(sum(valid))
-            if (eval_n == 0L) {
-                return(list(metrics = NULL, confusionMatrix = NULL, evaluatedRows = 0L, unmatchedTruthRows = unmatched_n))
-            }
-
-            tf <- factor(t_mapped[valid], levels = classes)
-            pf <- factor(pred_vec[valid], levels = classes)
-            cm_tbl <- base::table(Truth = tf, Predicted = pf)
-            k_cls <- length(classes)
-            total_n <- sum(cm_tbl)
-
-            cm_rows <- lapply(seq_len(k_cls), function(r) I(as.integer(cm_tbl[r, ])))
-            cm_out <- list(
-                labels = I(as.character(classes)),
-                matrix = cm_rows
-            )
-
-            acc <- sum(diag(cm_tbl)) / total_n
-            row_sums <- rowSums(cm_tbl)
-            col_sums <- colSums(cm_tbl)
-            pe <- sum(row_sums * col_sums) / (total_n^2)
-            kappa_val <- if ((1 - pe) > 0) (acc - pe) / (1 - pe) else NA_real_
-
-            rec_vec <- rep(NA_real_, k_cls)
-            spec_vec <- rep(NA_real_, k_cls)
-            f1_vec <- rep(NA_real_, k_cls)
-            for (k in seq_len(k_cls)) {
-                tp <- cm_tbl[k, k]
-                fn <- row_sums[k] - tp
-                fp <- col_sums[k] - tp
-                tn <- total_n - tp - fn - fp
-                rec_vec[k] <- if ((tp + fn) > 0) tp / (tp + fn) else NA_real_
-                spec_vec[k] <- if ((tn + fp) > 0) tn / (tn + fp) else NA_real_
-                prec_k <- if ((tp + fp) > 0) tp / (tp + fp) else NA_real_
-                f1_vec[k] <- if (is.finite(prec_k) && is.finite(rec_vec[k]) && (prec_k + rec_vec[k]) > 0) {
-                    2 * prec_k * rec_vec[k] / (prec_k + rec_vec[k])
-                } else {
-                    NA_real_
-                }
-            }
-
-            bal_acc <- if (any(is.finite(rec_vec))) mean(rec_vec, na.rm = TRUE) else NA_real_
-            if (k_cls == 2L) {
-                sens_val <- rec_vec[1]
-                spec_val <- spec_vec[1]
-                f1_val <- f1_vec[1]
-            } else {
-                sens_val <- if (any(is.finite(rec_vec))) mean(rec_vec, na.rm = TRUE) else NA_real_
-                spec_val <- if (any(is.finite(spec_vec))) mean(spec_vec, na.rm = TRUE) else NA_real_
-                f1_val <- if (any(is.finite(f1_vec))) mean(f1_vec, na.rm = TRUE) else NA_real_
-            }
-
-            auroc_val <- NA_real_
-            if (!is.null(prob_mat) && is.matrix(prob_mat) && nrow(prob_mat) == length(truth_raw)) {
-                if (k_cls == 2L && classes[1] %in% colnames(prob_mat)) {
-                    pos_cls <- classes[1]
-                    resp <- ifelse(t_mapped[valid] == pos_cls, 1L, 0L)
-                    scores <- as.numeric(prob_mat[valid, pos_cls])
-                    ok <- is.finite(scores) & !is.na(resp)
-                    if (sum(resp[ok] == 1L) >= 1L && sum(resp[ok] == 0L) >= 1L) {
-                        roc_obj <- tryCatch(
-                            pROC::roc(response = resp[ok], predictor = scores[ok], levels = c(0L, 1L), direction = "<", quiet = TRUE),
-                            error = function(e) NULL
-                        )
-                        if (!is.null(roc_obj)) {
-                            auroc_val <- suppressWarnings(as.numeric(pROC::auc(roc_obj)))
-                        }
-                    }
-                } else if (k_cls > 2L) {
-                    ovr_aucs <- numeric(0)
-                    for (cls in classes) {
-                        if (!(cls %in% colnames(prob_mat))) next
-                        resp <- ifelse(t_mapped[valid] == cls, 1L, 0L)
-                        scores <- as.numeric(prob_mat[valid, cls])
-                        ok <- is.finite(scores) & !is.na(resp)
-                        if (sum(resp[ok] == 1L) >= 1L && sum(resp[ok] == 0L) >= 1L) {
-                            roc_obj <- tryCatch(
-                                pROC::roc(response = resp[ok], predictor = scores[ok], levels = c(0L, 1L), direction = "<", quiet = TRUE),
-                                error = function(e) NULL
-                            )
-                            if (!is.null(roc_obj)) {
-                                a_val <- suppressWarnings(as.numeric(pROC::auc(roc_obj)))
-                                if (is.finite(a_val)) ovr_aucs <- c(ovr_aucs, a_val)
-                            }
-                        }
-                    }
-                    if (length(ovr_aucs) > 0L) {
-                        auroc_val <- mean(ovr_aucs)
-                    }
-                }
-            }
-
-            list(
-                metrics = list(
-                    accuracy = round_or_null(acc, 4L),
-                    balancedAccuracy = round_or_null(bal_acc, 4L),
-                    kappa = round_or_null(kappa_val, 4L),
-                    sensitivity = round_or_null(sens_val, 4L),
-                    specificity = round_or_null(spec_val, 4L),
-                    f1 = round_or_null(f1_val, 4L),
-                    auroc = round_or_null(auroc_val, 4L)
-                ),
-                confusionMatrix = cm_out,
-                evaluatedRows = eval_n,
-                unmatchedTruthRows = unmatched_n
-            )
-        }
-
-        compute_regression_eval <- function(truth_raw, pred_num) {
-            if (is.null(truth_raw)) {
-                return(list(metrics = NULL, confusionMatrix = NULL, evaluatedRows = 0L, unmatchedTruthRows = 0L))
-            }
-            t_trim <- trimws(as.character(truth_raw))
-            t_num <- suppressWarnings(as.numeric(t_trim))
-            unmatched_n <- as.integer(sum(!is.na(t_trim) & nzchar(t_trim) & !is.finite(t_num)))
-            valid <- is.finite(t_num) & is.finite(pred_num)
-            eval_n <- as.integer(sum(valid))
-            if (eval_n == 0L) {
-                return(list(metrics = NULL, confusionMatrix = NULL, evaluatedRows = 0L, unmatchedTruthRows = unmatched_n))
-            }
-            err <- pred_num[valid] - t_num[valid]
-            rmse <- sqrt(mean(err^2))
-            mae <- mean(abs(err))
-            rsq <- if (eval_n >= 2L && stats::sd(t_num[valid]) > 0 && stats::sd(pred_num[valid]) > 0) {
-                stats::cor(t_num[valid], pred_num[valid])^2
-            } else {
-                NA_real_
-            }
-            list(
-                metrics = list(
-                    rmse = round_or_null(rmse, 4L),
-                    rsquared = round_or_null(rsq, 4L),
-                    mae = round_or_null(mae, 4L)
-                ),
-                confusionMatrix = NULL,
-                evaluatedRows = eval_n,
-                unmatchedTruthRows = unmatched_n
-            )
-        }
+        compute_classification_eval <- predict_compute_classification_eval
+        compute_regression_eval <- predict_compute_regression_eval
+        compute_survival_eval <- predict_compute_survival_eval
 
         # Parse JSON body safely
         raw_body <- if (!is.null(req$postBody) && is.character(req$postBody) && length(req$postBody) >= 1L && nzchar(req$postBody[1])) {
@@ -514,7 +705,9 @@ pandora$handle$plots$exploration$predictCohort <- expression(
                 ""
             }
 
-            model_input_cols <- if (!is.null(fit_obj$trainingData)) {
+            model_input_cols <- if (!is.null(fit_obj$rawInputCols) && length(fit_obj$rawInputCols) > 0L) {
+                as.character(fit_obj$rawInputCols)
+            } else if (!is.null(fit_obj$trainingData)) {
                 setdiff(colnames(fit_obj$trainingData), ".outcome")
             } else if (is.data.frame(train_df)) {
                 setdiff(colnames(train_df), outcome_col)
@@ -559,7 +752,34 @@ pandora$handle$plots$exploration$predictCohort <- expression(
             } else {
                 "classification"
             }
-            prob_type <- if (identical(raw_mtype, "regression")) "regression" else "classification"
+            is_surv_model <- isTRUE(fit_obj$isSurvival) || identical(raw_mtype, "survival")
+            prob_type <- if (is_surv_model) "survival" else if (identical(raw_mtype, "regression")) "regression" else "classification"
+
+            # Hydrate assayTransformFit strictly without altering attr(finalModel, "pandora_fold_pp")
+            if (is.null(fit_obj$pandora_assay_fit) && !is.null(loaded_model$info$assayTransformFit)) {
+                fit_obj$pandora_assay_fit <- loaded_model$info$assayTransformFit
+            }
+            fold_pp_attr <- if (!is.null(fit_obj$finalModel)) attr(fit_obj$finalModel, "pandora_fold_pp") else NULL
+            assay_methods <- if (!is.null(fold_pp_attr) && !is.null(fold_pp_attr$methods)) {
+                as.character(fold_pp_attr$methods)
+            } else if (!is.null(fit_obj$foldPP) && !is.null(fit_obj$foldPP$methods)) {
+                as.character(fit_obj$foldPP$methods)
+            } else if (!is.null(fit_obj$pandora_assay_fit) && !is.null(fit_obj$pandora_assay_fit$methods)) {
+                as.character(fit_obj$pandora_assay_fit$methods)
+            } else {
+                character(0)
+            }
+            assay_methods <- unique(assay_methods[!is.na(assay_methods) & nzchar(assay_methods)])
+
+            surv_time_remapped <- fit_obj$timeCol %||% loaded_model$info$survivalMeta$timeCol %||% loaded_model$info$survivalTime
+            surv_time_orig <- surv_time_remapped
+            st_opt <- loaded_model$info$dataset_queue_options$survivalTimeColumn
+            if (is.list(st_opt) && !is.null(st_opt$original) && nzchar(trimws(as.character(st_opt$original)[1]))) {
+                surv_time_orig <- as.character(st_opt$original)[1]
+            } else if (is.data.frame(st_opt) && "original" %in% names(st_opt) && nrow(st_opt) >= 1L) {
+                surv_time_orig <- as.character(st_opt$original[1])
+            }
+            risk_median_train <- suppressWarnings(as.numeric(fit_obj$riskMedianTrain %||% loaded_model$info$survivalMeta$riskMedianTrain)[1])
 
             # Outcome class remapped <-> original mapping
             eff_drid <- if (!is.na(m_drid) && m_drid > 0L) m_drid else suppressWarnings(as.integer(loaded_model$info$resampleID)[1])
@@ -614,6 +834,9 @@ pandora$handle$plots$exploration$predictCohort <- expression(
                 outcome_col = outcome_col,
                 outcome_orig = orig_out_val,
                 problemType = prob_type,
+                assay_methods = assay_methods,
+                survival_time_col = surv_time_orig,
+                risk_median_train = risk_median_train,
                 model_input_cols = model_input_cols,
                 req_orig_map = req_orig_map,
                 remap_to_orig = remap_to_orig,
@@ -809,6 +1032,35 @@ pandora$handle$plots$exploration$predictCohort <- expression(
             }
         }
 
+        # Optional survival time column detection & explicit override
+        primary_surv_time_orig <- loaded_entries[[1]]$survival_time_col
+        det_st_idx <- if (identical(primary_problem_type, "survival") && !is.null(primary_surv_time_orig) && nzchar(primary_surv_time_orig)) {
+            match_name_to_target(primary_surv_time_orig, target_orig_names, target_orig_lc, target_san, target_san_lc)
+        } else NA_integer_
+        detected_st_col <- if (!is.na(det_st_idx)) as.character(target_display_names[det_st_idx]) else NULL
+
+        surv_time_col_idx <- NA_integer_
+        surv_time_col_name <- NULL
+        if (identical(primary_problem_type, "survival")) {
+            st_req <- if (!is.null(payload$survivalTimeColumn) && length(payload$survivalTimeColumn) >= 1L && !is.na(payload$survivalTimeColumn[1])) {
+                trimws(as.character(payload$survivalTimeColumn[1]))
+            } else ""
+            if (nzchar(st_req) && !identical(tolower(st_req), "__none__")) {
+                s_idx <- match(st_req, target_display_names)
+                if (is.na(s_idx)) s_idx <- match_name_to_target(st_req, target_orig_names, target_orig_lc, target_san, target_san_lc)
+                if (is.na(s_idx)) s_idx <- match(st_req, target_remapped_names)
+                if (!is.na(s_idx)) {
+                    surv_time_col_idx <- as.integer(s_idx)
+                    surv_time_col_name <- target_display_names[s_idx]
+                } else {
+                    warnings_vec <- c(warnings_vec, paste0("Specified survivalTimeColumn '", st_req, "' was not found in target dataset."))
+                }
+            } else if (!identical(gt_mode, "none") && !is.na(det_st_idx)) {
+                surv_time_col_idx <- det_st_idx
+                surv_time_col_name <- target_display_names[det_st_idx]
+            }
+        }
+
         if (nrow(target_df) == 0L) {
             warnings_vec <- c(warnings_vec, "Target dataset contains 0 rows.")
         }
@@ -841,6 +1093,9 @@ pandora$handle$plots$exploration$predictCohort <- expression(
             outcomeOriginalName = as.character(primary_outcome_orig),
             detectedGroundTruthColumn = detected_gt_col,
             activeGroundTruthColumn = eval_col_name,
+            detectedSurvivalTimeColumn = detected_st_col,
+            activeSurvivalTimeColumn = surv_time_col_name,
+            assayTransformMethods = I(as.character(loaded_entries[[1]]$assay_methods)),
             targetColumns = I(as.character(target_display_names)),
             modelClasses = I(as.character(primary_model_classes)),
             problemType = as.character(primary_problem_type),
@@ -881,6 +1136,7 @@ pandora$handle$plots$exploration$predictCohort <- expression(
 
         # Ground truth vector (NULL when blind)
         truth_raw <- if (!is.na(eval_col_idx)) target_df[[eval_col_idx]] else NULL
+        time_raw <- if (!is.na(surv_time_col_idx)) target_df[[surv_time_col_idx]] else NULL
 
         n_rows <- nrow(target_df)
         sample_labels <- build_sample_labels(target_df, targetHeader, seq_len(n_rows))
@@ -993,8 +1249,12 @@ pandora$handle$plots$exploration$predictCohort <- expression(
             aligned_df <- as.data.frame(aligned_list, stringsAsFactors = FALSE, check.names = FALSE)
             colnames(aligned_df) <- in_cols
 
-            # Ensure required runtime packages declared by caret modelInfo$library are attached
-            req_libs <- unique(as.character(unlist(fit_obj$modelInfo$library)))
+            # Ensure required runtime packages declared by caret modelInfo$library or survival backend are attached
+            req_libs <- if (identical(entry$problemType, "survival")) {
+                if (identical(fit_obj$backend, "glmnet")) c("glmnet", "survival") else "survival"
+            } else {
+                unique(as.character(unlist(fit_obj$modelInfo$library)))
+            }
             req_libs <- req_libs[!is.na(req_libs) & nzchar(req_libs)]
             missing_pkg <- character(0)
             for (pkg in req_libs) {
@@ -1045,7 +1305,9 @@ pandora$handle$plots$exploration$predictCohort <- expression(
                     meanConfidence = NULL,
                     naCount = as.integer(n_rows),
                     evaluatedRows = 0L,
+                    unmatchedTruthRows = 0L,
                     missingFeaturesImputed = I(as.character(model_missing_origs)),
+                    assayTransformApplied = I(as.character(entry$assay_methods)),
                     metrics = NULL,
                     confusionMatrix = NULL
                 )
@@ -1105,7 +1367,7 @@ pandora$handle$plots$exploration$predictCohort <- expression(
                     }
                 }
 
-                eval_res <- compute_classification_eval(truth_raw, hard_pred, prob_mat, cls_order)
+                eval_res <- compute_classification_eval(truth_raw, hard_pred, prob_mat, cls_order, remap_to_orig = entry$remap_to_orig)
                 mean_conf <- if (any(is.finite(conf_vec))) round(mean(conf_vec, na.rm = TRUE), 4) else NULL
 
                 models_summary[[length(models_summary) + 1L]] <- list(
@@ -1122,6 +1384,9 @@ pandora$handle$plots$exploration$predictCohort <- expression(
                     evaluatedRows = eval_res$evaluatedRows,
                     unmatchedTruthRows = eval_res$unmatchedTruthRows,
                     missingFeaturesImputed = I(as.character(model_missing_origs)),
+                    assayTransformApplied = I(as.character(entry$assay_methods)),
+                    delongCI = eval_res$delongCI,
+                    chancePValue = eval_res$chancePValue,
                     metrics = eval_res$metrics,
                     confusionMatrix = eval_res$confusionMatrix
                 )
@@ -1130,8 +1395,66 @@ pandora$handle$plots$exploration$predictCohort <- expression(
                     modelID = mid,
                     modelInternalID = m_internal,
                     pred = hard_pred,
+                    conf = conf_vec,
                     prob_mat = prob_mat,
-                    classes = cls_order
+                    classes = cls_order,
+                    remap_to_orig = entry$remap_to_orig
+                )
+            } else if (identical(primary_problem_type, "survival")) {
+                risk_num <- suppressWarnings(as.numeric(pred_obj$predictions))
+                risk_num[!is.finite(risk_num)] <- NA_real_
+
+                med_cut <- entry$risk_median_train
+                if (is.null(med_cut) || !is.finite(med_cut)) {
+                    med_cut <- suppressWarnings(as.numeric(stats::median(risk_num, na.rm = TRUE))[1])
+                }
+                risk_grp <- rep(NA_character_, n_rows)
+                ok_rk <- is.finite(risk_num) & is.finite(med_cut)
+                if (any(ok_rk)) {
+                    risk_grp[ok_rk] <- ifelse(risk_num[ok_rk] >= med_cut, "High", "Low")
+                }
+
+                score_cn <- paste0(col_prefix, "_risk_score")
+                grp_cn <- paste0(col_prefix, "_risk_group")
+                annotated_df[[score_cn]] <- round(risk_num, 6)
+                annotated_df[[grp_cn]] <- risk_grp
+                pred_col_names <- c(pred_col_names, score_cn, grp_cn)
+
+                eval_res <- compute_survival_eval(truth_raw, time_raw, risk_num, med_cut)
+                grp_counts <- list(
+                    Low = as.integer(sum(!is.na(risk_grp) & risk_grp == "Low")),
+                    High = as.integer(sum(!is.na(risk_grp) & risk_grp == "High"))
+                )
+
+                models_summary[[length(models_summary) + 1L]] <- list(
+                    modelID = mid,
+                    modelInternalID = m_internal,
+                    status = "ok",
+                    error = NULL,
+                    predictionType = "risk",
+                    hasProbabilities = FALSE,
+                    elapsedMs = elapsed_ms,
+                    predictedCounts = grp_counts,
+                    riskGroups = grp_counts,
+                    riskMedianTrain = round_or_null(med_cut, 5L),
+                    meanConfidence = NULL,
+                    meanPrediction = round_or_null(if (any(is.finite(risk_num))) mean(risk_num, na.rm = TRUE) else NA_real_, 4L),
+                    sdPrediction = round_or_null(if (sum(is.finite(risk_num)) >= 2L) stats::sd(risk_num, na.rm = TRUE) else NA_real_, 4L),
+                    naCount = as.integer(sum(!is.finite(risk_num))),
+                    evaluatedRows = eval_res$evaluatedRows,
+                    unmatchedTruthRows = eval_res$unmatchedTruthRows,
+                    missingFeaturesImputed = I(as.character(model_missing_origs)),
+                    assayTransformApplied = I(as.character(entry$assay_methods)),
+                    metrics = eval_res$metrics,
+                    confusionMatrix = NULL
+                )
+
+                ok_model_results[[length(ok_model_results) + 1L]] <- list(
+                    modelID = mid,
+                    modelInternalID = m_internal,
+                    risk_score = risk_num,
+                    risk_group = risk_grp,
+                    risk_median_train = med_cut
                 )
             } else {
                 # Regression
@@ -1159,6 +1482,7 @@ pandora$handle$plots$exploration$predictCohort <- expression(
                     evaluatedRows = eval_res$evaluatedRows,
                     unmatchedTruthRows = eval_res$unmatchedTruthRows,
                     missingFeaturesImputed = I(as.character(model_missing_origs)),
+                    assayTransformApplied = I(as.character(entry$assay_methods)),
                     metrics = eval_res$metrics,
                     confusionMatrix = NULL
                 )
@@ -1175,6 +1499,10 @@ pandora$handle$plots$exploration$predictCohort <- expression(
         ensemble_summary <- NULL
         ens_prob_mat <- NULL
         ens_pred_cls <- NULL
+        ens_conf <- NULL
+        ens_agree <- NULL
+        ens_grp <- NULL
+        ens_num <- NULL
         n_ok <- length(ok_model_results)
 
         if (n_ok >= 2L && identical(primary_problem_type, "classification")) {
@@ -1264,8 +1592,48 @@ pandora$handle$plots$exploration$predictCohort <- expression(
                 naCount = as.integer(sum(is.na(ens_pred))),
                 evaluatedRows = ens_eval$evaluatedRows,
                 unmatchedTruthRows = ens_eval$unmatchedTruthRows,
+                delongCI = ens_eval$delongCI,
+                chancePValue = ens_eval$chancePValue,
                 metrics = ens_eval$metrics,
                 confusionMatrix = ens_eval$confusionMatrix
+            )
+        } else if (n_ok >= 2L && identical(primary_problem_type, "survival")) {
+            rmat <- do.call(cbind, lapply(ok_model_results, function(mr) mr$risk_score))
+            ens_risk <- apply(rmat, 1, function(rv) if (all(!is.finite(rv))) NA_real_ else mean(rv[is.finite(rv)]))
+            med_vec <- vapply(ok_model_results, function(mr) if (!is.null(mr$risk_median_train) && is.finite(mr$risk_median_train)) as.numeric(mr$risk_median_train) else NA_real_, numeric(1))
+            ens_med_cut <- if (any(is.finite(med_vec))) mean(med_vec[is.finite(med_vec)]) else suppressWarnings(as.numeric(stats::median(ens_risk, na.rm = TRUE))[1])
+            ens_grp <- rep(NA_character_, n_rows)
+            ok_eg <- is.finite(ens_risk) & is.finite(ens_med_cut)
+            if (any(ok_eg)) {
+                ens_grp[ok_eg] <- ifelse(ens_risk[ok_eg] >= ens_med_cut, "High", "Low")
+            }
+
+            annotated_df[["Ensemble_risk_score"]] <- round(ens_risk, 6)
+            annotated_df[["Ensemble_risk_group"]] <- ens_grp
+            pred_col_names <- c(pred_col_names, "Ensemble_risk_score", "Ensemble_risk_group")
+
+            ens_eval <- compute_survival_eval(truth_raw, time_raw, ens_risk, ens_med_cut)
+            ens_grp_counts <- list(
+                Low = as.integer(sum(!is.na(ens_grp) & ens_grp == "Low")),
+                High = as.integer(sum(!is.na(ens_grp) & ens_grp == "High"))
+            )
+
+            ensemble_summary <- list(
+                method = "mean_risk",
+                modelsCount = as.integer(n_ok),
+                probModelsCount = 0L,
+                predictedCounts = ens_grp_counts,
+                riskGroups = ens_grp_counts,
+                riskMedianTrain = round_or_null(ens_med_cut, 5L),
+                meanConfidence = NULL,
+                meanAgreementPct = NULL,
+                meanPrediction = round_or_null(if (any(is.finite(ens_risk))) mean(ens_risk, na.rm = TRUE) else NA_real_, 4L),
+                sdPrediction = round_or_null(if (sum(is.finite(ens_risk)) >= 2L) stats::sd(ens_risk, na.rm = TRUE) else NA_real_, 4L),
+                naCount = as.integer(sum(!is.finite(ens_risk))),
+                evaluatedRows = ens_eval$evaluatedRows,
+                unmatchedTruthRows = ens_eval$unmatchedTruthRows,
+                metrics = ens_eval$metrics,
+                confusionMatrix = NULL
             )
         } else if (n_ok >= 2L && identical(primary_problem_type, "regression")) {
             pmat <- do.call(cbind, lapply(ok_model_results, function(mr) mr$pred_num))
@@ -1353,6 +1721,461 @@ pandora$handle$plots$exploration$predictCohort <- expression(
             }
         }
 
+        # Enriched additive evaluation & domain-shift payloads (isolated tryCatch guards so inference never fails)
+        eval_classes_all <- unique(c(
+            primary_model_classes,
+            if (!is.null(ens_prob_mat)) colnames(ens_prob_mat) else character(0),
+            unlist(lapply(ok_model_results, function(mr) mr$classes), use.names = FALSE)
+        ))
+        eval_classes_all <- eval_classes_all[!is.na(eval_classes_all) & nzchar(eval_classes_all)]
+
+        combined_remap_to_orig <- character(0)
+        for (entry in loaded_entries) {
+            rm_map <- entry$remap_to_orig
+            if (length(rm_map) > 0L && !is.null(names(rm_map))) {
+                new_keys <- setdiff(names(rm_map), names(combined_remap_to_orig))
+                if (length(new_keys) > 0L) {
+                    combined_remap_to_orig <- c(combined_remap_to_orig, rm_map[new_keys])
+                }
+            }
+        }
+
+        roc_curves <- tryCatch({
+            if (!identical(primary_problem_type, "classification") || is.null(truth_raw) || length(eval_classes_all) < 2L) {
+                NULL
+            } else {
+                pos_cls <- eval_classes_all[1L]
+                neg_cls <- if (length(eval_classes_all) == 2L) eval_classes_all[2L] else "Rest"
+                roc_mode <- if (length(eval_classes_all) == 2L) "binary" else "multiclass_ovr"
+
+                build_roc_curve <- function(cid, clabel, is_ens, mid_val, scores_raw, remap_vec) {
+                    t_mapped <- predict_map_truth_labels(truth_raw, eval_classes_all, remap_to_orig = remap_vec)
+                    resp <- ifelse(!is.na(t_mapped) & (t_mapped %in% eval_classes_all), ifelse(t_mapped == pos_cls, 1L, 0L), NA_integer_)
+                    scores <- suppressWarnings(as.numeric(scores_raw))
+                    ok <- is.finite(scores) & !is.na(resp)
+                    if (sum(resp[ok] == 1L) < 1L || sum(resp[ok] == 0L) < 1L) return(NULL)
+
+                    roc_obj <- tryCatch(
+                        pROC::roc(response = resp[ok], predictor = scores[ok], levels = c(0L, 1L), direction = "<", quiet = TRUE),
+                        error = function(e) NULL
+                    )
+                    if (is.null(roc_obj)) return(NULL)
+
+                    ci_v <- tryCatch(suppressWarnings(as.numeric(pROC::ci.auc(roc_obj, method = "delong"))), error = function(e) NULL)
+                    auc_v <- suppressWarnings(as.numeric(pROC::auc(roc_obj)))
+                    auc_round <- predict_round_or_null(if (!is.null(ci_v) && length(ci_v) >= 3L) ci_v[2L] else auc_v, 4L)
+                    delong_ci <- list(
+                        auc = auc_round,
+                        lower95 = predict_round_or_null(if (!is.null(ci_v) && length(ci_v) >= 3L) ci_v[1L] else NA_real_, 4L),
+                        upper95 = predict_round_or_null(if (!is.null(ci_v) && length(ci_v) >= 3L) ci_v[3L] else NA_real_, 4L)
+                    )
+
+                    fpr <- 1 - as.numeric(roc_obj$specificities)
+                    tpr <- as.numeric(roc_obj$sensitivities)
+                    thr <- as.numeric(roc_obj$thresholds)
+                    ord <- order(fpr, tpr)
+                    fpr <- fpr[ord]
+                    tpr <- tpr[ord]
+                    thr <- thr[ord]
+
+                    j_vec <- tpr - fpr
+                    fin_thr <- is.finite(thr)
+                    max_j_all <- max(j_vec, na.rm = TRUE)
+                    if (any(fin_thr)) {
+                        max_j_fin <- max(j_vec[fin_thr], na.rm = TRUE)
+                        y_idx <- if (is.finite(max_j_fin) && max_j_fin >= (max_j_all - 1e-12)) {
+                            which(fin_thr & j_vec >= (max_j_fin - 1e-12))[1L]
+                        } else {
+                            which.max(j_vec)
+                        }
+                    } else {
+                        y_idx <- which.max(j_vec)
+                    }
+                    y_thr_raw <- thr[y_idx]
+                    y_thr <- if (is.finite(y_thr_raw)) {
+                        min(1, max(0, y_thr_raw))
+                    } else if (!is.na(y_thr_raw) && y_thr_raw > 0) {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                    y_sens <- tpr[y_idx]
+                    y_spec <- 1 - fpr[y_idx]
+                    y_j <- j_vec[y_idx]
+
+                    n_pts <- length(fpr)
+                    if (n_pts > 180L) {
+                        keep <- unique(sort(c(1L, as.integer(round(seq(1, n_pts, length.out = 178L))), y_idx, n_pts)))
+                        keep <- keep[keep >= 1L & keep <= n_pts]
+                        if (length(keep) > 180L) {
+                            removable <- setdiff(keep, c(1L, y_idx, n_pts))
+                            drop_n <- length(keep) - 180L
+                            if (length(removable) >= drop_n) {
+                                drop_pos <- as.integer(round(seq(1, length(removable), length.out = drop_n)))
+                                keep <- setdiff(keep, removable[drop_pos])
+                            }
+                        }
+                        fpr <- fpr[keep]
+                        tpr <- tpr[keep]
+                        thr <- thr[keep]
+                    }
+
+                    thr_clean <- ifelse(
+                        is.infinite(thr) & thr > 0, 1.0001,
+                        ifelse(
+                            is.infinite(thr) & thr < 0, -0.0001,
+                            ifelse(is.finite(thr), round(thr, 4L), NA_real_)
+                        )
+                    )
+
+                    list(
+                        id = as.character(cid),
+                        label = as.character(clabel),
+                        isEnsemble = isTRUE(is_ens),
+                        modelID = if (!is.null(mid_val)) as.integer(mid_val) else NULL,
+                        evaluatedCount = as.integer(sum(ok)),
+                        auc = auc_round,
+                        delongCI = delong_ci,
+                        youdenThreshold = predict_round_or_null(y_thr, 4L),
+                        youdenSens = predict_round_or_null(y_sens, 4L),
+                        youdenSpec = predict_round_or_null(y_spec, 4L),
+                        youdenFpr = predict_round_or_null(1 - y_spec, 4L),
+                        youdenJ = predict_round_or_null(y_j, 4L),
+                        fpr = I(round(fpr, 4L)),
+                        tpr = I(round(tpr, 4L)),
+                        thresholds = I(as.numeric(thr_clean))
+                    )
+                }
+
+                curves_list <- list()
+                if (!is.null(ens_prob_mat) && is.matrix(ens_prob_mat) && (pos_cls %in% colnames(ens_prob_mat))) {
+                    ec <- build_roc_curve("ensemble", "Soft-Voting Ensemble", TRUE, NULL, ens_prob_mat[, pos_cls], combined_remap_to_orig)
+                    if (!is.null(ec)) curves_list[[length(curves_list) + 1L]] <- ec
+                }
+                for (mr in ok_model_results) {
+                    if (!is.null(mr$prob_mat) && is.matrix(mr$prob_mat) && (pos_cls %in% colnames(mr$prob_mat))) {
+                        mc <- build_roc_curve(
+                            paste0("m_", mr$modelID),
+                            paste0(mr$modelInternalID, " (#", mr$modelID, ")"),
+                            FALSE,
+                            mr$modelID,
+                            mr$prob_mat[, pos_cls],
+                            mr$remap_to_orig
+                        )
+                        if (!is.null(mc)) curves_list[[length(curves_list) + 1L]] <- mc
+                    }
+                }
+
+                if (length(curves_list) == 0L) {
+                    NULL
+                } else {
+                    list(
+                        mode = roc_mode,
+                        positiveClass = as.character(pos_cls),
+                        negativeClass = as.character(neg_cls),
+                        curves = curves_list
+                    )
+                }
+            }
+        }, error = function(e) NULL)
+
+        calibration_curve <- tryCatch({
+            if (!identical(primary_problem_type, "classification") || is.null(truth_raw) || length(eval_classes_all) < 2L) {
+                NULL
+            } else {
+                pos_cls <- eval_classes_all[1L]
+                cal_prob_mat <- NULL
+                cal_source <- NULL
+                cal_remap <- combined_remap_to_orig
+                if (!is.null(ens_prob_mat) && is.matrix(ens_prob_mat) && (pos_cls %in% colnames(ens_prob_mat))) {
+                    cal_prob_mat <- ens_prob_mat
+                    cal_source <- "Ensemble"
+                } else {
+                    for (mr in ok_model_results) {
+                        if (!is.null(mr$prob_mat) && is.matrix(mr$prob_mat) && (pos_cls %in% colnames(mr$prob_mat))) {
+                            cal_prob_mat <- mr$prob_mat
+                            cal_source <- paste0(mr$modelInternalID, " (#", mr$modelID, ")")
+                            cal_remap <- mr$remap_to_orig
+                            break
+                        }
+                    }
+                }
+                if (is.null(cal_prob_mat)) {
+                    NULL
+                } else {
+                    t_mapped <- predict_map_truth_labels(truth_raw, eval_classes_all, remap_to_orig = cal_remap)
+                    y_all <- ifelse(!is.na(t_mapped) & (t_mapped %in% eval_classes_all), ifelse(t_mapped == pos_cls, 1.0, 0.0), NA_real_)
+                    p_all <- suppressWarnings(as.numeric(cal_prob_mat[, pos_cls]))
+                    ok_cal <- is.finite(p_all) & !is.na(y_all)
+                    n_cal <- as.integer(sum(ok_cal))
+                    if (n_cal < 5L) {
+                        NULL
+                    } else {
+                        p_vec <- pmin(1.0, pmax(0.0, p_all[ok_cal]))
+                        y_vec <- y_all[ok_cal]
+                        brier <- mean((p_vec - y_vec)^2)
+                        bin_idx <- pmin(10L, pmax(1L, as.integer(floor(p_vec * 10)) + 1L))
+                        ece_val <- 0.0
+                        bins_list <- vector("list", 10L)
+                        for (b in seq_len(10L)) {
+                            b_low <- (b - 1) / 10
+                            b_high <- b / 10
+                            b_mid <- (b_low + b_high) / 2
+                            in_b <- which(bin_idx == b)
+                            cnt_b <- length(in_b)
+                            if (cnt_b > 0L) {
+                                mp <- mean(p_vec[in_b])
+                                fp <- mean(y_vec[in_b])
+                                ece_val <- ece_val + (cnt_b / n_cal) * abs(fp - mp)
+                            } else {
+                                mp <- NA_real_
+                                fp <- NA_real_
+                            }
+                            bins_list[[b]] <- list(
+                                binIndex = as.integer(b),
+                                binLabel = sprintf("%.1f\u2013%.1f", b_low, b_high),
+                                binStart = round(b_low, 2L),
+                                binEnd = round(b_high, 2L),
+                                binMid = round(b_mid, 2L),
+                                count = as.integer(cnt_b),
+                                meanPredicted = if (cnt_b > 0L) predict_round_or_null(mp, 4L) else NULL,
+                                fractionPositive = if (cnt_b > 0L) predict_round_or_null(fp, 4L) else NULL
+                            )
+                        }
+                        list(
+                            source = as.character(cal_source),
+                            positiveClass = as.character(pos_cls),
+                            evaluatedCount = n_cal,
+                            brierScore = predict_round_or_null(brier, 4L),
+                            ece = predict_round_or_null(ece_val, 4L),
+                            bins = bins_list
+                        )
+                    }
+                }
+            }
+        }, error = function(e) NULL)
+
+        threshold_eval_data <- tryCatch({
+            if (!identical(primary_problem_type, "classification") || is.null(truth_raw) || length(eval_classes_all) != 2L) {
+                NULL
+            } else {
+                pos_cls <- eval_classes_all[1L]
+                neg_cls <- eval_classes_all[2L]
+                t_mapped <- predict_map_truth_labels(truth_raw, eval_classes_all, remap_to_orig = combined_remap_to_orig)
+                valid_gt <- !is.na(t_mapped) & (t_mapped %in% eval_classes_all)
+                n_gt <- as.integer(sum(valid_gt))
+                if (n_gt < 2L || n_gt > 25000L) {
+                    NULL
+                } else {
+                    series_map <- list()
+                    if (!is.null(ens_prob_mat) && is.matrix(ens_prob_mat) && (pos_cls %in% colnames(ens_prob_mat))) {
+                        sv <- suppressWarnings(as.numeric(ens_prob_mat[valid_gt, pos_cls]))
+                        sv[!is.finite(sv)] <- NA_real_
+                        series_map[["ensemble"]] <- I(round(sv, 4L))
+                    }
+                    for (mr in ok_model_results) {
+                        if (!is.null(mr$prob_mat) && is.matrix(mr$prob_mat) && (pos_cls %in% colnames(mr$prob_mat))) {
+                            sv <- suppressWarnings(as.numeric(mr$prob_mat[valid_gt, pos_cls]))
+                            sv[!is.finite(sv)] <- NA_real_
+                            series_map[[paste0("m_", mr$modelID)]] <- I(round(sv, 4L))
+                        }
+                    }
+                    if (length(series_map) == 0L) {
+                        NULL
+                    } else {
+                        list(
+                            positiveClass = as.character(pos_cls),
+                            negativeClass = as.character(neg_cls),
+                            evaluatedCount = n_gt,
+                            truthBinary = I(as.integer(ifelse(t_mapped[valid_gt] == pos_cls, 1L, 0L))),
+                            series = series_map
+                        )
+                    }
+                }
+            }
+        }, error = function(e) NULL)
+
+        domain_projection <- tryCatch({
+            ref_entry <- NULL
+            for (entry in loaded_entries) {
+                if (is.data.frame(entry$train_df) && nrow(entry$train_df) >= 4L) {
+                    ref_entry <- entry
+                    break
+                }
+            }
+            if (is.null(ref_entry) || n_rows < 1L) {
+                NULL
+            } else {
+                tr_df <- ref_entry$train_df
+                n_tr <- nrow(tr_df)
+                cand_rcs <- character(0)
+                cand_tidx <- integer(0)
+                cand_vars <- numeric(0)
+                for (rc in ref_entry$model_input_cols) {
+                    if (!(rc %in% names(tr_df))) next
+                    t_idx <- if (!is.null(ref_entry$col_match_idx) && (rc %in% names(ref_entry$col_match_idx))) {
+                        as.integer(ref_entry$col_match_idx[[rc]])
+                    } else {
+                        match_name_to_target(as.character(ref_entry$req_orig_map[[rc]]), target_orig_names, target_orig_lc, target_san, target_san_lc)
+                    }
+                    if (is.na(t_idx) || t_idx < 1L || t_idx > ncol(target_df)) next
+                    tv_raw <- tr_df[[rc]]
+                    if (!is.numeric(tv_raw)) next
+                    tv <- suppressWarnings(as.numeric(tv_raw))
+                    fin_tr <- is.finite(tv)
+                    if (mean(fin_tr) < 0.5 || sum(fin_tr) < 3L) next
+                    tr_sd <- stats::sd(tv[fin_tr])
+                    if (!is.finite(tr_sd) || tr_sd <= 1e-10) next
+                    k_pos <- length(cand_rcs) + 1L
+                    cand_rcs[k_pos] <- rc
+                    cand_tidx[k_pos] <- t_idx
+                    cand_vars[k_pos] <- tr_sd^2
+                }
+                if (length(cand_rcs) < 2L) {
+                    NULL
+                } else {
+                    if (length(cand_rcs) > 500L) {
+                        top_ord <- order(cand_vars, decreasing = TRUE)[seq_len(500L)]
+                        cand_rcs <- cand_rcs[top_ord]
+                        cand_tidx <- cand_tidx[top_ord]
+                    }
+                    p_dim <- length(cand_rcs)
+                    train_mat <- matrix(NA_real_, nrow = n_tr, ncol = p_dim)
+                    ext_mat <- matrix(NA_real_, nrow = n_rows, ncol = p_dim)
+                    # Training-only median imputation (zero leakage from external target cohort)
+                    for (j in seq_len(p_dim)) {
+                        tv <- suppressWarnings(as.numeric(tr_df[[cand_rcs[j]]]))
+                        med_tr <- stats::median(tv[is.finite(tv)])
+                        if (length(med_tr) != 1L || !is.finite(med_tr)) med_tr <- 0
+                        tv[!is.finite(tv)] <- med_tr
+                        train_mat[, j] <- tv
+
+                        ev_raw <- target_df[[cand_tidx[j]]]
+                        ev <- if (is.numeric(ev_raw)) suppressWarnings(as.numeric(ev_raw)) else suppressWarnings(as.numeric(trimws(as.character(ev_raw))))
+                        ev[!is.finite(ev)] <- med_tr
+                        ext_mat[, j] <- ev
+                    }
+                    colnames(train_mat) <- cand_rcs
+                    colnames(ext_mat) <- cand_rcs
+
+                    col_sds <- apply(train_mat, 2L, stats::sd)
+                    keep_nz <- is.finite(col_sds) & (col_sds > 1e-10)
+                    if (sum(keep_nz) < 2L) {
+                        NULL
+                    } else {
+                        train_mat <- train_mat[, keep_nz, drop = FALSE]
+                        ext_mat <- ext_mat[, keep_nz, drop = FALSE]
+                        pca_fit <- tryCatch(
+                            stats::prcomp(train_mat, center = TRUE, scale. = TRUE, rank. = 2L),
+                            error = function(e) stats::prcomp(train_mat, center = TRUE, scale. = TRUE)
+                        )
+                        if (is.null(pca_fit$x) || ncol(pca_fit$x) < 2L) {
+                            NULL
+                        } else {
+                            tr_2d_all <- as.matrix(pca_fit$x[, 1:2, drop = FALSE])
+                            ext_scores <- stats::predict(pca_fit, newdata = ext_mat)
+                            ext_2d_all <- as.matrix(ext_scores[, 1:2, drop = FALSE])
+
+                            tot_var <- sum(pca_fit$sdev^2)
+                            if (!is.finite(tot_var) || tot_var <= 0) tot_var <- 1
+                            var_pct <- (pca_fit$sdev^2 / tot_var) * 100
+                            pc1_var <- round(var_pct[1L], 1L)
+                            pc2_var <- round(if (length(var_pct) >= 2L) var_pct[2L] else 0, 1L)
+
+                            mu <- colMeans(tr_2d_all)
+                            cov2 <- stats::cov(tr_2d_all) + diag(1e-8, 2L)
+                            chi2_cut <- stats::qchisq(0.95, df = 2L)
+                            eig <- eigen(cov2, symmetric = TRUE)
+                            theta <- seq(0, 2 * pi, length.out = 64L)
+                            ell_mat <- sweep(
+                                sqrt(chi2_cut) * (eig$vectors %*% diag(sqrt(pmax(eig$values, 0)), 2L) %*% rbind(cos(theta), sin(theta))),
+                                1L, mu, "+"
+                            )
+                            ell_x <- as.numeric(ell_mat[1L, ])
+                            ell_y <- as.numeric(ell_mat[2L, ])
+
+                            m_ext_all <- suppressWarnings(as.numeric(stats::mahalanobis(ext_2d_all, center = mu, cov = cov2)))
+                            m_ext_all[!is.finite(m_ext_all)] <- NA_real_
+                            is_ood_all <- !is.na(m_ext_all) & (m_ext_all > chi2_cut)
+                            ood_count <- as.integer(sum(is_ood_all))
+                            ood_pct <- round(100 * ood_count / max(1L, nrow(ext_2d_all)), 1L)
+                            drift_level <- if (ood_pct > 25) "high" else if (ood_pct >= 10) "moderate" else "low"
+
+                            tr_out_all <- if (nzchar(ref_entry$outcome_col) && (ref_entry$outcome_col %in% names(tr_df))) {
+                                if (identical(primary_problem_type, "classification")) {
+                                    as.character(map_codes_to_labels(as.character(tr_df[[ref_entry$outcome_col]]), ref_entry$remap_to_orig))
+                                } else {
+                                    ro <- suppressWarnings(as.numeric(tr_df[[ref_entry$outcome_col]]))
+                                    ifelse(is.finite(ro), round(ro, 4L), NA_real_)
+                                }
+                            } else {
+                                rep(NA_character_, n_tr)
+                            }
+
+                            if (identical(primary_problem_type, "classification")) {
+                                ex_preds_all <- if (!is.null(ens_pred_cls)) as.character(ens_pred_cls) else if (n_ok >= 1L) as.character(ok_model_results[[1]]$pred) else rep(NA_character_, n_rows)
+                                ex_conf_all <- if (!is.null(ens_conf)) as.numeric(ens_conf) else if (n_ok >= 1L && !is.null(ok_model_results[[1]]$conf)) as.numeric(ok_model_results[[1]]$conf) else rep(NA_real_, n_rows)
+                                ex_agree_all <- if (!is.null(ens_agree)) as.numeric(ens_agree) else rep(NA_real_, n_rows)
+                            } else if (identical(primary_problem_type, "survival")) {
+                                ex_preds_all <- if (!is.null(ens_grp)) as.character(ens_grp) else if (n_ok >= 1L && !is.null(ok_model_results[[1]]$risk_group)) as.character(ok_model_results[[1]]$risk_group) else rep(NA_character_, n_rows)
+                                ex_conf_all <- rep(NA_real_, n_rows)
+                                ex_agree_all <- rep(NA_real_, n_rows)
+                            } else {
+                                reg_v <- if (!is.null(ens_num)) as.numeric(ens_num) else if (n_ok >= 1L && !is.null(ok_model_results[[1]]$pred_num)) as.numeric(ok_model_results[[1]]$pred_num) else rep(NA_real_, n_rows)
+                                ex_preds_all <- ifelse(is.finite(reg_v), as.character(round(reg_v, 4L)), NA_character_)
+                                ex_conf_all <- rep(NA_real_, n_rows)
+                                ex_agree_all <- rep(NA_real_, n_rows)
+                            }
+
+                            tr_keep <- if (nrow(tr_2d_all) > 1500L) unique(as.integer(round(seq.int(1L, nrow(tr_2d_all), length.out = 1500L)))) else seq_len(nrow(tr_2d_all))
+                            ex_keep <- if (nrow(ext_2d_all) > 3000L) unique(as.integer(round(seq.int(1L, nrow(ext_2d_all), length.out = 3000L)))) else seq_len(nrow(ext_2d_all))
+
+                            tr_x <- as.numeric(tr_2d_all[tr_keep, 1L])
+                            tr_y <- as.numeric(tr_2d_all[tr_keep, 2L])
+                            tr_out_vec <- tr_out_all[tr_keep]
+
+                            ex_x <- as.numeric(ext_2d_all[ex_keep, 1L])
+                            ex_y <- as.numeric(ext_2d_all[ex_keep, 2L])
+                            ex_labels <- sample_labels[ex_keep]
+                            ex_preds <- ex_preds_all[ex_keep]
+                            ex_conf <- ex_conf_all[ex_keep]
+                            ex_conf[!is.finite(ex_conf)] <- NA_real_
+                            ex_agree <- ex_agree_all[ex_keep]
+                            ex_agree[!is.finite(ex_agree)] <- NA_real_
+                            ex_ood <- is_ood_all[ex_keep]
+                            ex_maha <- m_ext_all[ex_keep]
+                            ex_maha[!is.finite(ex_maha)] <- NA_real_
+
+                            list(
+                                method = "pca",
+                                featuresUsed = as.integer(ncol(train_mat)),
+                                pc1VarPct = pc1_var,
+                                pc2VarPct = pc2_var,
+                                trainCount = as.integer(nrow(tr_2d_all)),
+                                externalCount = as.integer(nrow(ext_2d_all)),
+                                oodCount = ood_count,
+                                oodPct = ood_pct,
+                                driftLevel = drift_level,
+                                chiSqCutoff95 = round(chi2_cut, 4L),
+                                ellipse = list(x = I(round(ell_x, 4L)), y = I(round(ell_y, 4L))),
+                                trainPoints = list(x = I(round(tr_x, 4L)), y = I(round(tr_y, 4L)), outcome = I(tr_out_vec)),
+                                externalPoints = list(
+                                    x = I(round(ex_x, 4L)),
+                                    y = I(round(ex_y, 4L)),
+                                    sampleLabel = I(as.character(ex_labels)),
+                                    predClass = I(as.character(ex_preds)),
+                                    confidence = I(round(ex_conf, 4L)),
+                                    agreementPct = I(round(ex_agree, 1L)),
+                                    isOod = I(as.logical(ex_ood)),
+                                    mahalanobisSq = I(round(ex_maha, 3L))
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }, error = function(e) NULL)
+
         # Save full annotated CSV atomically to shared plots cache dir
         saveDatasetHash <- paste0(
             "predict_",
@@ -1419,6 +2242,25 @@ pandora$handle$plots$exploration$predictCohort <- expression(
             preflight$warnings <- I(as.character(c(as.character(preflight$warnings), "All selected models failed during prediction. Inspect modelsSummary for per-model errors.")))
         }
 
+        pandora_log_user(
+            uid = req$uid,
+            channel = "plots",
+            level = if (n_ok > 0L) "SUCCESS" else "WARN",
+            scope = target_filename,
+            event = "plots.predict_cohort.done",
+            message = sprintf(
+                "Scored external validation cohort \"%s\" - %d sample(s), %d/%d matched features (%.1f%%), %d model(s) evaluated",
+                target_filename,
+                as.integer(n_rows),
+                matched_count,
+                required_count,
+                match_pct,
+                as.integer(n_ok)
+            ),
+            duration_ms = if (!is.null(req$t0_elapsed)) round((proc.time()[["elapsed"]] - req$t0_elapsed) * 1000) else NULL
+        )
+        req$.pandora_logged_custom <- TRUE
+
         return(list(
             success = TRUE,
             message = list(
@@ -1431,6 +2273,10 @@ pandora$handle$plots$exploration$predictCohort <- expression(
                 modelsSummary = models_summary,
                 ensembleSummary = ensemble_summary,
                 probabilityHistogram = prob_histogram,
+                rocCurves = roc_curves,
+                calibrationCurve = calibration_curve,
+                thresholdEvalData = threshold_eval_data,
+                domainProjection = domain_projection,
                 saveDatasetHash = saveDatasetHash,
                 filePath = out_path
             )

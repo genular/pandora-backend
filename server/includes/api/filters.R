@@ -1,6 +1,15 @@
 #* @filter logger
 pandora$filter$logger <- function(req){
-    cat(as.character(Sys.time()), "-",  req$REQUEST_METHOD, req$PATH_INFO, "-",  req$HTTP_USER_AGENT, "@", req$REMOTE_ADDR, "\n")
+    req$t0_elapsed <- proc.time()[["elapsed"]]
+    method <- as.character(req$REQUEST_METHOD)
+    path_info <- as.character(req$PATH_INFO)
+    if (
+        !identical(method, "OPTIONS") &&
+        !identical(path_info, "/") &&
+        !startsWith(path_info, "/plots/status/")
+    ) {
+        cat(sprintf("[%s] %s %s\n", format(Sys.time(), "%Y-%m-%d %H:%M:%S"), method, path_info))
+    }
     plumber::forward()
 }
 
@@ -9,12 +18,17 @@ pandora$filter$cors <- function(req, res){
     res$setHeader("Access-Control-Allow-Origin", pandoraConfig$frontend$server$url)
     res$setHeader("Access-Control-Allow-Credentials", "true")
     res$setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD")
-    res$setHeader("Access-Control-Allow-Headers", "DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization,Origin,Accept,Accept-Language,X-Token")
+    res$setHeader("Access-Control-Allow-Headers", "DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization,Origin,Accept,Accept-Language,X-Token,U-Path")
+    res$setHeader("Access-Control-Max-Age", "86400")
     
-    ##  If request is not OPTIONS forward otherwise stop the app, and sends the response
+    ## If request is not OPTIONS forward; otherwise terminate preflight immediately with 204 + explicit 0-byte body
+    ## so HTTP/1.1 keep-alive connections never stall waiting for socket EOF.
     if(req$REQUEST_METHOD != "OPTIONS"){
         return (plumber::forward())
     }else{
+        res$status <- 204L
+        res$setHeader("Content-Length", "0")
+        res$body <- ""
         return (res)
     }
 }

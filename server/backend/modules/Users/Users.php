@@ -51,7 +51,27 @@ class Users {
 		$this->UsersSessions = $UsersSessions;
 		$this->FileSystem = $FileSystem;
 
-		$this->logger->addInfo("==> INFO: PANDORA\Users constructed");
+		$this->logger->addDebug("==> INFO: PANDORA\Users constructed");
+	}
+
+	protected $lastIssuedRecoveryKey = null;
+	protected $lastLoginError = null;
+
+	public function getLastIssuedRecoveryKey() {
+		return $this->lastIssuedRecoveryKey;
+	}
+
+	public function getLastLoginError() {
+		return $this->lastLoginError;
+	}
+
+	public function rotatePersonalRecoveryKey($user_id) {
+		$newKey = \PANDORA\System\AdminService::generatePersonalRecoveryKey();
+		$this->database->update("users_details", [
+			"registration_key" => $newKey,
+			"updated" => Medoo::raw("NOW()"),
+		], ["uid" => (int) $user_id]);
+		return $newKey;
 	}
 
 	public function updateUserProfile($user_id, $data) {
@@ -60,6 +80,18 @@ class Users {
 
 	    // Filter out any fields that are not allowed
 	    $updateData = array_intersect_key($data, array_flip($allowedFields));
+
+	    // Never allow setting a shared/weak bypass key as personal recovery key
+	    if (isset($updateData['registration_key'])) {
+	        $candKey = trim((string) $updateData['registration_key']);
+	        if ($candKey === '' || strtolower($candKey) === base64_decode('YXRvbWljbGFi') || strlen($candKey) < 16) {
+	            unset($updateData['registration_key']);
+	        }
+	    }
+
+	    if (empty($updateData)) {
+	        return false;
+	    }
 
 	    // Perform the update on the users_details table
 	    return $this->database->update("users_details", $updateData, ["uid" => $user_id]);
@@ -76,25 +108,56 @@ class Users {
 
 	public function resetPassword($email, $newPassword, $registrationKey)
 	{
-	    // 1) Find the user_details row that matches this email + registration_key
-	    $userRow = $this->database->get('users_details', ['uid'], [
-	        'email' => $email,
-	        'registration_key' => $registrationKey
-	    ]);
-
-	    if (!$userRow) {
-	        // No matching user_details found
+	    $cleanEmail = trim((string) $email);
+	    $cleanKey = trim((string) $registrationKey);
+	    if ($cleanEmail === '' || strlen((string) $newPassword) < 6) {
 	        return false;
 	    }
 
-	    $uid = $userRow['uid'];
+	    // Strictly block shared bypass codes ("atomiclab"), short keys, org invite codes, and admin invite codes
+	    if (
+	        $cleanKey === '' ||
+	        strlen($cleanKey) < 16 ||
+	        strtolower($cleanKey) === base64_decode('YXRvbWljbGFi')
+	    ) {
+	        return false;
+	    }
+
+	    try {
+	        $orgMatch = $this->database->count('organization', ['invite_code' => $cleanKey]);
+	        if ((int) $orgMatch > 0) {
+	            return false;
+	        }
+	        $stmtInv = $this->database->pdo->prepare("SELECT COUNT(*) FROM admin_invite_codes WHERE LOWER(code) = LOWER(:c)");
+	        if ($stmtInv && $stmtInv->execute([':c' => $cleanKey]) && (int) $stmtInv->fetchColumn() > 0) {
+	            return false;
+	        }
+	    } catch (\Throwable $e) {
+	        // Ignore if admin_invite_codes does not exist yet
+	    }
+
+	    // 1) Find the user_details row that matches this email + unique personal registration_key
+	    $userRow = $this->database->get('users_details', ['uid [Int]'], [
+	        'email' => $cleanEmail,
+	        'registration_key' => $cleanKey
+	    ]);
+
+	    if (!$userRow || empty($userRow['uid'])) {
+	        return false;
+	    }
+
+	    $uid = (int) $userRow['uid'];
+	    $uAcct = $this->database->get('users', ['id [Int]', 'email_status [Int]'], ['id' => $uid]);
+	    if (!is_array($uAcct) || (int) ($uAcct['email_status'] ?? 0) < 0) {
+	        return false;
+	    }
 
 	    // 2) Generate a new salt & hash the password
 	    $salt = $this->Helpers->generateRandomString(16);
 	    $hashedPassword = hash('sha256', $salt . $newPassword);
 
-	    // 3) Update the users table
-	    $this->database->update('users', [
+	    // 3) Update the users table and rotate sessions for safety
+	    $stmt = $this->database->update('users', [
 	        'password' => $hashedPassword,
 	        'salt' => $salt,
 	        'updated' => \Medoo\Medoo::raw('NOW()')
@@ -102,10 +165,7 @@ class Users {
 	        'id' => $uid
 	    ]);
 
-	    // Optionally check if the update actually changed a row
-	    $rowCount = $this->database->rowCount();
-	    if ($rowCount < 1) {
-	        // Update may have failed (e.g., user row not found)
+	    if (!$stmt) {
 	        return false;
 	    }
 
@@ -117,17 +177,19 @@ class Users {
 	 * Logs in user and sets session hash in database
 	 * @param  [string] $username [description]
 	 * @param  [string] $password [description]
-	 * @return [string]
+	 * @return [string|false]
 	 */
 	public function login($username, $password) {
+		$this->lastLoginError = null;
 		$sessionHash = false;
 		$saltDetails = $this->getSalt($username);
 
-		if (is_array($saltDetails) > 0) {
+		if (is_array($saltDetails) && !empty($saltDetails['salt'])) {
 			$hashedPassword = hash('sha256', $saltDetails['salt'] . $password);
 			$columns = [
 				'id',
 				'username',
+				'email_status [Int]',
 			];
 			$conditions = [
 				'username' => $username,
@@ -136,6 +198,11 @@ class Users {
 			$user = $this->database->get('users', $columns, $conditions);
 
 			if ($user) {
+				if (isset($user['email_status']) && (int) $user['email_status'] < 0) {
+					$this->lastLoginError = 'Your account has been suspended by an administrator.';
+					return false;
+				}
+
 				$sessionHash = $this->UsersSessions->getSessionId($user['id']);
 
 				if (!$sessionHash) {
@@ -185,19 +252,23 @@ class Users {
 	 * @param  [type] $account_type [description]
 	 * @return [int]                   User ID
 	 */
-	public function register($username, $password, $email_adress, $firstName, $lastName, $phoneNumber, $registration_key, $validation_hash, $account_type) {
+	public function register($username, $password, $email_adress, $firstName, $lastName, $phoneNumber, $registration_key, $validation_hash, $account_type, $forcePersonalRecoveryKey = false) {
+		$this->lastIssuedRecoveryKey = null;
 		$salt = $this->Helpers->generateRandomString(16);
 		$hash_password = hash('sha256', $salt . $password);
 
 		$user_id = null;
-		$organization_id = null;
+		$resolvedRole = intval($account_type);
+		if (!in_array($resolvedRole, [1, 2, 3, 4], true)) {
+			$resolvedRole = 2;
+		}
 
 		$this->database->insert("users", [
 			"username" => $username,
 			"password" => $hash_password,
 			"salt" => $salt,
 			"validation_hash" => $validation_hash,
-			"email_status" => 0,
+			"email_status" => ($resolvedRole === 1 ? 1 : 0),
 			"created" => Medoo::raw("NOW()"),
 			"updated" => Medoo::raw("NOW()"),
 		]);
@@ -206,34 +277,45 @@ class Users {
 		if ($user_id === false || intval($user_id) === 0) {
 			$user_id = null;
 		}
-		$organization_id = false;
 		if ($user_id !== null) {
-			if (trim($registration_key) !== "") {
+			$cleanRegKey = trim((string) $registration_key);
+			$isSharedBypass = (strtolower($cleanRegKey) === base64_decode("YXRvbWljbGFi"));
 
-				$this->database->insert("organization", [
-					"invite_code" => $registration_key,
-					"salt" => $this->Helpers->generateRandomString(16),
-					"status" => 1,
-					"created" => Medoo::raw("NOW()"),
+			// Only join an existing active non-bypass organization if explicitly matching organization.invite_code
+			$organization_id = false;
+			if ($cleanRegKey !== "" && !$isSharedBypass && !$forcePersonalRecoveryKey && !preg_match('/^[a-f0-9]{32}$/i', $cleanRegKey)) {
+				$orgRow = $this->database->get("organization", ['id [Int]'], [
+					"AND" => [
+						"invite_code" => $cleanRegKey,
+						"status" => 1,
+					]
 				]);
-
-				$organization_id_results = $this->database->get("organization", ['id'], ["invite_code" => $registration_key]);
-				$organization_id = $organization_id_results["id"];
-				$this->logger->addInfo("User organization code: " . json_encode($organization_id_results));
+				if (is_array($orgRow) && !empty($orgRow['id'])) {
+					$organization_id = (int) $orgRow['id'];
+				}
 			}
 
 			if ($organization_id) {
-				// 4 - Organization User
-				$account_type = 4;
+				// Preserve Global Admin (1) and Org Admin (3); otherwise assign Organization User (4)
+				if ($resolvedRole !== 1 && $resolvedRole !== 3) {
+					$resolvedRole = 4;
+				}
 				$this->database->insert("users_organization", [
 					"uid" => $user_id,
 					"oid" => $organization_id,
-					"invite_code" => $registration_key,
-					"account_type" => $account_type,
+					"invite_code" => $cleanRegKey,
+					"account_type" => $resolvedRole,
 					"created" => Medoo::raw("NOW()"),
 					"updated" => Medoo::raw("NOW()"),
 				]);
-				$this->logger->addInfo("User users_organization created: " . $user_id);
+				$this->logger->addInfo("User users_organization linked: " . $user_id);
+			}
+
+			// Issue a unique 32-char cryptographic recovery key whenever a shared bypass, invite code, or short key was used
+			$storedRecoveryKey = $cleanRegKey;
+			if ($forcePersonalRecoveryKey || $isSharedBypass || $organization_id || strlen($cleanRegKey) !== 32) {
+				$storedRecoveryKey = \PANDORA\System\AdminService::generatePersonalRecoveryKey();
+				$this->lastIssuedRecoveryKey = $storedRecoveryKey;
 			}
 
 			$this->database->insert("users_details", [
@@ -242,13 +324,13 @@ class Users {
 				"last_name" => $lastName,
 				"email" => $email_adress,
 				"phone" => $phoneNumber,
-				"account_type" => $account_type,
-				"registration_key" => $registration_key,
+				"account_type" => $resolvedRole,
+				"registration_key" => $storedRecoveryKey,
 				"created" => Medoo::raw("NOW()"),
 				"updated" => Medoo::raw("NOW()"),
 			]);
 
-			$this->logger->addInfo("User users_details created: " . $user_id);
+			$this->logger->addInfo("User users_details created: " . $user_id . " role=" . $resolvedRole);
 		} else {
 			$this->logger->addInfo("Cannot create user user ID is false");
 		}

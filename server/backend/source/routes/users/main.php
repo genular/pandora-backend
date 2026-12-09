@@ -55,12 +55,50 @@ $app->post('/backend/user/update-profile', function (Request $request, Response 
     $post = $request->getParsedBody();
 
     // Call the new updateUserProfile method
-    $result = $Users->updateUserProfile($user_id, $post);
+    $result = $Users->updateUserProfile($user_id, is_array($post) ? $post : []);
 
-    $success = $result->rowCount() > 0;
+    $success = ($result !== false && is_object($result) && $result->rowCount() > 0);
     $message = $success ? "Profile updated successfully." : "No changes made or update failed.";
+    if ($success) {
+        $this->get('PANDORA\System\UserActivityLogger')->log(
+            (int) $user_id,
+            'api-backend',
+            'SUCCESS',
+            'Updated account profile settings',
+            'Account',
+            null,
+            'user.profile.updated'
+        );
+    }
 
     return $response->withJson(["success" => $success, "message" => $message]);
+});
+
+$app->post('/backend/user/rotate-recovery-key', function (Request $request, Response $response, array $args) {
+    $user_details = $request->getAttribute('user');
+    $user_id = is_array($user_details) ? (int) ($user_details['user_id'] ?? 0) : 0;
+    if ($user_id <= 0) {
+        return $response->withJson(["success" => false, "message" => "Authentication required."], 401);
+    }
+
+    /** @var \PANDORA\Users\Users $Users */
+    $Users = $this->get('PANDORA\Users\Users');
+    $newKey = $Users->rotatePersonalRecoveryKey($user_id);
+    $this->get('PANDORA\System\UserActivityLogger')->log(
+        $user_id,
+        'api-backend',
+        'SUCCESS',
+        'Generated new 32-character personal recovery key',
+        'Account Security',
+        null,
+        'user.recovery_key.rotated'
+    );
+
+    return $response->withJson([
+        "success" => true,
+        "recovery_key" => $newKey,
+        "message" => "New personal recovery key generated."
+    ]);
 });
 
 
@@ -100,10 +138,29 @@ $app->post('/backend/user/login', function (Request $request, Response $response
     // Update success flag if an auth token was received
     if ($authToken !== false) {
         $success = true;
+        $UsersSessions = $this->get('PANDORA\Users\UsersSessions');
+        $sessUser = $UsersSessions->getUserIdBySessionId($authToken);
+        $loggedUid = is_array($sessUser) ? (int) ($sessUser['uid'] ?? 0) : 0;
+        if ($loggedUid > 0) {
+            $safeUser = isset($username) ? trim((string) $username) : ('User #' . $loggedUid);
+            $this->get('PANDORA\System\UserActivityLogger')->log(
+                $loggedUid,
+                'api-backend',
+                'SUCCESS',
+                'Signed in to PANDORA workspace as "' . $safeUser . '"',
+                'Session',
+                null,
+                'user.login'
+            );
+        }
     }
 
     // Return a JSON response with the authentication status and token
-    return $response->withJson(["success" => $success, "auth_token" => $authToken]);
+    $loginPayload = ["success" => $success, "auth_token" => $authToken];
+    if (!$success && $Users->getLastLoginError()) {
+        $loginPayload["message"] = $Users->getLastLoginError();
+    }
+    return $response->withJson($loginPayload);
 });
 
 /**
@@ -140,6 +197,15 @@ $app->post('/backend/user/logout', function (Request $request, Response $respons
         // Assuming $Users->logout() returns a boolean indicating the success of the operation.
         if ($user_logout) {
             $success = true;
+            $this->get('PANDORA\System\UserActivityLogger')->log(
+                (int) $user_details['user_id'],
+                'api-backend',
+                'INFO',
+                'Signed out of PANDORA session',
+                'Session',
+                null,
+                'user.logout'
+            );
         }
     }
 
@@ -284,24 +350,45 @@ $app->post('/backend/user/register', function (Request $request, Response $respo
 	$post = $request->getParsedBody();
 	$user_id = null;
 	$validation_hash = null;
+	$issuedRecoveryKey = null;
+	$assignedAccountType = null;
+	/** @var \PANDORA\System\AdminService $AdminService */
+	$AdminService = $this->get('PANDORA\System\AdminService');
+
 	if (isset($post["user"])) {
 		if (isset($post["user"]['username']) && isset($post["user"]['password']) && isset($post["user"]['email'])) {
-			$username = $post["user"]['username'];
-			$email = $post["user"]['email'];
-			$password = $post["user"]['password'];
+			$username = trim((string) $post["user"]['username']);
+			$email = trim((string) $post["user"]['email']);
+			$password = (string) $post["user"]['password'];
 
-			$firstName = $post["user"]['firstName'];
-			$lastName = $post["user"]['lastName'];
-			$phoneNumber = $post["user"]['phoneNumber'];
-			$registration_key = $post["user"]['registration_key'];
+			$firstName = trim((string) ($post["user"]['firstName'] ?? ''));
+			$lastName = trim((string) ($post["user"]['lastName'] ?? ''));
+			$phoneNumber = trim((string) ($post["user"]['phoneNumber'] ?? ''));
+			$registration_key = trim((string) ($post["user"]['registration_key'] ?? ''));
 
-			$account_type = 2;
+			/** Evaluate registration policy, invite codes, and first-user Global Admin bootstrap **/
+			$codeEval = $AdminService->evaluateRegistrationCode($registration_key, (int) $totalUsersRegistered);
+			$codeAccepted = false;
+			if ($codeEval['valid'] === true) {
+				$codeAccepted = true;
+			} elseif ($codeEval['valid'] === null) {
+				$codeAccepted = (bool) $system->checkRegistrationKey($registration_key);
+				if (!$codeAccepted) {
+					$codeEval['reason'] = 'Invalid registration code.';
+				}
+			}
+
+			$account_type = (int) ($codeEval['assign_account_type'] ?? 2);
 			if ($totalUsersRegistered < 1) {
 				$account_type = 1;
 			}
 
 			/** Check is user-name or email is already registered **/
 			$userExsistCheck = false;
+			if (!$codeAccepted) {
+				$userExsistCheck = true;
+				array_push($message, $codeEval['reason'] !== '' ? $codeEval['reason'] : "Registration code is not valid");
+			}
 			$dbResults = $users->checkUserByUsername($username);
 
 			if ($dbResults) {
@@ -317,9 +404,14 @@ $app->post('/backend/user/register', function (Request $request, Response $respo
 			/** Is user already registered in database? **/
 			if ($userExsistCheck === false) {
 				$validation_hash = md5($username . $email . $firstName);
-				$this->get('Monolog\Logger')->info("PANDORA '/backend/user/register' registering user");
-				$user_id = $users->register($username, $password, $email, $firstName, $lastName, $phoneNumber, $registration_key, $validation_hash, $account_type);
-
+				$this->get('Monolog\Logger')->info("PANDORA '/backend/user/register' registering user role=" . $account_type);
+				$forceRecovery = in_array($codeEval['mode'] ?? '', ['bootstrap', 'invite', 'atomiclab'], true);
+				$user_id = $users->register($username, $password, $email, $firstName, $lastName, $phoneNumber, $registration_key, $validation_hash, $account_type, $forceRecovery);
+				if ($user_id !== null && !empty($codeEval['invite_id'])) {
+					$AdminService->consumeInviteCode((int) $codeEval['invite_id']);
+				}
+				$issuedRecoveryKey = $users->getLastIssuedRecoveryKey();
+				$assignedAccountType = $account_type;
 				$post["user"]["user_id"] = $user_id;
 			}
 		}
@@ -329,7 +421,12 @@ $app->post('/backend/user/register', function (Request $request, Response $respo
 		$success = false;
 	}
 
-	return $response->withJson(["success" => $success, "message" => $message]);
+	return $response->withJson([
+		"success" => $success,
+		"message" => $message,
+		"recovery_key" => $issuedRecoveryKey,
+		"account_type" => $assignedAccountType,
+	]);
 });
 
 /**

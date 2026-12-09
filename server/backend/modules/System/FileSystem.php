@@ -52,7 +52,7 @@ class FileSystem {
 		// 
 		$this->temp_dir = sys_get_temp_dir() . "/" . $this->Config->get('default.salt') . "/downloads";
 
-		$this->logger->addInfo("==> INFO: PANDORA\System\FileSystem constructed: " . $this->temp_dir);
+		$this->logger->addDebug("==> INFO: PANDORA\System\FileSystem constructed: " . $this->temp_dir);
 		// Create temporary directory if it doesn't exists
 		if (!file_exists($this->temp_dir)) {
 			$check = $this->Helpers->createDirectory($this->temp_dir);
@@ -72,7 +72,7 @@ class FileSystem {
 		if ($this->Config->get('settings')["is_docker"] === true ||
 			$this->Config->get('settings')["is_connected"] === false || $s3_configured === false) {
 
-			$this->logger->addInfo("==> INFO: PANDORA\System\FileSystem using local storage: " . $this->Config->get('default.storage.local.data_path'));
+			$this->logger->addDebug("==> INFO: PANDORA\System\FileSystem using local storage");
 
 			$this->storage_type = "local";
 			$adapter = new Local(
@@ -93,7 +93,7 @@ class FileSystem {
 			// Otherwise use remote s3 storage
 		} else if ($this->Config->get('settings')["is_connected"] === true && $s3_configured === true) {
 
-			$this->logger->addInfo("==> INFO: PANDORA\System\FileSystem using S3 remote storage");
+			$this->logger->addDebug("==> INFO: PANDORA\System\FileSystem using S3 remote storage");
 
 			$this->client = new S3Client([
 				'credentials' => [

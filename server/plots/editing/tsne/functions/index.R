@@ -91,8 +91,41 @@ calculate_tsne <- function(dataset, settings, fileHeader, removeGroups = TRUE){
     message(paste("==> Using CPU cores:", cpu_cores))
     
     info.norm <- dataset
-    # Remap column names
-    names(info.norm) <- plyr::mapvalues(names(info.norm), from = fileHeader$remapped, to = fileHeader$original, warn_missing = FALSE)
+    # Remap column names in canonical fileHeader$position order
+    info_cols <- names(info.norm)
+    if (!is.null(fileHeader) && is.data.frame(fileHeader) &&
+        all(c("remapped", "original") %in% names(fileHeader)) && nrow(fileHeader) > 0L) {
+        fh <- fileHeader
+        if ("position" %in% names(fh)) {
+            pos_key <- suppressWarnings(as.numeric(fh$position))
+            pos_key[is.na(pos_key)] <- Inf
+            fh <- fh[order(pos_key, seq_len(nrow(fh))), , drop = FALSE]
+        }
+        fh_rem <- as.character(fh$remapped)
+        keep_fh <- !is.na(fh_rem) & nzchar(fh_rem) & !duplicated(fh_rem)
+        fh <- fh[keep_fh, , drop = FALSE]
+        fh_rem <- as.character(fh$remapped)
+        fh_orig <- as.character(fh$original)
+        bad_orig <- is.na(fh_orig) | !nzchar(trimws(fh_orig))
+        if (any(bad_orig)) {
+            fh_orig[bad_orig] <- fh_rem[bad_orig]
+        }
+        extra_cols <- setdiff(info_cols, fh_rem)
+        canon_cols <- c(fh_rem, extra_cols)
+        canon_orig <- c(fh_orig, extra_cols)
+    } else {
+        canon_cols <- info_cols
+        canon_orig <- info_cols
+    }
+    bad_canon <- is.na(canon_orig) | !nzchar(trimws(canon_orig))
+    if (any(bad_canon)) {
+        canon_orig[bad_canon] <- canon_cols[bad_canon]
+    }
+    if (anyDuplicated(canon_orig)) {
+        canon_orig <- make.unique(canon_orig, sep = "_")
+    }
+    orig_by_remapped <- stats::setNames(canon_orig, canon_cols)
+    names(info.norm) <- unname(orig_by_remapped[info_cols])
 
     if(!is.null(settings$groupingVariables) && isTRUE(removeGroups)){
         print(paste0("====> Removing grouping variables: ", paste(settings$groupingVariables, collapse = ", ")))
@@ -138,8 +171,8 @@ calculate_tsne <- function(dataset, settings, fileHeader, removeGroups = TRUE){
         stop("Not enough data to perform t-SNE (minimum 4 samples required).")
     }
 
-    # Only skip scaling inside PCA/Rtsne when user actually scaled/range-normalized columns
-    pca.scale <- !(is.character(settings$preProcessDataset) && any(c("scale", "range") %in% settings$preProcessDataset))
+    # Only skip scaling inside PCA/Rtsne when user actually scaled, range-normalized, or pareto-scaled columns
+    pca.scale <- !(is.character(settings$preProcessDataset) && any(c("scale", "range", "pareto") %in% settings$preProcessDataset))
 
     # Perform PCA to determine initial_dims
     pca_result <- stats::prcomp(tsne_data, center = TRUE, scale. = pca.scale)
@@ -275,10 +308,21 @@ calculate_tsne <- function(dataset, settings, fileHeader, removeGroups = TRUE){
         info.norm <- info.norm %>% mutate(tsne1 = tsne.norm$Y[, 1], tsne2 = tsne.norm$Y[, 2])
     }
 
+    high_dim_matrix <- if (!is.null(pca_result) && !is.null(pca_result$x) && ncol(pca_result$x) >= 1L) {
+        as.matrix(pca_result$x[, seq_len(min(ncol(pca_result$x), max(2L, initial_dims))), drop = FALSE])
+    } else {
+        as.matrix(tsne_data)
+    }
+
     return(list(
         info.norm = info.norm,
         tsne.norm = tsne.norm, 
         tsne_columns = header_mapped$original, 
+        feature_cols = colnames(tsne_data),
+        feature_cols_orig = unname(orig_by_remapped[colnames(tsne_data)]),
+        orig_by_remapped = orig_by_remapped,
+        high_dim_matrix = high_dim_matrix,
+        pca_scale = pca.scale,
         initial_dims = initial_dims, 
         perplexity = perplexity, 
         exaggeration_factor = exaggeration_factor,
@@ -291,7 +335,7 @@ calculate_tsne <- function(dataset, settings, fileHeader, removeGroups = TRUE){
 plot_tsne <- function(info.norm, groupingVariable = NULL, settings, tmp_hash){ 
     theme_set(safe_ggplot_theme(settings$theme))
     
-    if (!is.null(groupingVariable)) {
+    if (!is.null(groupingVariable) && length(groupingVariable) == 1L && groupingVariable %in% names(info.norm)) {
         info.norm[[groupingVariable]] <- as.factor(info.norm[[groupingVariable]])
         num_groups <- length(unique(info.norm[[groupingVariable]]))
         
@@ -317,7 +361,7 @@ plot_tsne <- function(info.norm, groupingVariable = NULL, settings, tmp_hash){
             plot.margin = margin(12, 18, 12, 12, "pt")
         )
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
@@ -356,7 +400,7 @@ plot_tsne_color_by <- function(info.norm, groupingVariable = NULL, colorVariable
         labs(x = "t-SNE dimension 1", y = "t-SNE dimension 2") +
         theme(text = element_text(size = settings$fontSize), legend.position = settings$legendPosition)
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
@@ -542,9 +586,9 @@ cluster_tsne_hierarchical <- function(info.norm, tsne.norm, settings) {
     tsne_data <- as.matrix(tsne.norm$Y)
     n_obs <- nrow(tsne_data)
 
-    # Calculate minPts and eps dynamically (clamped so k = minPts - 1 < n_obs)
-    minPts_baseline <- ncol(tsne_data) * 2L
-    minPts <- max(2L, min(as.integer(round(settings$minPtsAdjustmentFactor * minPts_baseline)), n_obs))
+    # Calculate minPts and eps dynamically (clamped strictly so k = minPts - 1 < n_obs)
+    minPts_baseline <- if (ncol(tsne_data) > 4L) min(10L, max(4L, floor(n_obs / 5L))) else ncol(tsne_data) * 2L
+    minPts <- max(2L, min(as.integer(round(settings$minPtsAdjustmentFactor * minPts_baseline)), max(2L, n_obs - 1L)))
     k_dist <- dbscan::kNNdist(tsne_data, k = minPts - 1L)
     eps_quantile <- settings$epsQuantile
     eps <- stats::quantile(k_dist, eps_quantile)
@@ -557,7 +601,7 @@ cluster_tsne_hierarchical <- function(info.norm, tsne.norm, settings) {
     non_noise_indices <- which(cluster_vec != "100")
     noise_indices <- which(cluster_vec == "100")
 
-    exclude_outliers <- isTRUE(settings$excludeOutliers)
+    exclude_outliers <- isTRUE(settings$excludeOutliers) && length(non_noise_indices) >= 2L
     data_for_clustering <- if (exclude_outliers) tsne_data[non_noise_indices, , drop = FALSE] else tsne_data
     indices_for_clustering <- if (exclude_outliers) non_noise_indices else seq_len(n_obs)
 
@@ -622,9 +666,9 @@ cluster_tsne_mclust <- function(info.norm, tsne.norm, settings) {
     tsne_data <- as.matrix(tsne.norm$Y)
     n_obs <- nrow(tsne_data)
 
-    # Calculate minPts and eps dynamically (clamped so k = minPts - 1 < n_obs)
-    minPts_baseline <- ncol(tsne_data) * 2L
-    minPts <- max(2L, min(as.integer(round(settings$minPtsAdjustmentFactor * minPts_baseline)), n_obs))
+    # Calculate minPts and eps dynamically (clamped strictly so k = minPts - 1 < n_obs)
+    minPts_baseline <- if (ncol(tsne_data) > 4L) min(10L, max(4L, floor(n_obs / 5L))) else ncol(tsne_data) * 2L
+    minPts <- max(2L, min(as.integer(round(settings$minPtsAdjustmentFactor * minPts_baseline)), max(2L, n_obs - 1L)))
     k_dist <- dbscan::kNNdist(tsne_data, k = minPts - 1L)
     eps_quantile <- settings$epsQuantile
     eps <- stats::quantile(k_dist, eps_quantile)
@@ -636,7 +680,7 @@ cluster_tsne_mclust <- function(info.norm, tsne.norm, settings) {
     non_noise_indices <- which(cluster_vec != "100")
     noise_indices <- which(cluster_vec == "100")
 
-    exclude_outliers <- isTRUE(settings$excludeOutliers)
+    exclude_outliers <- isTRUE(settings$excludeOutliers) && length(non_noise_indices) >= 2L
     data_for_clustering <- if (exclude_outliers) tsne_data[non_noise_indices, , drop = FALSE] else tsne_data
     indices_for_clustering <- if (exclude_outliers) non_noise_indices else seq_len(n_obs)
 
@@ -649,18 +693,19 @@ cluster_tsne_mclust <- function(info.norm, tsne.norm, settings) {
     if (length(indices_for_clustering) >= 2L) {
         # mclust::Mclust() looks up mclustBIC on the search path internally
         suppressPackageStartupMessages(require("mclust", quietly = TRUE, character.only = TRUE))
+        data_mc <- if (ncol(data_for_clustering) > 15L) data_for_clustering[, seq_len(15L), drop = FALSE] else data_for_clustering
         g_target <- max(1L, min(as.integer(settings$clustGroups), length(indices_for_clustering)))
         mc.norm <- tryCatch({
-            bic_obj <- mclust::mclustBIC(data_for_clustering, G = g_target, verbose = FALSE)
-            mclust::Mclust(data_for_clustering, x = bic_obj, verbose = FALSE)
+            bic_obj <- mclust::mclustBIC(data_mc, G = g_target, verbose = FALSE)
+            mclust::Mclust(data_mc, x = bic_obj, verbose = FALSE)
         }, error = function(e) {
             warning(paste0("Mclust failed with G = ", g_target, ": ", conditionMessage(e)))
             NULL
         })
         if (is.null(mc.norm) || is.null(mc.norm$classification)) {
             mc.norm <- tryCatch({
-                bic_fallback <- mclust::mclustBIC(data_for_clustering, G = seq_len(g_target), verbose = FALSE)
-                mclust::Mclust(data_for_clustering, x = bic_fallback, verbose = FALSE)
+                bic_fallback <- mclust::mclustBIC(data_mc, G = seq_len(g_target), verbose = FALSE)
+                mclust::Mclust(data_mc, x = bic_fallback, verbose = FALSE)
             }, error = function(e) NULL)
         }
 
@@ -715,9 +760,9 @@ cluster_tsne_density <- function(info.norm, tsne.norm, settings){
     tsne_data <- as.matrix(tsne.norm$Y)
     n_obs <- nrow(tsne_data)
 
-    # Calculate minPts and eps dynamically (clamped so k = minPts - 1 < n_obs)
-    minPts_baseline <- ncol(tsne_data) * 2L
-    minPts <- max(2L, min(as.integer(round(settings$minPtsAdjustmentFactor * minPts_baseline)), n_obs))
+    # Calculate minPts and eps dynamically (clamped strictly so k = minPts - 1 < n_obs)
+    minPts_baseline <- if (ncol(tsne_data) > 4L) min(10L, max(4L, floor(n_obs / 5L))) else ncol(tsne_data) * 2L
+    minPts <- max(2L, min(as.integer(round(settings$minPtsAdjustmentFactor * minPts_baseline)), max(2L, n_obs - 1L)))
     k_dist <- dbscan::kNNdist(tsne_data, k = minPts - 1L)
 
     eps_quantile <- settings$epsQuantile
@@ -788,7 +833,7 @@ plot_clustered_tsne <- function(info.norm, cluster_data, settings, tmp_hash){
                            fontface = "bold",
                            show.legend = FALSE)
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
@@ -798,22 +843,72 @@ plot_clustered_tsne <- function(info.norm, cluster_data, settings, tmp_hash){
 }
 
 
-resolve_tsne_grouping_names <- function(grouping_vars, fileHeader = NULL) {
+resolve_tsne_grouping_names <- function(grouping_vars, fileHeader = NULL, orig_by_remapped = NULL, data_names = NULL, protected_cols = NULL) {
     if (is.null(grouping_vars) || length(grouping_vars) == 0L) {
         return(character(0))
     }
     gv <- as.character(grouping_vars)
-    if (!is.null(fileHeader) && is.data.frame(fileHeader) && all(c("remapped", "original") %in% names(fileHeader))) {
-        mapped_orig <- fileHeader$original[fileHeader$remapped %in% gv]
-        gv <- unique(c(gv, as.character(mapped_orig)))
+    gv <- gv[!is.na(gv) & nzchar(gv)]
+    if (length(gv) == 0L) {
+        return(character(0))
     }
-    gv
+
+    canon_map <- stats::setNames(character(0), character(0))
+    if (!is.null(orig_by_remapped) && length(orig_by_remapped) > 0L && !is.null(names(orig_by_remapped))) {
+        canon_map <- stats::setNames(as.character(unname(orig_by_remapped)), as.character(names(orig_by_remapped)))
+    } else if (!is.null(fileHeader) && is.data.frame(fileHeader) && all(c("remapped", "original") %in% names(fileHeader)) && nrow(fileHeader) > 0L) {
+        fh <- fileHeader
+        if ("position" %in% names(fh)) {
+            pos_num <- suppressWarnings(as.numeric(fh$position))
+            if (any(is.finite(pos_num))) {
+                pos_num[!is.finite(pos_num)] <- Inf
+                fh <- fh[order(pos_num, seq_len(nrow(fh))), , drop = FALSE]
+            }
+        }
+        rem_vec <- as.character(fh$remapped)
+        keep_idx <- !is.na(rem_vec) & nzchar(rem_vec) & !duplicated(rem_vec)
+        fh <- fh[keep_idx, , drop = FALSE]
+        rem_vec <- as.character(fh$remapped)
+        orig_vec <- as.character(fh$original)
+        empty_orig <- is.na(orig_vec) | !nzchar(trimws(orig_vec))
+        if (any(empty_orig)) {
+            orig_vec[empty_orig] <- rem_vec[empty_orig]
+        }
+        if (anyDuplicated(orig_vec)) {
+            orig_vec <- make.unique(orig_vec, sep = "_")
+        }
+        canon_map <- stats::setNames(orig_vec, rem_vec)
+    }
+
+    prot_raw <- if (!is.null(protected_cols) && length(protected_cols) > 0L) as.character(protected_cols) else character(0)
+    prot_canon <- if (length(prot_raw) > 0L) {
+        vapply(prot_raw, function(p) {
+            if (p %in% names(canon_map)) unname(canon_map[p]) else p
+        }, character(1))
+    } else {
+        character(0)
+    }
+
+    out <- character(0)
+    for (gv_i in gv) {
+        if (gv_i %in% names(canon_map)) {
+            mapped_i <- unname(canon_map[gv_i])
+            if (!is.null(data_names) && !(mapped_i %in% data_names) && (gv_i %in% data_names) && !(gv_i %in% prot_raw)) {
+                out <- c(out, gv_i)
+            } else {
+                out <- c(out, mapped_i)
+            }
+        } else if (!(gv_i %in% prot_canon)) {
+            out <- c(out, gv_i)
+        }
+    }
+    unique(out)
 }
 
 plot_cluster_features_means <- function(data, settings, tmp_hash, fileHeader = NULL){
     theme_set(safe_ggplot_theme(settings$theme))
 
-    excl_groups <- resolve_tsne_grouping_names(settings$groupingVariables, fileHeader)
+    excl_groups <- resolve_tsne_grouping_names(settings$groupingVariables, fileHeader, data_names = names(data), protected_cols = settings$selectedColumns)
     if(length(excl_groups) > 0L){
         data <- data %>% select(-any_of(excl_groups))
     }
@@ -864,7 +959,7 @@ plot_cluster_features_means <- function(data, settings, tmp_hash, fileHeader = N
         plotData <- plotData + guides(fill = guide_legend(ncol = 4, byrow = TRUE))
     }
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     suppressWarnings(print(plotData))
@@ -876,7 +971,7 @@ plot_cluster_features_means <- function(data, settings, tmp_hash, fileHeader = N
 plot_cluster_features_means_separated <- function(data, settings, tmp_hash, fileHeader = NULL){
     theme_set(safe_ggplot_theme(settings$theme))
 
-    excl_groups <- resolve_tsne_grouping_names(settings$groupingVariables, fileHeader)
+    excl_groups <- resolve_tsne_grouping_names(settings$groupingVariables, fileHeader, data_names = names(data), protected_cols = settings$selectedColumns)
     if(length(excl_groups) > 0L){
         data <- data %>% select(-any_of(excl_groups))
     }
@@ -942,7 +1037,7 @@ plot_cluster_features_means_separated <- function(data, settings, tmp_hash, file
         plotData <- plotData + guides(fill = guide_legend(ncol = 4, byrow = TRUE))
     }
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     suppressWarnings(print(plotData))
@@ -963,14 +1058,11 @@ cluster_heatmap <-function(cluster_data, settings, tmp_hash, fileHeader = NULL){
         return(FALSE)
     }
 
-    excl_groups <- resolve_tsne_grouping_names(settings$groupingVariables, fileHeader)
+    excl_groups <- resolve_tsne_grouping_names(settings$groupingVariables, fileHeader, data_names = names(cluster_data), protected_cols = settings$selectedColumns)
     sort_col <- if (!is.null(settings$datasetAnalysisSortColumn) && nzchar(as.character(settings$datasetAnalysisSortColumn)[1])) {
         sc <- as.character(settings$datasetAnalysisSortColumn)[1]
-        if (!(sc %in% names(cluster_data)) && !is.null(fileHeader) && is.data.frame(fileHeader) && all(c("remapped", "original") %in% names(fileHeader))) {
-            idx_sc <- match(sc, as.character(fileHeader$remapped))
-            if (!is.na(idx_sc)) sc <- as.character(fileHeader$original[idx_sc])
-        }
-        sc
+        canon_sc <- resolve_tsne_grouping_names(sc, fileHeader = fileHeader, data_names = names(cluster_data))
+        if (length(canon_sc) > 0L) canon_sc[1L] else sc
     } else {
         "pandora_cluster"
     }
@@ -1116,7 +1208,7 @@ cluster_heatmap <-function(cluster_data, settings, tmp_hash, fileHeader = NULL){
     }
 
     if (isTRUE(clustering_out_status)) {
-        tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+        tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
         svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
         on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
         grid::grid.newpage()
@@ -1132,17 +1224,16 @@ cluster_heatmap <-function(cluster_data, settings, tmp_hash, fileHeader = NULL){
 
 
 remove_outliers <- function(dataset, settings) {
-    if(settings$datasetAnalysisRemoveOutliersDownstream == TRUE) {
-        print("===> INFO: Trying to remove outliers from dataset")
+    if (exists("remove_outliers_safe", mode = "function")) {
+        return(remove_outliers_safe(dataset, settings))
+    }
+    if(isTRUE(settings$datasetAnalysisRemoveOutliersDownstream)) {
         if("pandora_cluster" %in% names(dataset)) {
-            if(100 %in% dataset$pandora_cluster) {
-                dataset <- dataset[dataset$pandora_cluster != 100, ]
-                print("===> INFO: Rows with pandora_cluster == 100 have been removed.")
-            } else {
-                print("===> INFO: Cluster 100 does not exist in pandora_cluster.")
+            cl_chr <- as.character(dataset$pandora_cluster)
+            non_out <- !is.na(cl_chr) & cl_chr != "100"
+            if(any(cl_chr == "100", na.rm = TRUE) && sum(non_out) >= 2L) {
+                dataset <- dataset[non_out, , drop = FALSE]
             }
-        } else {
-            print("===> INFO: No outliers detected")
         }
     }
     return(dataset)
@@ -1448,6 +1539,11 @@ auto_simon_ml <- function(dataset_ml, settings, manage_cluster = TRUE) {
     if (any(c("scale", "pca", "ica") %in% pp_methods) && !any(c("zv", "nzv") %in% pp_methods)) {
         pp_methods <- c("zv", pp_methods)
     }
+    pp_split <- if (exists("splitPreProcessMethods", mode = "function")) {
+        splitPreProcessMethods(pp_methods)
+    } else {
+        list(all = pp_methods, assay_all = character(0), caret_all = pp_methods)
+    }
 
     message(paste0("===> INFO: Dataset columns for training: ", paste(colnames(trainData), collapse = ", ")))
     
@@ -1502,16 +1598,43 @@ auto_simon_ml <- function(dataset_ml, settings, manage_cluster = TRUE) {
                     else
                         caret::multiClassSummary
                 )
-                
-                trained_model <- caret::train(
-                    train_formula,
-                    data = trainData,
-                    method = model_name,
-                    trControl = train_control,
-                    metric = train_metric,
-                    preProcess = pp_methods,
-                    na.action = stats::na.pass
-                )
+
+                use_wrapped <- length(pp_split$assay_all) > 0L && exists("pandoraCaretWrap", mode = "function")
+                if (use_wrapped) {
+                    orig_info <- tryCatch(caret::getModelInfo(model_name, regex = FALSE)[[1L]], error = function(e) NULL)
+                    if (!is.null(orig_info)) {
+                        wrapped_spec <- pandoraCaretWrap(orig_info, pp_split)
+                        trained_model <- caret::train(
+                            train_formula,
+                            data = trainData,
+                            method = wrapped_spec,
+                            trControl = train_control,
+                            metric = train_metric,
+                            preProcess = NULL,
+                            na.action = stats::na.pass
+                        )
+                    } else {
+                        trained_model <- caret::train(
+                            train_formula,
+                            data = trainData,
+                            method = model_name,
+                            trControl = train_control,
+                            metric = train_metric,
+                            preProcess = pp_split$caret_all,
+                            na.action = stats::na.pass
+                        )
+                    }
+                } else {
+                    trained_model <- caret::train(
+                        train_formula,
+                        data = trainData,
+                        method = model_name,
+                        trControl = train_control,
+                        metric = train_metric,
+                        preProcess = pp_split$caret_all,
+                        na.action = stats::na.pass
+                    )
+                }
                 
                 predictions <- predict(trained_model, newdata = testData, na.action = stats::na.pass)
                 predictions <- factor(as.character(predictions), levels = train_levels)

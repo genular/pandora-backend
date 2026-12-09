@@ -4,8 +4,6 @@
 #' @param file_path_to Full path to local file location. (Where to save it)
 #' @return string
 downloadFile <- function(file_path_from, file_path_to){
-    cat(paste0("===> INFO: file download start: ",file_path_from," - ",file_path_to," \r\n"))
-    
     file_path_from_basedir <- dirname(file_path_to)
     create_directory(file_path_from_basedir)
 
@@ -22,7 +20,6 @@ downloadFile <- function(file_path_from, file_path_to){
 checkFileExists <- function(file_path){
     file_path <- file.path(pandoraConfig$storage$local$data_path, file_path)
 
-    cat(paste0("===> INFO: checkFileExists: ",file_path," \r\n"))
     exists <- FALSE
     if(file.exists(file_path)){
         exists <- TRUE
@@ -41,8 +38,6 @@ uploadFile <- function(user_id, file_from, upload_directory, retry_count = 0){
 
     filename <- basename(file_from)
     file_to = paste0("users/",user_id , "/" , upload_directory , "/" , filename)
-
-    cat(paste0("===> INFO: upload file start: ",file_from," - ",file.path(pandoraConfig$storage$local$data_path, file_to)," \r\n"))
 
     exists <- checkFileExists(file_to)
     if(exists == TRUE){

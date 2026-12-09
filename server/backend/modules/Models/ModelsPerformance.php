@@ -27,7 +27,7 @@ class ModelsPerformance {
 		$this->logger = $logger;
 		$this->Helpers = $Helpers;
 		// Log anything.
-		$this->logger->addInfo("==> INFO: PANDORA\Models\ModelsPerformance constructed");
+		$this->logger->addDebug("==> INFO: PANDORA\Models\ModelsPerformance constructed");
 	}
 
 	/**
@@ -99,7 +99,7 @@ class ModelsPerformance {
 
 		// When picking the best metric across models ("MAX"), invert to MIN() for lower-is-better loss metrics
 		if ($aggUpper === "MAX") {
-			$aggExpr = "CASE WHEN models_performance_variables.value IN ('TrainlogLoss', 'PredictLogLoss', 'RMSE', 'TrainRMSE', 'MAE', 'TrainMAE') "
+			$aggExpr = "CASE WHEN models_performance_variables.value IN ('TrainlogLoss', 'PredictLogLoss', 'RMSE', 'TrainRMSE', 'MAE', 'TrainMAE', 'LogRankPValue') "
 				. "THEN MIN(ROUND(models_performance.prefValue, 4)) "
 				. "ELSE MAX(ROUND(models_performance.prefValue, 4)) END";
 		} elseif ($aggUpper === "AVG") {

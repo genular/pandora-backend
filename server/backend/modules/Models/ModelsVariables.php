@@ -27,7 +27,7 @@ class ModelsVariables {
 		$this->logger = $logger;
 		$this->Helpers = $Helpers;
 		// Log anything.
-		$this->logger->addInfo("==> INFO: PANDORA\Models\ModelsVariables constructed");
+		$this->logger->addDebug("==> INFO: PANDORA\Models\ModelsVariables constructed");
 	}
 
 	/**

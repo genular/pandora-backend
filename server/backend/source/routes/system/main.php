@@ -174,68 +174,126 @@ $app->get('/reset/{secret:.*}', function (Request $request, Response $response, 
  * @return \Psr\Http\Message\ResponseInterface Returns a JSON response containing the filtered log segments.
  */
 $app->get('/backend/system/get-log', function ($request, $response, $args) {
-    $logFilePath = '/var/log/pandora-cron.log';
-    $queryParams = $request->getQueryParams(); // Extract query parameters
+    $user_details = $request->getAttribute('user');
+    $user_id = is_array($user_details) ? (int) ($user_details['user_id'] ?? 0) : 0;
+    if ($user_id <= 0) {
+        return $response->withJson(['success' => false, 'message' => 'Authentication required.'], 401);
+    }
 
-    $queueID = $queryParams['queueID'] ?? null;
-    $resampleID = $queryParams['resampleID'] ?? null;
+    $UsersDetails = $this->get('PANDORA\Users\UsersDetails');
+    $uDet = $UsersDetails->getUsersDetailsByUserId($user_id);
+    $isGlobalAdmin = is_array($uDet) && (
+        in_array(1, $uDet['account_roles'] ?? [], true) ||
+        (int) ($uDet['account_type'] ?? 0) === 1
+    );
 
-    if (file_exists($logFilePath) && is_readable($logFilePath)) {
-        $file = new SplFileObject($logFilePath, 'r');
-        $file->seek(PHP_INT_MAX);
-        $lastLine = $file->key();
-        $cronTasks = [];
-        $currentTaskLogs = [];
+    $queryParams = $request->getQueryParams();
+    $queueID = (isset($queryParams['queueID']) && $queryParams['queueID'] !== '') ? (int) $queryParams['queueID'] : null;
+    $resampleID = (isset($queryParams['resampleID']) && $queryParams['resampleID'] !== '') ? (int) $queryParams['resampleID'] : null;
 
-        while ($lastLine >= 0) {
-            $file->seek($lastLine);
-            $line = $file->current();
-            $lastLine--;
-
-            if (strpos($line, "======> INFO: Initializing CRON. Working directory") !== false) {
-                // Prepend the current task logs to the cronTasks array and reset currentTaskLogs
-                if (!empty($currentTaskLogs)) {
-                    array_unshift($cronTasks, array_reverse($currentTaskLogs));
-                    $currentTaskLogs = [];
-                }
-            }
-
-            $currentTaskLogs[] = $line;
+    $database = $this->get('Medoo\Medoo');
+    if (($queueID === null || $queueID <= 0) && $resampleID !== null && $resampleID > 0) {
+        $rRow = $database->get('dataset_resamples', ['id', 'dqid'], ['id' => $resampleID]);
+        if (is_array($rRow) && !empty($rRow['dqid'])) {
+            $queueID = (int) $rRow['dqid'];
         }
+    }
 
-        // Add the last task logs if any
-        if (!empty($currentTaskLogs)) {
-            array_unshift($cronTasks, array_reverse($currentTaskLogs));
+    $ownerUid = $user_id;
+    if (!$isGlobalAdmin) {
+        if ($queueID === null || $queueID <= 0) {
+            return $response->withJson([
+                'success' => false,
+                'message' => 'A valid queueID or resampleID is required.'
+            ], 403);
         }
-
-        // If queueID or resampleID is set, filter the cronTasks array
-        if ($queueID !== null || $resampleID !== null) {
-            $cronTasks = array_filter($cronTasks, function($taskLogs) use ($queueID, $resampleID) {
-                foreach ($taskLogs as $logLine) {
-                    if (($queueID !== null && strpos($logLine, "queueID: $queueID") !== false) ||
-                        ($resampleID !== null && strpos($logLine, "resampleID: $resampleID") !== false)) {
-                        return true;
-                    }
-                }
-                return false;
-            });
+        $DatasetQueue = $this->get('PANDORA\Dataset\DatasetQueue');
+        $ownedQueue = $DatasetQueue->isOwner($user_id, $queueID);
+        if (!is_array($ownedQueue) || empty($ownedQueue['id'])) {
+            return $response->withJson([
+                'success' => false,
+                'message' => 'Access denied for the requested queue log.'
+            ], 403);
         }
+    } elseif ($queueID !== null && $queueID > 0) {
+        $qRow = $database->get('dataset_queue', ['id', 'uid'], ['id' => $queueID]);
+        if (is_array($qRow) && !empty($qRow['uid'])) {
+            $ownerUid = (int) $qRow['uid'];
+        }
+    }
 
-        // Flatten the filtered cronTasks array to a string
-        $filteredLogs = array_reduce($cronTasks, function($carry, $taskLogs) {
-            return $carry .= implode("\n", $taskLogs) . "\n";
-        }, '');
-
+    /** @var \PANDORA\System\UserActivityLogger $UserActivityLogger */
+    $UserActivityLogger = $this->get('PANDORA\System\UserActivityLogger');
+    $structuredLog = $UserActivityLogger->readQueueLogsForUser($ownerUid, $queueID, $resampleID);
+    if ($structuredLog !== '') {
         return $response->withJson([
             'success' => true,
-            'log' => $filteredLogs
+            'log' => $structuredLog
         ]);
-    } else {
-        return $response->withJson([
-            'success' => false,
-            'message' => 'Log file not found or not readable.'
-        ], 404);
     }
+
+    // Sanitized fallback for legacy pre-JSONL queue runs stored in /var/log/pandora-cron.log
+    $logFilePath = '/var/log/pandora-cron.log';
+    if (!file_exists($logFilePath) || !is_readable($logFilePath)) {
+        return $response->withJson([
+            'success' => true,
+            'log' => ''
+        ]);
+    }
+
+    $file = new SplFileObject($logFilePath, 'r');
+    $file->seek(PHP_INT_MAX);
+    $lastLine = $file->key();
+    $cronTasks = [];
+    $currentTaskLogs = [];
+
+    while ($lastLine >= 0) {
+        $file->seek($lastLine);
+        $line = (string) $file->current();
+        $lastLine--;
+
+        if (
+            strpos($line, "======> INFO: Initializing CRON. Working directory") !== false ||
+            strpos($line, "======> SIMON CRON: Processing queueID:") !== false
+        ) {
+            if (!empty($currentTaskLogs)) {
+                array_unshift($cronTasks, array_reverse($currentTaskLogs));
+                $currentTaskLogs = [];
+            }
+        }
+
+        $trimmed = trim($line);
+        if ($trimmed !== '') {
+            $currentTaskLogs[] = $UserActivityLogger->sanitizeText($trimmed);
+        }
+    }
+
+    if (!empty($currentTaskLogs)) {
+        array_unshift($cronTasks, array_reverse($currentTaskLogs));
+    }
+
+    if ($queueID !== null || $resampleID !== null) {
+        $cronTasks = array_filter($cronTasks, function ($taskLogs) use ($queueID, $resampleID) {
+            foreach ($taskLogs as $logLine) {
+                if (
+                    ($queueID !== null && (strpos($logLine, "queueID: $queueID") !== false || strpos($logLine, "Queue #$queueID") !== false)) ||
+                    ($resampleID !== null && (strpos($logLine, "resampleID: $resampleID") !== false || strpos($logLine, "Split #$resampleID") !== false))
+                ) {
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
+
+    $filteredLogs = array_reduce($cronTasks, function ($carry, $taskLogs) {
+        return $carry . implode("\n", $taskLogs) . "\n";
+    }, '');
+
+    return $response->withJson([
+        'success' => true,
+        'log' => trim($filteredLogs)
+    ]);
 });
 
 
@@ -309,17 +367,22 @@ $app->get('/backend/system/check-registration', function (Request $request, Resp
 
     // Get user details from the request attribute
     $user_details = $request->getAttribute('user');
-    $user_id = $user_details['user_id'];
+    $user_id = (int) $user_details['user_id'];
 
     // Fetch user details using the Users service
     $Users = $this->get('PANDORA\Users\Users');
     $user_details = $Users->getUsersByUserId($user_id);
 
-    $registration_key = $user_details['registration_key'];
+    $registration_key = isset($user_details['registration_key']) ? (string) $user_details['registration_key'] : '';
+    $account_type = isset($user_details['account_type']) ? (int) $user_details['account_type'] : 2;
 
-    if(strtolower($registration_key) === base64_decode("YXRvbWljbGFi")){
+    if (
+        $account_type === 1 ||
+        \PANDORA\System\AdminService::isPersonalRecoveryKey($registration_key) ||
+        strtolower($registration_key) === base64_decode("YXRvbWljbGFi")
+    ) {
         $success = true;
-    }else{
+    } else {
         // Check if the registration key is a valid MD5 string
         if (!preg_match('/^[a-f0-9]{32}$/', $registration_key)) {
             $success = false;
@@ -342,7 +405,10 @@ $app->get('/backend/system/check-registration', function (Request $request, Resp
 $app->get('/backend/system/check-updates', function (Request $request, Response $response, array $args) {
     // Define base paths relative to __DIR__
     $baseBackendPath = realpath(__DIR__ . '/../../../../../');
-    $baseFrontendPath = realpath(__DIR__ . '/../../../../../../pandora');
+    $baseFrontendPath = realpath(__DIR__ . '/../../../../../../pandora-frontend');
+    if (!$baseFrontendPath) {
+        $baseFrontendPath = realpath(__DIR__ . '/../../../../../../pandora');
+    }
 
     // Ensure paths are valid
     if (!$baseBackendPath || !$baseFrontendPath) {
@@ -416,6 +482,17 @@ $app->get('/backend/system/check-updates', function (Request $request, Response 
 
 
 $app->get('/backend/system/update', function (Request $request, Response $response, array $args) {
+    $user_details = $request->getAttribute('user');
+    $user_id = is_array($user_details) ? (int) ($user_details['user_id'] ?? 0) : 0;
+    /** @var \PANDORA\System\AdminService $AdminService */
+    $AdminService = $this->get('PANDORA\System\AdminService');
+    if (!$AdminService->isGlobalAdmin($user_id)) {
+        return $response->withJson([
+            "success" => false,
+            "message" => "Global Administrator privileges are required to run system updates."
+        ], 403);
+    }
+
     // Load configuration
     $config = $this->get('Noodlehaus\Config');
 
@@ -431,10 +508,12 @@ $app->get('/backend/system/update', function (Request $request, Response $respon
     $sudoPrefix = "sudo -u $userToExecuteAs";
 
     $baseBackendPath = realpath(__DIR__ . '/../../../../../');
-    $baseFrontendPath = realpath(__DIR__ . '/../../../../../../pandora');
+    $baseFrontendPath = realpath(__DIR__ . '/../../../../../../pandora-frontend');
+    if (!$baseFrontendPath) {
+        $baseFrontendPath = realpath(__DIR__ . '/../../../../../../pandora');
+    }
 
-    $this->get('Monolog\Logger')->info("PANDORA '/system/update' Started");
-
+    $this->get('Monolog\Logger')->info("PANDORA '/system/update' Started by admin uid=" . $user_id);
 
     // Ensure paths are valid
     if (!$baseBackendPath || !$baseFrontendPath) {
@@ -443,6 +522,31 @@ $app->get('/backend/system/update', function (Request $request, Response $respon
             "message" => "Invalid directory structure"
         ]);
     }
+
+    // Guard uncommitted local changes unless force=1 is explicitly supplied by the Administrator
+    $forceDiscard = ((string) $request->getQueryParam('force', '0')) === '1';
+    if (!$forceDiscard) {
+        foreach (['Frontend' => $baseFrontendPath, 'Backend' => $baseBackendPath] as $rName => $rPath) {
+            $escPath = escapeshellarg($rPath);
+            $dirty = trim((string) @shell_exec("git -c safe.directory='*' -C $escPath status --porcelain 2>/dev/null"));
+            if ($dirty !== '') {
+                return $response->withJson([
+                    "success" => false,
+                    "hasLocalChanges" => true,
+                    "message" => "$rName repository has uncommitted local modifications. Commit or stash changes first, or confirm forced update in Administration Center."
+                ], 409);
+            }
+        }
+    }
+
+    $AdminService->recordAudit(
+        $user_id,
+        'system.update_triggered',
+        'System Repositories',
+        'Triggered PANDORA repository update & rebuild' . ($forceDiscard ? ' (forced)' : ''),
+        ['force' => $forceDiscard],
+        (string) ($_SERVER['REMOTE_ADDR'] ?? '')
+    );
 
     $updates = [
         'Frontend' => [
@@ -601,32 +705,45 @@ $app->get('/backend/system/update', function (Request $request, Response $respon
 
 
 $app->get('/backend/system/live-logs', function (Request $request, Response $response, array $args) {
+    $user_details = $request->getAttribute('user');
+    $user_id = is_array($user_details) ? (int) ($user_details['user_id'] ?? 0) : 0;
+    if ($user_id <= 0) {
+        return $response->withJson(["success" => false, "message" => "Authentication required."], 401);
+    }
+
+    $UsersDetails = $this->get('PANDORA\Users\UsersDetails');
+    $uDet = $UsersDetails->getUsersDetailsByUserId($user_id);
+    $isGlobalAdmin = is_array($uDet) && (
+        in_array(1, $uDet['account_roles'] ?? [], true) ||
+        (int) ($uDet['account_type'] ?? 0) === 1
+    );
+
+    $scopeParam = strtolower(trim((string) $request->getQueryParam('scope', 'user')));
+    if ($scopeParam === 'system' && !$isGlobalAdmin) {
+        return $response->withJson([
+            "success" => false,
+            "message" => "Administrator privileges required for system diagnostics logs."
+        ], 403);
+    }
+    $resolvedScope = ($scopeParam === 'system' && $isGlobalAdmin) ? 'system' : 'user';
+
     $offsets = $request->getQueryParam('offset', []);
     if (!is_array($offsets)) {
         $offsets = [];
     }
-    $logTypeParam = $request->getQueryParam('logType', null);
-    $maxLinesPerLog = 500;  // Limit lines per log to prevent oversized responses
-
-    $normalizeLogKey = function ($name) {
-        $normalized = strtolower(trim((string)$name));
-        $normalized = preg_replace('/[^a-z0-9]+/', '-', $normalized);
-        return trim($normalized, '-');
-    };
-
-    // Build normalized lookup so both raw ("API Backend", "SIMON") and lowercase/hyphenated ("api-backend", "simon") keys resolve
-    $normalizedOffsets = [];
-    foreach ($offsets as $offsetKey => $offsetVal) {
-        $normalizedOffsets[$normalizeLogKey($offsetKey)] = max(0, (int)$offsetVal);
+    $cursorsParam = $request->getQueryParam('cursor', []);
+    if (!is_array($cursorsParam)) {
+        $cursorsParam = [];
     }
+    $rawCursors = array_merge($offsets, $cursorsParam);
 
-    // Optional logType filter to skip reading unrelated log files
+    $logTypeParam = $request->getQueryParam('logType', null);
     $requestedLogTypes = null;
     if ($logTypeParam !== null && $logTypeParam !== '') {
-        $rawTypes = is_array($logTypeParam) ? $logTypeParam : explode(',', (string)$logTypeParam);
+        $rawTypes = is_array($logTypeParam) ? $logTypeParam : explode(',', (string) $logTypeParam);
         $filteredTypes = [];
         foreach ($rawTypes as $rawType) {
-            $normType = $normalizeLogKey($rawType);
+            $normType = \PANDORA\System\UserActivityLogger::normalizeKey((string) $rawType);
             if ($normType !== '') {
                 $filteredTypes[$normType] = true;
             }
@@ -636,86 +753,59 @@ $app->get('/backend/system/live-logs', function (Request $request, Response $res
         }
     }
 
-    // Define log sources with file paths or PM2 commands
-    $logFiles = [
-        "SIMON" => "/var/log/pandora-cron.log",
-        "Analysis" => realpath(dirname(__DIR__) . "/../logs/pandora-analysis.log"),
-        "Plots" => realpath(dirname(__DIR__) . "/../logs/pandora-plots.log"),
-        "API Backend" => realpath(dirname(__DIR__) . "/../logs/pandora.log"),
-    ];
-
-    $logs = [];
-    foreach ($logFiles as $key => $filePathOrCommand) {
-        $normKey = $normalizeLogKey($key);
-        if ($requestedLogTypes !== null && !isset($requestedLogTypes[$normKey])) {
-            continue;
-        }
-
-        $logContent = [];
-
-        // Check if the entry is a pm2 command or a log file path
-        if (is_string($filePathOrCommand) && strpos($filePathOrCommand, 'pm2 logs') === 0) {
-            $commandOutput = shell_exec("/home/login/.yarn/bin/" . $filePathOrCommand . " 2>&1"); // Specify pm2 path
-
-            if ($commandOutput) {
-                $lines = explode(PHP_EOL, trim($commandOutput));
-                $logContent = array_slice($lines, 0, $maxLinesPerLog); // Limit lines
-            } else {
-                error_log("Warning: Failed to retrieve PM2 logs for $key using command: $filePathOrCommand");
-            }
-        }
-        // Otherwise, handle as a regular log file if path is valid
-        elseif (is_string($filePathOrCommand) && file_exists($filePathOrCommand) && is_readable($filePathOrCommand) && is_file($filePathOrCommand)) {
-            if (isset($offsets[$key])) {
-                $offset = max(0, (int)$offsets[$key]);
-            } elseif (isset($offsets[strtolower($key)])) {
-                $offset = max(0, (int)$offsets[strtolower($key)]);
-            } elseif (isset($normalizedOffsets[$normKey])) {
-                $offset = $normalizedOffsets[$normKey];
-            } else {
-                $offset = 0;
-            }
-
-            // Stream line-by-line instead of loading full log files into memory
-            $fh = @fopen($filePathOrCommand, 'rb');
-            if ($fh !== false) {
-                $lineIdx = 0;
-                while (($rawLine = fgets($fh)) !== false) {
-                    $stripped = rtrim($rawLine, "\r\n");
-                    if ($stripped === '') {
-                        continue;
-                    }
-                    if ($lineIdx >= $offset) {
-                        $logContent[] = $stripped;
-                        if (count($logContent) >= $maxLinesPerLog) {
-                            break;
-                        }
-                    }
-                    $lineIdx++;
-                }
-                fclose($fh);
-            }
-        } else {
-            error_log("Warning: Log file or command $filePathOrCommand for $key does not exist or is not readable.");
-        }
-
-        // Process log content into response structure
-        $logs[$key] = array_map(function($line) {
-            $content = mb_convert_encoding(trim($line), 'UTF-8', 'UTF-8');
-            return [
-                'content' => $content,
-                'hash' => md5($content)
-            ];
-        }, $logContent);
+    /** @var \PANDORA\System\UserActivityLogger $UserActivityLogger */
+    $UserActivityLogger = $this->get('PANDORA\System\UserActivityLogger');
+    if ($resolvedScope === 'system') {
+        $result = $UserActivityLogger->readSystemTabs($rawCursors, $requestedLogTypes, 200, 400);
+    } else {
+        $result = $UserActivityLogger->readUserTabs($user_id, $rawCursors, $requestedLogTypes, 200, 400);
     }
 
-    $responseData = ["success" => true, "logs" => $logs, "newOffset" => array_map('count', $logs)];
-    $jsonResponse = json_encode($responseData, JSON_PARTIAL_OUTPUT_ON_ERROR | JSON_UNESCAPED_UNICODE);
+    $responseData = [
+        "success" => true,
+        "scope" => $resolvedScope,
+        "isAdmin" => $isGlobalAdmin,
+        "logs" => $result['logs'],
+        "cursors" => $result['cursors'],
+        "resets" => $result['resets'],
+        "newOffset" => array_map('count', $result['logs']),
+    ];
 
+    $jsonResponse = json_encode($responseData, JSON_PARTIAL_OUTPUT_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     if (json_last_error() !== JSON_ERROR_NONE) {
         $errorMessage = json_last_error_msg();
         return $response->withJson(["success" => false, "message" => "JSON encoding error: $errorMessage"], 500);
     }
 
-    return $response->write(trim($jsonResponse))->withHeader('Content-Type', 'application/json');
+    return $response->write(trim((string) $jsonResponse))->withHeader('Content-Type', 'application/json');
+});
+
+$app->post('/backend/system/live-logs/clear', function (Request $request, Response $response, array $args) {
+    $user_details = $request->getAttribute('user');
+    $user_id = is_array($user_details) ? (int) ($user_details['user_id'] ?? 0) : 0;
+    if ($user_id <= 0) {
+        return $response->withJson(["success" => false, "message" => "Authentication required."], 401);
+    }
+
+    $parsed = $request->getParsedBody();
+    $channel = null;
+    if (is_array($parsed)) {
+        if (isset($parsed['channel']) && is_string($parsed['channel'])) {
+            $channel = trim($parsed['channel']);
+        } elseif (isset($parsed['submitData']) && is_string($parsed['submitData'])) {
+            $decoded = json_decode((string) base64_decode($parsed['submitData']), true);
+            if (is_array($decoded) && isset($decoded['channel']) && is_string($decoded['channel'])) {
+                $channel = trim($decoded['channel']);
+            }
+        }
+    }
+
+    /** @var \PANDORA\System\UserActivityLogger $UserActivityLogger */
+    $UserActivityLogger = $this->get('PANDORA\System\UserActivityLogger');
+    $UserActivityLogger->clearUserLogs($user_id, ($channel !== null && $channel !== '') ? $channel : null);
+
+    return $response->withJson([
+        "success" => true,
+        "clearedChannel" => ($channel !== null && $channel !== '') ? $channel : 'all',
+    ]);
 });

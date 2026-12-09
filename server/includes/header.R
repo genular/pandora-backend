@@ -1,5 +1,5 @@
 #!/usr/bin/Rscript
-require(pacman)
+suppressPackageStartupMessages(require(pacman, quietly = TRUE))
 
 ## Variables defined in this file should be always globally accessible in any other R file/script
 ## This file must be always included as a start point in any other R process
@@ -41,6 +41,20 @@ get_plots_cache_dir <- function() {
     PLOTS_CACHE_DIR
 }
 
+resolve_plots_cache_dir <- function() {
+    if (exists("get_plots_cache_dir", mode = "function")) {
+        return(get_plots_cache_dir())
+    }
+    if (exists("PLOTS_CACHE_DIR", inherits = TRUE)) {
+        d <- base::get("PLOTS_CACHE_DIR", inherits = TRUE)
+        if (!dir.exists(d)) {
+            dir.create(d, recursive = TRUE, showWarnings = FALSE)
+        }
+        return(d)
+    }
+    tempdir(check = TRUE)
+}
+
 ## Load libraries that are commonly used
 p_load(DBI)
 p_load(pool)
@@ -53,7 +67,7 @@ databasePool <- pool::dbPool(
         port = pandoraConfig$database$port,
         username = pandoraConfig$database$user,
         password = pandoraConfig$database$password,
-        maxSize = if (identical(SERVER_NAME, "plots")) 40L else 600L, 
+        maxSize = if (SERVER_NAME %in% c("plots", "analysis")) 12L else 12L,
         idleTimeout = 3600000
 )
 
@@ -67,11 +81,18 @@ options(warn=1, warning.length=8170)
 options(scipen=999)  # turn-off scientific notation like 1e+48
 # options(error = quote(dump.frames(paste0(TEMP_DIR,"/error_dump_", SERVER_NAME), TRUE)))
 options(ggrepel.max.overlaps = Inf)
+# Prevent implicit dev.new() (e.g. grid/ggplotGrob/plotROC/tableplot) from writing stray Rplots.pdf to cwd
+options(device = function(...) {
+    dots <- list(...)
+    dots$file <- NULL
+    do.call(grDevices::pdf, c(list(file = NULL), dots))
+})
 
 Sys.setlocale("LC_ALL", "C")
 
 source("server/includes/functions/helpers.R")
 source("server/includes/functions/database.R")
+source("server/includes/functions/user_logger.R")
 
 create_directory(TEMP_DIR)
 create_directory(PLOTS_CACHE_DIR)
@@ -80,7 +101,9 @@ create_directory(PLOTS_CACHE_DIR)
 WORKING_MODE <- get_working_mode(pandoraConfig)
 source("server/includes/functions/file_system/main.R")
 
- cat(paste0("===> INFO: WORKING MODE: ",WORKING_MODE," \r\n"))
+if (!identical(SERVER_NAME, "cron_analysis")) {
+    cat(paste0("===> INFO: WORKING MODE: ", WORKING_MODE, " \r\n"))
+}
 
 if(WORKING_MODE == "local"){
     source("server/includes/functions/file_system/adapters/local.R")

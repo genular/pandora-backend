@@ -30,7 +30,7 @@ plot_interpretation_scatter <- function(pdp_data, original_feature_name, origina
              x = original_feature_name, y = y_label) +
         theme(text = element_text(size = settings$fontSize), plot.margin = margin(12, 28, 12, 12, "pt"))
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     suppressWarnings(print(plotData))
@@ -53,7 +53,7 @@ plot_interpretation_heatmap <- function(pd_interaction, original_name1, original
                      x = original_name1, y = original_name2) +
                 theme(text = element_text(size = settings$fontSize), plot.margin = margin(12, 28, 12, 12, "pt"))
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
@@ -82,7 +82,7 @@ plot_interpretation_ice <- function(ice_data, original_feature_name, settings, t
                      y = y_label) +
                 theme(legend.position = "none", text = element_text(size = settings$fontSize), plot.margin = margin(12, 28, 12, 12, "pt"))
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
@@ -107,7 +107,7 @@ plot_interpretation_lime <- function(explanation, i, settings, tmp_hash){
     plotData <- plotData + ggtitle(enhanced_title) +
                 theme(text = element_text(size = settings$fontSize), plot.margin = margin(12, 28, 12, 12, "pt"))
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
@@ -137,7 +137,7 @@ plot_interpretation_iml_featureimp <- function(mod, rename_vector_features, sett
                 }) +
                 theme(text = element_text(size = settings$fontSize), plot.margin = margin(12, 28, 12, 12, "pt"))
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
@@ -173,7 +173,7 @@ plot_interpretation_iml_interaction <- function(mod, rename_vector_features, ren
                 }) +
                 theme(text = element_text(size = settings$fontSize), plot.margin = margin(12, 28, 12, 12, "pt"))
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
@@ -217,7 +217,7 @@ plot_interpretation_iml_featureeffect_ale <- function(mod, features_to_compare, 
     }
     plotData <- p + theme(text = element_text(size = settings$fontSize), plot.margin = margin(12, 28, 12, 12, "pt"))
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
@@ -249,7 +249,7 @@ plot_interpretation_iml_featureeffect_pdp_ice <- function(mod, process_feature, 
     p <- p + xlab(as.character(process_feature$original[1]))
     plotData <- p + theme(text = element_text(size = settings$fontSize), plot.margin = margin(12, 28, 12, 12, "pt"))
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)

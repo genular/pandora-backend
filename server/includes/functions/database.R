@@ -30,6 +30,35 @@ db.getTotalCount <- function(tables, where_clause = NULL){
 }
 
 
+extractQueueColumnRemapped <- function(obj) {
+    if (is.null(obj) || length(obj) == 0L) {
+        return(NULL)
+    }
+    if (is.data.frame(obj)) {
+        if ("remapped" %in% names(obj) && nrow(obj) > 0L) {
+            val <- trimws(as.character(obj$remapped[1]))
+            if (!is.na(val) && nzchar(val)) return(val)
+        }
+        return(NULL)
+    }
+    if (is.list(obj)) {
+        if (!is.null(obj$remapped)) {
+            val <- trimws(as.character(obj$remapped[1]))
+            if (!is.na(val) && nzchar(val)) return(val)
+        }
+        if (length(obj) >= 1L && is.list(obj[[1]]) && !is.null(obj[[1]]$remapped)) {
+            val <- trimws(as.character(obj[[1]]$remapped[1]))
+            if (!is.na(val) && nzchar(val)) return(val)
+        }
+        return(NULL)
+    }
+    if (is.character(obj)) {
+        val <- trimws(as.character(obj[1]))
+        if (!is.na(val) && nzchar(val)) return(val)
+    }
+    NULL
+}
+
 #' @title  db.apps.getCronJobQueue
 #' @description Returns list of datasets that needs to be processed by a CRON script
 #' @param data serverData
@@ -42,15 +71,16 @@ db.apps.getCronJobQueue <- function(data){
     if (length(pkg_ids) == 0) {
         return(datasets)
     }
-    packagesSQL <- paste0("SELECT id, internal_id, classification, regression  FROM models_packages WHERE models_packages.id IN (", paste(pkg_ids, collapse = ", "), ");")
+    packagesSQL <- paste0("SELECT id, internal_id, label, classification, regression, survival FROM models_packages WHERE models_packages.id IN (", paste(pkg_ids, collapse = ", "), ");")
     packages <- dbGetQuery(databasePool, packagesSQL)
 
-    ## Order by samples_total descending so we process first resamples with mode data
+    ## Order by samples_total DESC, data_source ASC, id ASC so parents (0/1) ALWAYS precede twins (3)
     sql <- "## One Queue can have multiple resamples, resamples are datasets that needs to be processed on the server
             ## Select queue needed for processing and all resamples that did not processed on all servers
             SELECT 
                 dataset_queue.id AS queueID,
                 dataset_queue.uid AS userID,
+                dataset_queue.name AS queueName,
                 dataset_queue.ufid,
                 dataset_queue.selectedOptions AS queueOptions,
                 dataset_queue.impute,
@@ -60,6 +90,8 @@ db.apps.getCronJobQueue <- function(data){
                 dataset_queue.servers_total,
                 dataset_resamples.id AS resampleID,
                 dataset_resamples.data_source AS resampleDataSource,
+                dataset_resamples.parent_resample_id AS parentResampleID,
+                dataset_resamples.problemType AS problemType,
                 dataset_resamples.selectedOptions AS resampleOptions,
                 dataset_resamples.samples_total AS samples_total,
                 dataset_resamples.samples_training AS samples_training,
@@ -86,47 +118,114 @@ db.apps.getCronJobQueue <- function(data){
             ## Select datasets that are marked for processing or already processing
             WHERE dataset_queue.id = ?queueID AND dataset_queue.status IN(3,4,8)
 
-            ORDER BY dataset_resamples.samples_total DESC"
+            ORDER BY dataset_resamples.samples_total DESC, dataset_resamples.data_source ASC, dataset_resamples.id ASC"
 
     query <- sqlInterpolate(databasePool, sql, queueID = as.integer(data$queueID))
     results <- dbGetQuery(databasePool, query)
     ## If we found any re-samples on selected queue lets construct list of data-frames
     if(nrow(results) > 0){
+        parse_bool_flag <- function(v) {
+            if (is.null(v) || length(v) == 0L || is.na(v[1])) return(FALSE)
+            if (is.logical(v[1])) return(isTRUE(v[1]))
+            if (is.numeric(v[1])) return(v[1] != 0)
+            tolower(trimws(as.character(v[1]))) %in% c("true", "1", "yes", "t")
+        }
+
         for (i in 1:nrow(results)) {
-            queueOptions <- list(jsonlite::fromJSON(results[i, ]$queueOptions))
-            resampleOptions <- list(jsonlite::fromJSON(results[i, ]$resampleOptions))
-            partitionSplit <- suppressWarnings(as.numeric(queueOptions[[1]]$partitionSplit))
+            q_opts <- tryCatch(jsonlite::fromJSON(as.character(results[i, ]$queueOptions), simplifyVector = TRUE), error = function(e) list())
+            r_opts <- tryCatch(jsonlite::fromJSON(as.character(results[i, ]$resampleOptions), simplifyVector = TRUE), error = function(e) list())
+            if (!is.list(q_opts)) q_opts <- list()
+            if (!is.list(r_opts)) r_opts <- list()
+
+            partitionSplit <- suppressWarnings(as.numeric(q_opts$partitionSplit))
             if (length(partitionSplit) != 1 || is.na(partitionSplit) || partitionSplit <= 0 || partitionSplit >= 100) {
                 partitionSplit <- 75
             }
-           
-            if(is.null(resampleOptions[[1]][["modelProcessingTimeLimit"]])){
+
+            if (is.null(r_opts[["modelProcessingTimeLimit"]])) {
                 modelProcessingTimeLimit <- 300
-            }else{
-                modelProcessingTimeLimit <- resampleOptions[[1]]$modelProcessingTimeLimit
+            } else {
+                modelProcessingTimeLimit <- r_opts$modelProcessingTimeLimit
+            }
+
+            raw_pt <- suppressWarnings(as.integer(results[i, ]$problemType))
+            raw_mode <- tolower(trimws(as.character((q_opts$outcomeMode %||% r_opts$outcomeMode) %||% "")[1]))
+            if (!(raw_mode %in% c("classification", "regression", "survival"))) {
+                raw_mode <- if (!is.na(raw_pt) && raw_pt == 2L) "regression" else if (!is.na(raw_pt) && raw_pt == 4L) "survival" else "classification"
+            }
+            eff_pt <- if (!is.na(raw_pt) && raw_pt %in% c(1L, 2L, 4L)) {
+                raw_pt
+            } else if (identical(raw_mode, "regression")) {
+                2L
+            } else if (identical(raw_mode, "survival")) {
+                4L
+            } else {
+                1L
+            }
+
+            survival_time_col <- extractQueueColumnRemapped(q_opts$survivalTimeColumn %||% r_opts$survivalTimeColumn %||% q_opts$survivalTime)
+            group_col <- extractQueueColumnRemapped(q_opts$groupColumn %||% r_opts$groupColumn)
+
+            imb_sampling <- tolower(trimws(as.character((q_opts$imbalanceSampling %||% r_opts$imbalanceSampling) %||% "none")[1]))
+            if (!(imb_sampling %in% c("none", "down", "up", "smote")) || !identical(raw_mode, "classification")) {
+                imb_sampling <- "none"
+            }
+
+            permute_labels <- parse_bool_flag(q_opts$permuteLabels %||% r_opts$permuteLabels) || identical(as.integer(results[i, ]$resampleDataSource), 3L)
+
+            parent_rid <- suppressWarnings(as.integer(results[i, ]$parentResampleID))
+            if (is.na(parent_rid) || parent_rid <= 0L) {
+                parent_rid <- suppressWarnings(as.integer((r_opts$parentResampleID %||% NA_integer_)[1]))
+            }
+            if (is.na(parent_rid) || parent_rid <= 0L) {
+                parent_rid <- NULL
+            }
+
+            outcome_col <- extractQueueColumnRemapped(r_opts$outcome)
+            features_vec <- unique(as.character(unlist(r_opts$features)))
+            features_vec <- features_vec[!is.na(features_vec) & nzchar(features_vec)]
+            features_vec <- setdiff(features_vec, c(outcome_col, survival_time_col, group_col))
+
+            classes_vec <- NULL
+            if (!is.null(q_opts$classes)) {
+                if (is.data.frame(q_opts$classes) && "remapped" %in% names(q_opts$classes)) {
+                    classes_vec <- as.character(q_opts$classes$remapped)
+                } else if (is.list(q_opts$classes)) {
+                    classes_vec <- unlist(lapply(q_opts$classes, function(x) if (is.list(x)) x$remapped else NULL))
+                }
             }
 
             datasets[[i]] <- list(
                     queueID = results[i, ]$queueID,
+                    queueName = as.character(results[i, ]$queueName),
                     resampleID = results[i, ]$resampleID,
-                    resampleDataSource = results[i, ]$resampleDataSource,
+                    resampleDataSource = as.integer(results[i, ]$resampleDataSource),
+                    dataSource = as.integer(results[i, ]$resampleDataSource),
+                    parentResampleID = parent_rid,
+                    problemType = eff_pt,
+                    outcomeMode = raw_mode,
+                    survivalTime = survival_time_col,
+                    survivalTimeColumn = survival_time_col,
+                    groupColumn = group_col,
+                    imbalanceSampling = imb_sampling,
+                    permuteLabels = permute_labels,
                     userID = results[i, ]$userID,
-                    remotePathMain =  results[i, ]$remotePathMain,
-                    remotePathTrain =  results[i, ]$remotePathTrain,
-                    remotePathTest =  results[i, ]$remotePathTest,
-                    impute =  results[i, ]$impute,
-                    extraction =  results[i, ]$extraction,
+                    remotePathMain = results[i, ]$remotePathMain,
+                    remotePathTrain = results[i, ]$remotePathTrain,
+                    remotePathTest = results[i, ]$remotePathTest,
+                    impute = results[i, ]$impute,
+                    extraction = results[i, ]$extraction,
                     backwardSelection = results[i, ]$backwardSelection,
-                    preProcess = queueOptions[[1]]$preProcess,
+                    preProcess = q_opts$preProcess,
                     partitionSplit = (partitionSplit / 100),
                     modelProcessingTimeLimit = modelProcessingTimeLimit,
-                    regressionFormula = queueOptions[[1]]$formula$remapped,
+                    regressionFormula = extractQueueColumnRemapped(q_opts$formula),
                     samples_total = results[i, ]$samples_total,
                     samples_training = results[i, ]$samples_training,
                     samples_testing = results[i, ]$samples_testing,
-                    classes = queueOptions[[1]]$classes$remapped,
-                    features = resampleOptions[[1]]$features,
-                    outcome = resampleOptions[[1]]$outcome$remapped,
+                    classes = classes_vec,
+                    features = features_vec,
+                    outcome = outcome_col,
                     packages = packages
                 )
         }
@@ -225,6 +324,8 @@ db.apps.getFeatureSetData <- function(resamplesID){
                 dataset_queue.servers_total,
                 dataset_resamples.id AS resampleID,
                 dataset_resamples.data_source AS dataSource,
+                dataset_resamples.parent_resample_id AS parentResampleID,
+                dataset_resamples.problemType AS problemType,
                 dataset_resamples.selectedOptions AS resampleOptions,
                 dataset_resamples.samples_total AS samples_total,
                 users_files_main.file_path AS remotePathMain,
@@ -282,11 +383,34 @@ db.apps.getFeatureSetData <- function(resamplesID){
             if(results[i, ]$dataSource == 2){
                 resampleChildID <- db.apps.getChildForResample(resampleID)
             }
+
+            raw_pt <- suppressWarnings(as.integer(results[i, ]$problemType))
+            raw_mode <- tolower(trimws(as.character((queueOptions[[1]]$outcomeMode %||% resampleOptions[[1]]$outcomeMode) %||% "")[1]))
+            if (!(raw_mode %in% c("classification", "regression", "survival"))) {
+                raw_mode <- if (!is.na(raw_pt) && raw_pt == 2L) "regression" else if (!is.na(raw_pt) && raw_pt == 4L) "survival" else "classification"
+            }
+            surv_col <- extractQueueColumnRemapped(queueOptions[[1]]$survivalTimeColumn %||% resampleOptions[[1]]$survivalTimeColumn %||% queueOptions[[1]]$survivalTime)
+            grp_col <- extractQueueColumnRemapped(queueOptions[[1]]$groupColumn %||% resampleOptions[[1]]$groupColumn)
+            imb_samp <- tolower(trimws(as.character((queueOptions[[1]]$imbalanceSampling %||% resampleOptions[[1]]$imbalanceSampling) %||% "none")[1]))
+            if (!(imb_samp %in% c("none", "down", "up", "smote")) || !identical(raw_mode, "classification")) {
+                imb_samp <- "none"
+            }
+            parent_rid <- suppressWarnings(as.integer(results[i, ]$parentResampleID))
+            if (is.na(parent_rid) || parent_rid <= 0L) parent_rid <- NULL
             
             datasets[[i]] <- list(
                     queueID = queueID,
                     resampleID = resampleID,
                     resampleChildID = resampleChildID,
+                    dataSource = as.integer(results[i, ]$dataSource),
+                    parentResampleID = parent_rid,
+                    problemType = if (!is.na(raw_pt)) raw_pt else 1L,
+                    outcomeMode = raw_mode,
+                    survivalTime = surv_col,
+                    survivalTimeColumn = surv_col,
+                    groupColumn = grp_col,
+                    imbalanceSampling = imb_samp,
+                    permuteLabels = isTRUE(queueOptions[[1]]$permuteLabels) || identical(as.integer(results[i, ]$dataSource), 3L),
                     userID = userID,
                     remotePathMain =  remotePathMain,
                     remotePathTrain =  remotePathTrain,

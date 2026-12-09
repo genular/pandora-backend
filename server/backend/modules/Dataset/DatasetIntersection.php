@@ -22,6 +22,9 @@ class DatasetIntersection {
     protected $Helpers;
 
     public $outcomeColumn = "";
+    public $outcomeMode = "classification";
+    public $survivalTimeColumn = "";
+    public $groupColumn = "";
     public $selectedFeatures = [];
     // Used for saving temporary uploaded files
     private $temp_dir = "/tmp";
@@ -38,7 +41,7 @@ class DatasetIntersection {
 
         $this->temp_dir = "/tmp/" . $this->Config->get('default.salt') . "/uploads";
         
-        $this->logger->addInfo("==> INFO => PANDORA\Dataset\DatasetIntersection constructed: " . $this->temp_dir);
+        $this->logger->addDebug("==> INFO => PANDORA\Dataset\DatasetIntersection constructed: " . $this->temp_dir);
 
         if (!file_exists($this->temp_dir)) {
             $this->Helpers->createDirectory($this->temp_dir);
@@ -171,6 +174,16 @@ class DatasetIntersection {
         if (!isset($record[$this->outcomeColumn]) || $this->isMissingToken($record[$this->outcomeColumn])) {
             return (bool) false;
         }
+        if ($this->outcomeMode === "survival" && $this->survivalTimeColumn !== "") {
+            if (!isset($record[$this->survivalTimeColumn]) || $this->isMissingToken($record[$this->survivalTimeColumn])) {
+                return (bool) false;
+            }
+        }
+        if ($this->groupColumn !== "") {
+            if (!isset($record[$this->groupColumn]) || $this->isMissingToken($record[$this->groupColumn])) {
+                return (bool) false;
+            }
+        }
         return (bool) true;
     }
 
@@ -202,14 +215,26 @@ class DatasetIntersection {
      * @param  [boolean] $extraction Are we doing mulset on dataset
      * @param  [boolean] $backwardSelection Are we doing Recursive feature Elimination
      * @param  [boolean] $mainDatasetImputation Are we doing imputation on main dataset
-     * @return [string]          [path to the file containing results]
+     * @param  [array] $options Optional mode settings (outcomeMode, survivalTimeColumn, groupColumn, partitionSplit)
+     * @return [array]
      */
-    public function generateDataPresets($filePath, $outcome, $features, $extraction, $backwardSelection, $mainDatasetImputation = false) {
+    public function generateDataPresets($filePath, $outcome, $features, $extraction, $backwardSelection, $mainDatasetImputation = false, $options = []) {
 
         $data = [];
         $headerMapping = [];
         $allowNAValues = false;
         $this->selectedFeatures = [];
+
+        $this->outcomeMode = isset($options["outcomeMode"]) ? strtolower(trim((string) $options["outcomeMode"])) : "classification";
+        if (!in_array($this->outcomeMode, ["classification", "regression", "survival"], true)) {
+            $this->outcomeMode = "classification";
+        }
+        $this->survivalTimeColumn = isset($options["survivalTimeColumn"]) ? trim((string) $options["survivalTimeColumn"]) : "";
+        $this->groupColumn = isset($options["groupColumn"]) ? trim((string) $options["groupColumn"]) : "";
+        $partitionSplit = isset($options["partitionSplit"]) ? (int) $options["partitionSplit"] : 75;
+        if ($partitionSplit <= 0 || $partitionSplit >= 100) {
+            $partitionSplit = 75;
+        }
 
         $reader = Reader::createFromPath($filePath, 'r');
         // $delimiter = $this->Helpers->detectDelimiter($filePath);
@@ -227,11 +252,10 @@ class DatasetIntersection {
             }
         }
 
-        if($extraction === false && $mainDatasetImputation === true){
+        if ($extraction === false && $mainDatasetImputation === true) {
             $allowNAValues = true;
         }
 
-    
         $stmt = (new Statement())
             ->offset(0)
             ->where([$this, 'removeEmptyOutcomeValues']);
@@ -245,6 +269,14 @@ class DatasetIntersection {
         $sparsity = 0;
         $invalidColumns = [];
 
+        $nonNumericOutcomeCount = 0;
+        $uniqueNumericOutcomes = [];
+        $invalidSurvivalTimeCount = 0;
+        $invalidSurvivalEventValues = 0;
+        $eventCounts = [];
+        $uniqueGroups = [];
+        $sampleOutcomeVal = [];
+        $sampleGroupVal = [];
 
         if (count($records) > 0) {
             foreach ($records as $sampleID => $record) {
@@ -253,10 +285,58 @@ class DatasetIntersection {
                     $samples[$sampleID] = array();
                 }
 
+                $rawOut = isset($record[$this->outcomeColumn]) ? trim((string) $record[$this->outcomeColumn]) : "";
+                if ($this->outcomeMode === "regression") {
+                    if (!is_numeric($rawOut) || !is_finite((float) $rawOut)) {
+                        $nonNumericOutcomeCount++;
+                    } else {
+                        $normNum = sprintf('%.12g', (float) $rawOut);
+                        $uniqueNumericOutcomes[$normNum] = true;
+                        $sampleOutcomeVal[$sampleID] = $normNum;
+                    }
+                } elseif ($this->outcomeMode === "survival") {
+                    $rawTime = ($this->survivalTimeColumn !== "" && isset($record[$this->survivalTimeColumn]))
+                        ? trim((string) $record[$this->survivalTimeColumn])
+                        : "";
+                    if ($rawTime === "" || !is_numeric($rawTime) || !is_finite((float) $rawTime) || (float) $rawTime <= 0.0) {
+                        $invalidSurvivalTimeCount++;
+                    }
+                    if (is_numeric($rawOut)) {
+                        $evFloat = (float) $rawOut;
+                        if ($evFloat == 0.0) {
+                            $normEvent = "0";
+                        } elseif ($evFloat == 1.0) {
+                            $normEvent = "1";
+                        } else {
+                            $normEvent = null;
+                            $invalidSurvivalEventValues++;
+                        }
+                    } else {
+                        $normEvent = null;
+                        $invalidSurvivalEventValues++;
+                    }
+                    if ($normEvent !== null) {
+                        $eventCounts[$normEvent] = ($eventCounts[$normEvent] ?? 0) + 1;
+                        $sampleOutcomeVal[$sampleID] = $normEvent;
+                    }
+                } else {
+                    $sampleOutcomeVal[$sampleID] = $rawOut;
+                }
+
+                if ($this->groupColumn !== "") {
+                    $gVal = isset($record[$this->groupColumn]) ? trim((string) $record[$this->groupColumn]) : "";
+                    $uniqueGroups[$gVal] = true;
+                    $sampleGroupVal[$sampleID] = $gVal;
+                }
+
                 foreach ($record as $recordID => $recordValue) {
 
-                    // If column is not in user desired features list skip it
-                    if (!isset($this->selectedFeatures[$recordID]) || $recordID === $this->outcomeColumn) {
+                    // If column is not in user desired features list or is outcome/group/survival time skip it
+                    if (!isset($this->selectedFeatures[$recordID])
+                        || $recordID === $this->outcomeColumn
+                        || ($this->groupColumn !== "" && $recordID === $this->groupColumn)
+                        || ($this->survivalTimeColumn !== "" && $recordID === $this->survivalTimeColumn)
+                    ) {
                         continue;
                     }
                     // Map column name to column number
@@ -291,7 +371,74 @@ class DatasetIntersection {
 
         $invalidColumns = array_keys($invalidColumns);
 
-   
+        $invalidOutcome = null;
+        if (count($samples) === 0) {
+            if ($this->outcomeMode === "survival") {
+                $invalidOutcome = [
+                    "code" => "invalid_survival_time",
+                    "message" => "No valid complete rows remain for survival outcome, follow-up time, or grouping column.",
+                ];
+            } elseif ($this->outcomeMode === "regression") {
+                $invalidOutcome = [
+                    "code" => "non_numeric_regression_outcome",
+                    "message" => "No valid rows remain for regression outcome.",
+                ];
+            }
+        } elseif ($this->outcomeMode === "regression") {
+            if ($nonNumericOutcomeCount > 0) {
+                $invalidOutcome = [
+                    "code" => "non_numeric_regression_outcome",
+                    "message" => "Regression outcome must contain finite numeric values only.",
+                ];
+            } elseif (count($uniqueNumericOutcomes) < 5) {
+                $invalidOutcome = [
+                    "code" => "insufficient_regression_unique_values",
+                    "message" => "Regression outcome requires at least 5 unique finite numeric values.",
+                ];
+            }
+        } elseif ($this->outcomeMode === "survival") {
+            if ($invalidSurvivalTimeCount > 0) {
+                $invalidOutcome = [
+                    "code" => "invalid_survival_time",
+                    "message" => "Survival follow-up time must contain strictly positive finite numeric values (> 0).",
+                ];
+            } elseif ($invalidSurvivalEventValues > 0 || count($eventCounts) !== 2) {
+                $invalidOutcome = [
+                    "code" => "invalid_survival_event_levels",
+                    "message" => "Survival event column must contain binary 0/1 values with both censored (0) and event (1) observations.",
+                ];
+            } else {
+                $eventCount = $eventCounts["1"] ?? 0;
+                $censorCount = $eventCounts["0"] ?? 0;
+                $expectedTestEvents = (int) round(($eventCount * (100 - $partitionSplit)) / 100);
+                if ($eventCount < 3 || $censorCount < 1 || $expectedTestEvents < 1) {
+                    $invalidOutcome = [
+                        "code" => "insufficient_survival_events",
+                        "message" => "Survival outcome requires at least 3 events, at least 1 censored observation, and >= 1 expected event in the test split.",
+                    ];
+                }
+            }
+        }
+
+        if ($invalidOutcome === null && $this->groupColumn !== "" && count($uniqueGroups) < 2) {
+            $invalidOutcome = [
+                "code" => "insufficient_group_levels",
+                "message" => "Grouping column requires at least 2 distinct donor/batch groups.",
+            ];
+        }
+
+        if ($invalidOutcome !== null) {
+            return array(
+                "resamples" => [],
+                "info" => array(
+                    "sparsity" => $sparsity,
+                    "missingDatapoints" => $missingDatapoints,
+                    "totalDatapoints" => $totalDatapoints,
+                    "invalidColumns" => $invalidColumns,
+                    "invalidOutcome" => $invalidOutcome,
+                ),
+            );
+        }
 
         /** Sort an array by key - Sort subjects by their ID */
         ksort($samples, SORT_NATURAL);
@@ -336,7 +483,6 @@ class DatasetIntersection {
              */
             $featuresID = hash('sha512', implode(',', $sampleFeatures));
 
-
             if (!isset($featureSets[$featuresID])) {
                 $featureSets[$featuresID] = $sampleFeatures;
             } else {
@@ -371,9 +517,10 @@ class DatasetIntersection {
             $i++;
         }
 
-
-        // Get number of samples for each feature set
+        // Get number of samples and per-resample outcome stats for each feature set
         foreach ($featureSetsShared as $key => $value) {
+            $resampleOutcomeCounts = [];
+            $resampleGroupSet = [];
             foreach ($samples as $sampleKey => $sampleValue) {
                 $featuresShared = array_intersect(
                     $value["listFeatures"], array_keys($sampleValue));
@@ -381,10 +528,24 @@ class DatasetIntersection {
                 if (count($featuresShared) === $value["totalFeatures"]) {
                     $featureSetsShared[$key]['totalSamples'] += 1;
                     array_push($featureSetsShared[$key]['listSamples'], $sampleKey);
+                    if (isset($sampleOutcomeVal[$sampleKey])) {
+                        $ov = $sampleOutcomeVal[$sampleKey];
+                        $resampleOutcomeCounts[$ov] = ($resampleOutcomeCounts[$ov] ?? 0) + 1;
+                    }
+                    if ($this->groupColumn !== "" && isset($sampleGroupVal[$sampleKey])) {
+                        $resampleGroupSet[$sampleGroupVal[$sampleKey]] = true;
+                    }
                 }
             }
             $featureSetsShared[$key]['totalDatapoints'] = ($featureSetsShared[$key]['totalSamples'] * $featureSetsShared[$key]['totalFeatures']);
             $featureSetsShared[$key]['listSamples'] = $this->generateRanges($featureSetsShared[$key]['listSamples']);
+            $featureSetsShared[$key]['outcomeStats'] = [
+                'uniqueOutcomeCount' => count($resampleOutcomeCounts),
+                'minClassCount' => !empty($resampleOutcomeCounts) ? min($resampleOutcomeCounts) : 0,
+                'eventCount' => $resampleOutcomeCounts["1"] ?? 0,
+                'censorCount' => $resampleOutcomeCounts["0"] ?? 0,
+                'uniqueGroupCount' => count($resampleGroupSet),
+            ];
         }
 
         if (!empty($featureSetsShared)) {

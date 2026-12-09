@@ -81,8 +81,12 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
         if(is_var_empty(settings$fontSizeNumbers) == TRUE){
             settings$fontSizeNumbers = 7
         }
-        if(is_var_empty(settings$preProcessDataset) == TRUE){
+        if(is_var_empty(settings$preProcessDataset) == TRUE || is.logical(settings$preProcessDataset)){
             settings$preProcessDataset = NULL
+        } else {
+            pp <- as.character(unlist(settings$preProcessDataset))
+            pp <- pp[!is.na(pp) & nzchar(trimws(pp))]
+            settings$preProcessDataset <- if (length(pp) > 0L) pp else NULL
         }
 
         force_refresh <- isTRUE(settings$forceRefresh) ||
@@ -111,7 +115,7 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
         )
 
         if (isTRUE(force_refresh)) {
-            tmp_dir_clean <- get_plots_cache_dir()
+            tmp_dir_clean <- resolve_plots_cache_dir()
             for (h_val in unlist(plot_unique_hash)) {
                 old_files <- list.files(tmp_dir_clean, full.names = TRUE, pattern = paste0("^", h_val))
                 if (length(old_files) > 0L) invisible(unlink(old_files))
@@ -255,7 +259,7 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
             svg_width <- min(16, max(8, raw_w_cm / 2.54))
             svg_height <- min(16, max(6, svg_width * raw_ratio))
 
-            tmp_path <- tempfile(pattern = plot_unique_hash[["clustering_plot"]], tmpdir = get_plots_cache_dir(), fileext = ".svg")
+            tmp_path <- tempfile(pattern = plot_unique_hash[["clustering_plot"]], tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
             svg(tmp_path, width = svg_width, height = svg_height, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
             on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
             grid::grid.newpage()
@@ -276,7 +280,7 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
         }
 
         ## save data for latter use (use if/else, never ifelse(), so full objects aren't truncated to length 1!)
-        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = get_plots_cache_dir(), fileext = ".Rdata")
+        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = resolve_plots_cache_dir(), fileext = ".Rdata")
         processingData <- list(
             input_args = if (exists("input_args")) input_args else FALSE,
             clustering_out = if (exists("clustering_out")) clustering_out else FALSE,

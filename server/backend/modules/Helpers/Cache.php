@@ -27,15 +27,15 @@ class Cache {
 		$this->logger = $logger;
 		$this->Config = $Config;
 		
-		//$this->logger->addInfo("==> INFO: PANDORA\Helpers\Cache constructed");
+		//$this->logger->addDebug("==> INFO: PANDORA\Helpers\Cache constructed");
 
 		$cache_directory = sys_get_temp_dir() . "/" . $this->Config->get('default.salt') . "/cache";
 
 		if (!is_dir($cache_directory)) {
 		    $check = $this->createDirectory($cache_directory);
-		    $this->logger->addInfo("Created cache directory: " . $cache_directory);
+		    $this->logger->addDebug("Created cache directory: " . $cache_directory);
 		} else {
-		    $this->logger->addInfo("Cache directory exists: " . $cache_directory);
+		    $this->logger->addDebug("Cache directory exists: " . $cache_directory);
 		}
 		// create Flysystem object
 		$adapter = new Local($cache_directory,  0);

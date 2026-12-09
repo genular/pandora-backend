@@ -17,24 +17,37 @@ build_roc_palette <- function(n, palette_name = "Set1") {
 }
 
 
-plot_auc_roc_multiclass_testing <- function(roc_data, settings, tmp_hash, method){ 
+plot_auc_roc_multiclass_testing <- function(roc_data, settings, tmp_hash, method, ci_ribbon_df = NULL){
 
     roc_theme_fn <- function() safe_ggplot_theme(settings$theme, default = "theme_bw")
     theme_set(roc_theme_fn())
 
-    n_curves <- max(1L, length(unique(roc_data$Label)))
-    curve_colors <- build_roc_palette(n_curves, settings$colorPalette)
-    legend_cols <- if (n_curves <= 2L) n_curves else if (n_curves <= 6L) 2L else 3L
-   
-    plotData <- ggplot(roc_data, aes(x = FPR, y = TPR, color = Label, group = Class)) +
+    lbl_levels <- unique(as.character(roc_data$Label))
+    n_curves <- max(1L, length(lbl_levels))
+    curve_colors <- setNames(build_roc_palette(n_curves, settings$colorPalette), lbl_levels)
+    legend_cols <- if (n_curves <= 2L) 1L else if (n_curves <= 6L) 2L else 3L
+
+    plotData <- ggplot(roc_data, aes(x = FPR, y = TPR, color = Label, group = Class))
+    if (!is.null(ci_ribbon_df) && is.data.frame(ci_ribbon_df) && nrow(ci_ribbon_df) > 0L) {
+        plotData <- plotData +
+            geom_ribbon(
+                data = ci_ribbon_df,
+                aes(x = FPR, ymin = TPR_low, ymax = TPR_high, fill = Label, group = Label),
+                alpha = 0.16,
+                inherit.aes = FALSE,
+                show.legend = FALSE
+            ) +
+            scale_fill_manual(values = curve_colors)
+    }
+    plotData <- plotData +
                 geom_line(linewidth = 1) +
                 coord_equal() +
                 style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
                           minor.breaks = c(seq(0, 0.1, by = 0.01), seq(0.9, 1, by = 0.01)),
-                          guide = TRUE, 
+                          guide = TRUE,
                           xlab = "False Positive Rate (FPR) (1 - Specificity)",
                           ylab = "True Positive Rate (TPR) (Sensitivity)",
-                          theme = roc_theme_fn) + 
+                          theme = roc_theme_fn) +
                 geom_abline(slope = 1, intercept = 0, color = "#D3D3D3", alpha = 0.85, linetype="longdash") +
                 scale_color_manual(values = curve_colors) +
                 theme(
@@ -46,37 +59,50 @@ plot_auc_roc_multiclass_testing <- function(roc_data, settings, tmp_hash, method
                 guides(color = guide_legend(ncol = legend_cols, byrow = TRUE)) +
                 labs(title = paste0("Multi-class ROC Curves for ", method),
                      subtitle = "Testing set \u2014 One-vs-One",
-                     color = "Class Comparison (AUC)") 
+                     color = "Class Comparison (AUC)")
 
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
 
-    return(tmp_path) 
+    return(tmp_path)
 }
 
 
-plot_auc_roc_multiclass_testing_single <- function(roc_data, auc_labels, settings, tmp_hash, method){ 
+plot_auc_roc_multiclass_testing_single <- function(roc_data, auc_labels, settings, tmp_hash, method, ci_ribbon_df = NULL){
 
     roc_theme_fn <- function() safe_ggplot_theme(settings$theme, default = "theme_bw")
     theme_set(roc_theme_fn())
 
-    n_classes <- max(1L, length(unique(roc_data$Class)))
-    curve_colors <- build_roc_palette(n_classes, settings$colorPalette)
-    legend_cols <- if (n_classes <= 3L) n_classes else if (n_classes <= 6L) 2L else 3L
-   
-    plotData <- ggplot(roc_data, aes(x = FPR, y = TPR, color = Class)) +
-                geom_line(linewidth = 1) + 
+    cls_levels <- if (is.factor(roc_data$Class)) levels(roc_data$Class) else unique(as.character(roc_data$Class))
+    n_classes <- max(1L, length(cls_levels))
+    curve_colors <- setNames(build_roc_palette(n_classes, settings$colorPalette), cls_levels)
+    legend_cols <- if (n_classes <= 2L) n_classes else 2L
+
+    plotData <- ggplot(roc_data, aes(x = FPR, y = TPR, color = Class))
+    if (!is.null(ci_ribbon_df) && is.data.frame(ci_ribbon_df) && nrow(ci_ribbon_df) > 0L) {
+        plotData <- plotData +
+            geom_ribbon(
+                data = ci_ribbon_df,
+                aes(x = FPR, ymin = TPR_low, ymax = TPR_high, fill = Class),
+                alpha = 0.16,
+                inherit.aes = FALSE,
+                show.legend = FALSE
+            ) +
+            scale_fill_manual(values = curve_colors)
+    }
+    plotData <- plotData +
+                geom_line(linewidth = 1) +
                 coord_equal() +
                 style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
                           minor.breaks = c(seq(0, 0.1, by = 0.01), seq(0.9, 1, by = 0.01)),
-                          guide = TRUE, 
+                          guide = TRUE,
                           xlab = "False Positive Rate (FPR) (1 - Specificity)",
                           ylab = "True Positive Rate (TPR) (Sensitivity)",
-                          theme = roc_theme_fn) + 
+                          theme = roc_theme_fn) +
                 geom_abline(slope = 1, intercept = 0, color = "#D3D3D3", alpha = 0.85, linetype="longdash") +
                 scale_color_manual(values = curve_colors, labels = auc_labels) +
                 theme(
@@ -88,37 +114,50 @@ plot_auc_roc_multiclass_testing_single <- function(roc_data, auc_labels, setting
                 guides(color = guide_legend(ncol = legend_cols, byrow = TRUE)) +
                 labs(title = paste0("Multi-class ROC Curves for ", method),
                      subtitle = "Testing set \u2014 One-vs-All",
-                     color = "Class (AUC)") 
+                     color = "Class (AUC)")
 
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
 
-    return(tmp_path) 
+    return(tmp_path)
 }
 
-plot_auc_roc_multiclass_training <- function(roc_data, settings, tmp_hash, method){ 
+plot_auc_roc_multiclass_training <- function(roc_data, settings, tmp_hash, method, ci_ribbon_df = NULL){
 
     roc_theme_fn <- function() safe_ggplot_theme(settings$theme, default = "theme_bw")
     theme_set(roc_theme_fn())
 
-    n_curves <- max(1L, length(unique(roc_data$Label)))
-    curve_colors <- build_roc_palette(n_curves, settings$colorPalette)
-    legend_cols <- if (n_curves <= 2L) n_curves else if (n_curves <= 6L) 2L else 3L
+    lbl_levels <- unique(as.character(roc_data$Label))
+    n_curves <- max(1L, length(lbl_levels))
+    curve_colors <- setNames(build_roc_palette(n_curves, settings$colorPalette), lbl_levels)
+    legend_cols <- if (n_curves <= 2L) 1L else if (n_curves <= 6L) 2L else 3L
     group_col <- if ("Comparison" %in% names(roc_data)) "Comparison" else "Label"
-   
-    plotData <- ggplot(roc_data, aes(x = FPR, y = TPR, color = Label, group = .data[[group_col]])) +
+
+    plotData <- ggplot(roc_data, aes(x = FPR, y = TPR, color = Label, group = .data[[group_col]]))
+    if (!is.null(ci_ribbon_df) && is.data.frame(ci_ribbon_df) && nrow(ci_ribbon_df) > 0L) {
+        plotData <- plotData +
+            geom_ribbon(
+                data = ci_ribbon_df,
+                aes(x = FPR, ymin = TPR_low, ymax = TPR_high, fill = Label, group = Label),
+                alpha = 0.16,
+                inherit.aes = FALSE,
+                show.legend = FALSE
+            ) +
+            scale_fill_manual(values = curve_colors)
+    }
+    plotData <- plotData +
                 geom_line(linewidth = 1) +
                 coord_equal() +
                 style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
                           minor.breaks = c(seq(0, 0.1, by = 0.01), seq(0.9, 1, by = 0.01)),
-                          guide = TRUE, 
+                          guide = TRUE,
                           xlab = "False Positive Rate (FPR) (1 - Specificity)",
                           ylab = "True Positive Rate (TPR) (Sensitivity)",
-                          theme = roc_theme_fn) + 
+                          theme = roc_theme_fn) +
                 geom_abline(slope = 1, intercept = 0, color = "#D3D3D3", alpha = 0.85, linetype="longdash") +
                 scale_color_manual(values = curve_colors) +
                 theme(
@@ -130,35 +169,48 @@ plot_auc_roc_multiclass_training <- function(roc_data, settings, tmp_hash, metho
                 guides(color = guide_legend(ncol = legend_cols, byrow = TRUE)) +
                 labs(title = paste0("Multi-class ROC Curves for ", method),
                      subtitle = "Training set \u2014 One-vs-One",
-                     color = "Class Comparison (AUC)") 
+                     color = "Class Comparison (AUC)")
 
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
 
-    return(tmp_path) 
+    return(tmp_path)
 }
 
-plot_auc_roc_multiclass_training_single <- function(roc_data, auc_labels, settings, tmp_hash, method){
+plot_auc_roc_multiclass_training_single <- function(roc_data, auc_labels, settings, tmp_hash, method, ci_ribbon_df = NULL){
     roc_theme_fn <- function() safe_ggplot_theme(settings$theme, default = "theme_bw")
     theme_set(roc_theme_fn())
 
-    n_classes <- max(1L, length(unique(roc_data$Class)))
-    curve_colors <- build_roc_palette(n_classes, settings$colorPalette)
-    legend_cols <- if (n_classes <= 3L) n_classes else if (n_classes <= 6L) 2L else 3L
+    cls_levels <- if (is.factor(roc_data$Class)) levels(roc_data$Class) else unique(as.character(roc_data$Class))
+    n_classes <- max(1L, length(cls_levels))
+    curve_colors <- setNames(build_roc_palette(n_classes, settings$colorPalette), cls_levels)
+    legend_cols <- if (n_classes <= 2L) n_classes else 2L
 
-    plotData <- ggplot(roc_data, aes(x = FPR, y = TPR, color = Class)) +
-                geom_line(linewidth = 1) + 
+    plotData <- ggplot(roc_data, aes(x = FPR, y = TPR, color = Class))
+    if (!is.null(ci_ribbon_df) && is.data.frame(ci_ribbon_df) && nrow(ci_ribbon_df) > 0L) {
+        plotData <- plotData +
+            geom_ribbon(
+                data = ci_ribbon_df,
+                aes(x = FPR, ymin = TPR_low, ymax = TPR_high, fill = Class),
+                alpha = 0.16,
+                inherit.aes = FALSE,
+                show.legend = FALSE
+            ) +
+            scale_fill_manual(values = curve_colors)
+    }
+    plotData <- plotData +
+                geom_line(linewidth = 1) +
                 coord_equal() +
                 style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
                           minor.breaks = c(seq(0, 0.1, by = 0.01), seq(0.9, 1, by = 0.01)),
-                          guide = TRUE, 
+                          guide = TRUE,
                           xlab = "False Positive Rate (FPR) (1 - Specificity)",
                           ylab = "True Positive Rate (TPR) (Sensitivity)",
-                          theme = roc_theme_fn) + 
+                          theme = roc_theme_fn) +
                 geom_abline(slope = 1, intercept = 0, color = "#D3D3D3", alpha = 0.85, linetype="longdash") +
                 scale_color_manual(values = curve_colors, labels = auc_labels) +
                 theme(
@@ -170,15 +222,15 @@ plot_auc_roc_multiclass_training_single <- function(roc_data, auc_labels, settin
                 guides(color = guide_legend(ncol = legend_cols, byrow = TRUE)) +
                 labs(title = paste0("Multi-class ROC Curves for ", method),
                      subtitle = "Training set \u2014 One-vs-All",
-                     color = "Class (AUC)") 
+                     color = "Class (AUC)")
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
 
-    return(tmp_path) 
+    return(tmp_path)
 }
 
 
@@ -198,46 +250,82 @@ plot_auc_roc_training_probabilities <- function(trainingPredictions, outcome_map
     plot_df$.marker <- suppressWarnings(as.numeric(plot_df[[primary_code]]))
     # Explicit 0/1 indicator (1 = positive/primary class) so plotROC::geom_roc never inverts the curve
     plot_df$.disease <- as.integer(as.character(plot_df$obs) == primary_code)
-    plot_df <- plot_df[is.finite(plot_df$.marker) & !is.na(plot_df$.disease), , drop = FALSE]
+    plot_df$method <- as.character(plot_df$method)
+    plot_df <- plot_df[is.finite(plot_df$.marker) & !is.na(plot_df$.disease) & !is.na(plot_df$method), , drop = FALSE]
 
     if (nrow(plot_df) == 0L || length(unique(plot_df$.disease)) < 2L) {
         return(FALSE)
     }
 
-    n_methods <- max(1L, length(unique(plot_df$method)))
-    curve_colors <- build_roc_palette(n_methods, settings$colorPalette)
+    methods_vec <- sort(unique(plot_df$method))
+    n_methods <- max(1L, length(methods_vec))
+    curve_colors <- setNames(build_roc_palette(n_methods, settings$colorPalette), methods_vec)
     pos_lbl <- as.character(outcome_mapping_primary$class_original[1])
 
-    plotData <- ggplot(plot_df, aes(m = .marker, d = .disease, color = method)) + 
-        geom_roc(hjust = -0.4, vjust = 1.5, linealpha = 1, increasing = TRUE, pointsize = settings$pointSize, labelsize = settings$labelSize) + 
+    method_labels <- setNames(methods_vec, methods_vec)
+    ribbon_list <- list()
+    for (m in methods_vec) {
+        sub_df <- plot_df[plot_df$method == m, , drop = FALSE]
+        if (length(unique(sub_df$.disease)) >= 2L) {
+            roc_m <- tryCatch(
+                pROC::roc(response = sub_df$.disease, predictor = sub_df$.marker, levels = c(0L, 1L), direction = "<", quiet = TRUE),
+                error = function(e) NULL
+            )
+            if (!is.null(roc_m)) {
+                ci_m <- compute_roc_delong_ci(roc_m)
+                method_labels[m] <- format_auc_ci_label(m, ci_m$auc, ci_m)
+                rib_m <- compute_roc_ci_ribbon(roc_m, settings)
+                if (!is.null(rib_m) && nrow(rib_m) > 0L) {
+                    rib_m$method <- m
+                    ribbon_list[[m]] <- rib_m
+                }
+            }
+        }
+    }
+    ci_ribbon_df <- if (length(ribbon_list) > 0L) do.call(rbind, ribbon_list) else NULL
+
+    plotData <- ggplot(plot_df, aes(m = .marker, d = .disease, color = method))
+    if (!is.null(ci_ribbon_df) && nrow(ci_ribbon_df) > 0L) {
+        plotData <- plotData +
+            geom_ribbon(
+                data = ci_ribbon_df,
+                aes(x = FPR, ymin = TPR_low, ymax = TPR_high, fill = method),
+                alpha = 0.14,
+                inherit.aes = FALSE,
+                show.legend = FALSE
+            ) +
+            scale_fill_manual(values = curve_colors)
+    }
+    plotData <- plotData +
+        geom_roc(hjust = -0.4, vjust = 1.5, linealpha = 1, increasing = TRUE, pointsize = settings$pointSize, labelsize = settings$labelSize) +
         coord_equal() +
         style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
                   minor.breaks = c(seq(0, 0.1, by = 0.01), seq(0.9, 1, by = 0.01)),
-                  guide = TRUE, 
+                  guide = TRUE,
                   xlab = "False Positive Rate (FPR) (1 - Specificity)",
                   ylab = "True Positive Rate (TPR) (Sensitivity)",
-                  theme = roc_theme_fn) + 
+                  theme = roc_theme_fn) +
         geom_abline(slope = 1, intercept = 0, color = "#D3D3D3", alpha = 0.85, linetype="longdash") +
-        scale_color_manual(values = curve_colors) +
-        labs(title = paste0("ROC Curves — Positive class: ", pos_lbl),
+        scale_color_manual(values = curve_colors, labels = method_labels) +
+        labs(title = paste0("ROC Curves \u2014 Positive class: ", pos_lbl),
              subtitle = "Training set \u2014 Predicted Probabilities",
-             color = "Model") +
+             color = "Model (AUC / 95% DeLong CI)") +
         theme(
             text = element_text(size = settings$fontSize),
             legend.position = "bottom",
             legend.title = element_text(face = "bold"),
             plot.margin = margin(12, 18, 12, 12, "pt")
         ) +
-        guides(color = guide_legend(nrow = ceiling(n_methods / 4), byrow = TRUE))
+        guides(color = guide_legend(ncol = if (n_methods <= 2L) n_methods else 2L, byrow = TRUE))
 
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
 
-    return(tmp_path) 
+    return(tmp_path)
 }
 
 plot_auc_roc_testing_probabilities <- function(testingPredictions, outcome_mapping_primary, outcome_mapping_secondary, settings, tmp_hash){
@@ -253,46 +341,82 @@ plot_auc_roc_testing_probabilities <- function(testingPredictions, outcome_mappi
     plot_df$.marker <- suppressWarnings(as.numeric(plot_df$predictionObject))
     # Explicit 0/1 indicator (1 = positive/primary class) so plotROC::geom_roc never inverts the curve
     plot_df$.disease <- as.integer(as.character(plot_df$referenceData) == primary_code)
-    plot_df <- plot_df[is.finite(plot_df$.marker) & !is.na(plot_df$.disease), , drop = FALSE]
+    plot_df$method <- as.character(plot_df$method)
+    plot_df <- plot_df[is.finite(plot_df$.marker) & !is.na(plot_df$.disease) & !is.na(plot_df$method), , drop = FALSE]
 
     if (nrow(plot_df) == 0L || length(unique(plot_df$.disease)) < 2L) {
         return(FALSE)
     }
 
-    n_methods <- max(1L, length(unique(plot_df$method)))
-    curve_colors <- build_roc_palette(n_methods, settings$colorPalette)
+    methods_vec <- sort(unique(plot_df$method))
+    n_methods <- max(1L, length(methods_vec))
+    curve_colors <- setNames(build_roc_palette(n_methods, settings$colorPalette), methods_vec)
     pos_lbl <- as.character(outcome_mapping_primary$class_original[1])
 
-    plotData <- ggplot(plot_df, aes(m = .marker, d = .disease, color = method)) + 
-        geom_roc(hjust = -0.4, vjust = 1.5, linealpha = 1, increasing = TRUE, pointsize = settings$pointSize, labelsize = settings$labelSize) + 
+    method_labels <- setNames(methods_vec, methods_vec)
+    ribbon_list <- list()
+    for (m in methods_vec) {
+        sub_df <- plot_df[plot_df$method == m, , drop = FALSE]
+        if (length(unique(sub_df$.disease)) >= 2L) {
+            roc_m <- tryCatch(
+                pROC::roc(response = sub_df$.disease, predictor = sub_df$.marker, levels = c(0L, 1L), direction = "<", quiet = TRUE),
+                error = function(e) NULL
+            )
+            if (!is.null(roc_m)) {
+                ci_m <- compute_roc_delong_ci(roc_m)
+                method_labels[m] <- format_auc_ci_label(m, ci_m$auc, ci_m)
+                rib_m <- compute_roc_ci_ribbon(roc_m, settings)
+                if (!is.null(rib_m) && nrow(rib_m) > 0L) {
+                    rib_m$method <- m
+                    ribbon_list[[m]] <- rib_m
+                }
+            }
+        }
+    }
+    ci_ribbon_df <- if (length(ribbon_list) > 0L) do.call(rbind, ribbon_list) else NULL
+
+    plotData <- ggplot(plot_df, aes(m = .marker, d = .disease, color = method))
+    if (!is.null(ci_ribbon_df) && nrow(ci_ribbon_df) > 0L) {
+        plotData <- plotData +
+            geom_ribbon(
+                data = ci_ribbon_df,
+                aes(x = FPR, ymin = TPR_low, ymax = TPR_high, fill = method),
+                alpha = 0.14,
+                inherit.aes = FALSE,
+                show.legend = FALSE
+            ) +
+            scale_fill_manual(values = curve_colors)
+    }
+    plotData <- plotData +
+        geom_roc(hjust = -0.4, vjust = 1.5, linealpha = 1, increasing = TRUE, pointsize = settings$pointSize, labelsize = settings$labelSize) +
         coord_equal() +
         style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
                   minor.breaks = c(seq(0, 0.1, by = 0.01), seq(0.9, 1, by = 0.01)),
-                  guide = TRUE, 
+                  guide = TRUE,
                   xlab = "False Positive Rate (FPR) (1 - Specificity)",
                   ylab = "True Positive Rate (TPR) (Sensitivity)",
-                  theme = roc_theme_fn) + 
+                  theme = roc_theme_fn) +
         geom_abline(slope = 1, intercept = 0, color = "#D3D3D3", alpha = 0.85, linetype="longdash") +
-        scale_color_manual(values = curve_colors) +
-        labs(title = paste0("ROC Curves — Positive class: ", pos_lbl),
+        scale_color_manual(values = curve_colors, labels = method_labels) +
+        labs(title = paste0("ROC Curves \u2014 Positive class: ", pos_lbl),
              subtitle = "Testing set \u2014 Predicted Probabilities",
-             color = "Model") +
+             color = "Model (AUC / 95% DeLong CI)") +
         theme(
             text = element_text(size = settings$fontSize),
             legend.position = "bottom",
             legend.title = element_text(face = "bold"),
             plot.margin = margin(12, 18, 12, 12, "pt")
         ) +
-        guides(color = guide_legend(nrow = ceiling(n_methods / 4), byrow = TRUE))
+        guides(color = guide_legend(ncol = if (n_methods <= 2L) n_methods else 2L, byrow = TRUE))
 
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
 
-    return(tmp_path) 
+    return(tmp_path)
 }
 
 
@@ -364,8 +488,14 @@ plot_auc_roc_class_labels <- function(predictions, outcome_mapping_primary, outc
         return(FALSE)
     }
 
-    n_methods <- max(1L, length(unique(roc_plot_data$Method)))
-    curve_colors <- build_roc_palette(n_methods, settings$colorPalette)
+    methods_vec <- sort(unique(roc_plot_data$Method))
+    n_methods <- max(1L, length(methods_vec))
+    curve_colors <- setNames(build_roc_palette(n_methods, settings$colorPalette), methods_vec)
+    method_labels <- vapply(methods_vec, function(m) {
+        ci_m <- compute_roc_delong_ci(roc_list[[m]])
+        format_auc_ci_label(m, ci_m$auc, ci_m)
+    }, character(1))
+    names(method_labels) <- methods_vec
 
     plotData <- ggplot(roc_plot_data, aes(x = FPR, y = TPR, color = Method)) +
                 geom_line(linewidth = 1) +
@@ -382,14 +512,14 @@ plot_auc_roc_class_labels <- function(predictions, outcome_mapping_primary, outc
                     legend.title = element_text(face = "bold"),
                     plot.margin = margin(12, 18, 12, 12, "pt")
                 ) +
-                guides(color = guide_legend(nrow = ceiling(n_methods / 4), byrow = TRUE)) +
-                scale_color_manual(values = curve_colors)
+                guides(color = guide_legend(ncol = if (n_methods <= 2L) n_methods else 2L, byrow = TRUE)) +
+                scale_color_manual(values = curve_colors, labels = method_labels)
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = tempdir(), fileext = ".svg")
+    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
     svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
 
-    return(tmp_path) 
+    return(tmp_path)
 }

@@ -27,29 +27,53 @@ deployAPI <- function(pandora, options = list(host = "127.0.0.1", port = 8181)) 
     router$handle("GET", "/", pandora$handle$default)
 
     # Endpoint to get a list of available machine learning packages, useful for dynamic UI elements or validation
-    router$handle("GET", "/analysis/other/available-packages", pandora$handle$analysis$other$availablePackages, serializer = serializer_unboxed_json())
+    router$handle("GET", "/analysis/other/available-packages", pandora$handle$analysis$other$availablePackages, serializer = plumber::serializer_unboxed_json(null = "null", na = "null"))
 
     # Endpoints for specific analysis features:
     # SAM (Significance Analysis of Microarrays) for high-dimensional data
-    router$handle("GET", "/analysis/other/sam/render-options", pandora$handle$analysis$other$sam$renderOptions, serializer = serializer_unboxed_json())
-    router$handle("GET", "/analysis/other/sam/render-plot", pandora$handle$analysis$other$sam$renderPlot, serializer = serializer_unboxed_json())
+    router$handle(
+        "GET",
+        "/analysis/other/sam/render-options",
+        pandora_with_logged_endpoint("analysis", "SAM options configuration", pandora$handle$analysis$other$sam$renderOptions, log_success = FALSE),
+        serializer = plumber::serializer_unboxed_json(null = "null", na = "null")
+    )
+    router$handle(
+        "GET",
+        "/analysis/other/sam/render-plot",
+        pandora_with_logged_endpoint("analysis", "SAM differential expression analysis", pandora$handle$analysis$other$sam$renderPlot, log_success = TRUE),
+        serializer = plumber::serializer_unboxed_json(null = "null", na = "null")
+    )
 
     # CatBoost predictive modeling, with options for configuring the model and submitting data for prediction
-    router$handle("GET", "/analysis/other/predict/catboost/renderOptions", pandora$handle$analysis$other$predict$catboost$renderOptions, serializer = serializer_unboxed_json())
-    router$handle("GET", "/analysis/other/predict/catboost/submit", pandora$handle$analysis$other$predict$catboost$submit, serializer = serializer_unboxed_json())
+    router$handle(
+        "GET",
+        "/analysis/other/predict/catboost/renderOptions",
+        pandora_with_logged_endpoint("analysis", "CatBoost options configuration", pandora$handle$analysis$other$predict$catboost$renderOptions, log_success = FALSE),
+        serializer = plumber::serializer_unboxed_json(null = "null", na = "null")
+    )
+    router$handle(
+        "GET",
+        "/analysis/other/predict/catboost/submit",
+        pandora_with_logged_endpoint("analysis", "CatBoost gradient boosting training & evaluation", pandora$handle$analysis$other$predict$catboost$submit, log_success = TRUE),
+        serializer = plumber::serializer_unboxed_json(null = "null", na = "null")
+    )
 
     # Start the API server with the specified options, including host, port, and debug settings
     router$run(host = options$proxy_host, port = as.numeric(options$proxy_port), debug = options$debug)
 }
 
-# Cleanup: remove the uptime PID file if it exists, signaling a restart or fresh deployment
-if (file.exists(UPTIME_PID)) {
-    invisible(file.remove(UPTIME_PID))
-}
- 
-# Record the current time as the start time of the Pandora service, storing it in a designated PID file
+# Record the start time of the Pandora service atomically (safe under 2-worker simultaneous startup)
 pandora_started_at <- Sys.time()
-write(as.POSIXct(format(pandora_started_at), tz = "GMT"), UPTIME_PID)
+invisible(try({
+    pid_tmp <- paste0(UPTIME_PID, ".tmp.", Sys.getpid())
+    write(as.POSIXct(format(pandora_started_at), tz = "GMT"), pid_tmp)
+    invisible(file.rename(pid_tmp, UPTIME_PID))
+}, silent = TRUE))
 
-# Deploy the API using server-specific configurations
-deployAPI(pandora, pandoraConfig[[SERVER_NAME]]$server)
+# Deploy the API using server-specific configurations (PANDORA_PORT override supported)
+server_opts <- pandoraConfig[[SERVER_NAME]]$server
+port_override <- suppressWarnings(as.integer(Sys.getenv("PANDORA_PORT", unset = "")))
+if (!is.na(port_override) && port_override >= 1L && port_override <= 65535L) {
+    server_opts$proxy_port <- port_override
+}
+deployAPI(pandora, server_opts)

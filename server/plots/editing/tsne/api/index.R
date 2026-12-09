@@ -18,10 +18,10 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             interactiveData = NULL
         )
 
-        cache_dir <- if (exists("get_plots_cache_dir", mode = "function")) {
+        cache_dir <- if (exists("resolve_plots_cache_dir", mode = "function")) {
+            resolve_plots_cache_dir()
+        } else if (exists("get_plots_cache_dir", mode = "function")) {
             get_plots_cache_dir()
-        } else if (exists("PLOTS_CACHE_DIR")) {
-            PLOTS_CACHE_DIR
         } else {
             tempdir(check = TRUE)
         }
@@ -352,6 +352,8 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         }
 
 
+        settings <- normalize_clustering_settings(settings, default_space_mode = "embedding_2d", default_knn = 250L)
+
         force_refresh <- isTRUE(settings$forceRefresh) ||
             isTRUE(if ("forceRefresh" %in% names(args)) args$forceRefresh else FALSE) ||
             identical(tolower(trimws(as.character(if ("forceRefresh" %in% names(args)) args$forceRefresh else "")[1])), "true")
@@ -371,7 +373,7 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             if ("file_size" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$file_size) else "",
             if ("updated" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$updated) else ""
         ), collapse = "|")
-        cache_key_base <- paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_v2")
+        cache_key_base <- paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_v3")
 
         plot_unique_hash <- list(
             tsne_plot = list(
@@ -380,10 +382,12 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
 
             tsne_cluster_plot = digest::digest(paste0(cache_key_base, "_tsne_cluster_plot"), algo="md5", serialize=F),
             tsne_cluster_heatmap_plot = digest::digest(paste0(cache_key_base, "_tsne_cluster_heatmap_plot"), algo="md5", serialize=F),
+            cluster_marker_heatmap = digest::digest(paste0(cache_key_base, "_tsne_cluster_marker_heatmap"), algo="md5", serialize=F),
             cluster_features_means = digest::digest(paste0(cache_key_base, "_cluster_features_means"), algo="md5", serialize=F),
             cluster_features_means_separated = digest::digest(paste0(cache_key_base, "_cluster_features_means_separated"), algo="md5", serialize=F),
             saveObjectHash = digest::digest(paste0(cache_key_base, "_editing_tsne_render_plot"), algo="md5", serialize=F),
-            saveDatasetHash = digest::digest(paste0(cache_key_base, "_editing_tsne_dataset_export"), algo="md5", serialize=F)
+            saveDatasetHash = digest::digest(paste0(cache_key_base, "_editing_tsne_dataset_export"), algo="md5", serialize=F),
+            saveMarkerTableHash = digest::digest(paste0(cache_key_base, "_editing_tsne_marker_table"), algo="md5", serialize=F)
         )
 
         if(!is.null(settings$groupingVariables)){
@@ -405,12 +409,16 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             }
         }
 
-        resp_cache_path <- file.path(cache_dir, paste0("tsne_resp_v2_", digest::digest(cache_key_base, algo = "md5", serialize = FALSE), ".rds"))
+        resp_cache_path <- file.path(cache_dir, paste0("tsne_resp_v3_", digest::digest(cache_key_base, algo = "md5", serialize = FALSE), ".rds"))
         if (isTRUE(force_refresh)) {
             if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
         } else if (file.exists(resp_cache_path)) {
             resp_check <- tryCatch(readRDS(resp_cache_path), error = function(e) NULL)
-            if (is.list(resp_check) && isTRUE(resp_check$success)) {
+            ds_hash_ok <- !is.null(resp_check$message$saveDatasetHash) &&
+                file.exists(file.path(cache_dir, paste0(resp_check$message$saveDatasetHash, ".csv")))
+            mt_hash_ok <- is.null(resp_check$message$saveMarkerTableHash) ||
+                file.exists(file.path(cache_dir, paste0(resp_check$message$saveMarkerTableHash, ".csv")))
+            if (is.list(resp_check) && isTRUE(resp_check$success) && ds_hash_ok && mt_hash_ok) {
                 print("==> Serving request response from cache")
                 return(resp_check)
             }
@@ -421,33 +429,113 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             return(list(success = FALSE, message = FALSE, details = FALSE))
         }
 
-        fileHeader <- jsonlite::fromJSON(selectedFileDetails[1,]$details)
-        fileHeader <- plyr::ldply (fileHeader$header$formatted, data.frame)
-        fileHeader <- subset (fileHeader, select = -c(.id))
+        fileHeaderRaw <- jsonlite::fromJSON(selectedFileDetails[1,]$details)
+        fmt_hdr <- fileHeaderRaw$header$formatted
+        if (is.null(fmt_hdr) || length(fmt_hdr) == 0L) {
+            fileHeader <- data.frame(
+                original = character(0),
+                position = numeric(0),
+                remapped = character(0),
+                unique_count = numeric(0),
+                stringsAsFactors = FALSE
+            )
+        } else if (is.data.frame(fmt_hdr)) {
+            fileHeader <- as.data.frame(fmt_hdr, stringsAsFactors = FALSE)
+        } else {
+            fmt_rows <- lapply(fmt_hdr, function(el) {
+                if (is.null(el) || length(el) == 0L) return(NULL)
+                if (is.atomic(el) && !is.null(names(el))) el <- as.list(el)
+                if (!is.list(el) || length(el) == 0L) return(NULL)
+                el_clean <- lapply(el, function(v) {
+                    if (is.null(v) || length(v) == 0L) return(NA)
+                    if (is.list(v)) {
+                        v <- unlist(v, use.names = FALSE)
+                        if (length(v) == 0L) return(NA)
+                    }
+                    v[[1L]]
+                })
+                if (length(el_clean) == 0L) return(NULL)
+                as.data.frame(el_clean, stringsAsFactors = FALSE)
+            })
+            fmt_rows <- Filter(Negate(is.null), fmt_rows)
+            fileHeader <- if (length(fmt_rows) > 0L) {
+                as.data.frame(data.table::rbindlist(fmt_rows, fill = TRUE), stringsAsFactors = FALSE)
+            } else {
+                data.frame(original = character(0), position = numeric(0), remapped = character(0), unique_count = numeric(0), stringsAsFactors = FALSE)
+            }
+        }
+        if (".id" %in% names(fileHeader)) {
+            fileHeader$.id <- NULL
+        }
+        for (req_col in c("remapped", "original")) {
+            if (!(req_col %in% names(fileHeader))) {
+                fileHeader[[req_col]] <- if (nrow(fileHeader) == 0L) character(0) else NA_character_
+            }
+            if (is.data.frame(fileHeader[[req_col]])) {
+                df_col <- fileHeader[[req_col]]
+                fileHeader[[req_col]] <- if (ncol(df_col) == 0L) {
+                    rep(NA_character_, nrow(fileHeader))
+                } else {
+                    vapply(seq_len(nrow(df_col)), function(i) {
+                        v <- unlist(df_col[i, , drop = FALSE], recursive = TRUE, use.names = FALSE)
+                        if (length(v) > 0L) v <- v[!is.na(v)]
+                        if (length(v) == 0L) return(NA_character_)
+                        as.character(v[[1L]])
+                    }, character(1))
+                }
+            } else if (is.list(fileHeader[[req_col]])) {
+                fileHeader[[req_col]] <- vapply(fileHeader[[req_col]], function(v) {
+                    if (is.null(v) || length(v) == 0L) return(NA_character_)
+                    if (is.list(v)) {
+                        v <- unlist(v, use.names = FALSE)
+                        if (length(v) == 0L) return(NA_character_)
+                    }
+                    as.character(v[[1L]])
+                }, character(1))
+            } else {
+                fileHeader[[req_col]] <- as.character(fileHeader[[req_col]])
+            }
+            fileHeader[[req_col]][is.na(fileHeader[[req_col]])] <- ""
+        }
+        for (req_col in c("unique_count", "position")) {
+            if (!(req_col %in% names(fileHeader))) {
+                fileHeader[[req_col]] <- if (nrow(fileHeader) == 0L) numeric(0) else NA_real_
+            }
+            if (is.data.frame(fileHeader[[req_col]])) {
+                df_col <- fileHeader[[req_col]]
+                fileHeader[[req_col]] <- if (ncol(df_col) == 0L) {
+                    rep(NA_real_, nrow(fileHeader))
+                } else {
+                    vapply(seq_len(nrow(df_col)), function(i) {
+                        v <- unlist(df_col[i, , drop = FALSE], recursive = TRUE, use.names = FALSE)
+                        if (length(v) > 0L) v <- v[!is.na(v)]
+                        if (length(v) == 0L) return(NA_real_)
+                        suppressWarnings(as.numeric(v[[1L]]))
+                    }, numeric(1))
+                }
+            } else if (is.list(fileHeader[[req_col]])) {
+                fileHeader[[req_col]] <- vapply(fileHeader[[req_col]], function(v) {
+                    if (is.null(v) || length(v) == 0L) return(NA_real_)
+                    if (is.list(v)) {
+                        v <- unlist(v, use.names = FALSE)
+                        if (length(v) == 0L) return(NA_real_)
+                    }
+                    suppressWarnings(as.numeric(v[[1L]]))
+                }, numeric(1))
+            } else {
+                fileHeader[[req_col]] <- suppressWarnings(as.numeric(fileHeader[[req_col]]))
+            }
+        }
 
-        fileHeader <- fileHeader %>% mutate(unique_count = as.numeric(unique_count)) %>% mutate(position = as.numeric(position))
-        fileHeader$remapped = as.character(fileHeader$remapped)
-        fileHeader$original = as.character(fileHeader$original)
-
+        auto_select_cols <- is_null(settings$selectedColumns)
         if(!is.null(settings$groupingVariables)){
             settings$groupingVariables <- fileHeader %>% filter(remapped %in% settings$groupingVariables)
             settings$groupingVariables <- settings$groupingVariables$remapped
         }
 
-        # If no columns are selected, select by cutoff size
-        if(is_null(settings$selectedColumns)) {
-            cutoff_n <- max(2L, as.integer(settings$cutOffColumnSize))
-            selectedColumns <- fileHeader %>%
-                arrange(desc(unique_count), position) %>%
-                slice_head(n = cutoff_n) %>%
-                arrange(position) %>%
-                select(remapped)
-            settings$selectedColumns <- selectedColumns$remapped
-        }
-
         # Remove grouping variables from selectedColumns, excludedColumns, and colorVariables
         if(!is_null(settings$groupingVariables)) {
-            if(!is_null(settings$selectedColumns)) {
+            if(!auto_select_cols && !is_null(settings$selectedColumns)) {
                 settings$selectedColumns <- setdiff(settings$selectedColumns, settings$groupingVariables)
             }
             if(!is_null(settings$excludedColumns)) {
@@ -459,7 +547,7 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         }
 
         # Remove any excluded columns from selected columns
-        if(!is_null(settings$excludedColumns)) {
+        if(!auto_select_cols && !is_null(settings$excludedColumns)) {
             settings$selectedColumns <- setdiff(settings$selectedColumns, settings$excludedColumns)
         }
 
@@ -470,11 +558,53 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         dataset <- loadDataFromFileSystem(selectedFilePath, header = T, sep = ',', stringsAsFactors = FALSE, data.table = FALSE, retype = FALSE)
         message("==> Completed Step 4: Dataset loaded in ", Sys.time() - step_time)
 
+        # Drop wholly non-numeric candidate feature columns (e.g. string sample_id) before castAllStringsToNA() and complete.cases()
+        # while keeping full `dataset` intact for build_sample_labels() and preserving groupingVariables/colorVariables
+        cand_pool <- if (auto_select_cols) {
+            setdiff(fileHeader$remapped, unique(c(settings$groupingVariables, settings$excludedColumns)))
+        } else {
+            as.character(settings$selectedColumns)
+        }
+        cand_cols <- intersect(as.character(cand_pool), names(dataset))
+        if (length(cand_cols) > 0L) {
+            is_num_cand <- vapply(cand_cols, function(cn) {
+                col <- dataset[[cn]]
+                if (is.numeric(col) || is.integer(col)) {
+                    any(is.finite(col))
+                } else if (is.logical(col)) {
+                    FALSE
+                } else {
+                    any(is.finite(suppressWarnings(as.numeric(as.character(col)))))
+                }
+            }, logical(1))
+            valid_num_cols <- cand_cols[is_num_cand]
+        } else {
+            valid_num_cols <- character(0)
+        }
+
+        if (auto_select_cols) {
+            cutoff_n <- max(2L, as.integer(settings$cutOffColumnSize))
+            selectedColumns <- fileHeader %>%
+                filter(remapped %in% valid_num_cols) %>%
+                arrange(desc(unique_count), position) %>%
+                slice_head(n = cutoff_n) %>%
+                arrange(position) %>%
+                select(remapped)
+            settings$selectedColumns <- selectedColumns$remapped
+        } else {
+            settings$selectedColumns <- valid_num_cols
+        }
+        if (is.null(settings$selectedColumns) || length(settings$selectedColumns) < 2L) {
+            print("==> Not enough numeric columns to proceed with t-SNE analysis")
+            return(list(success = FALSE, message = FALSE, details = FALSE))
+        }
+
         # Filtering dataset (retain selectedColumns, groupingVariables, AND colorVariables)
         message("==> Step 5: Filtering dataset")
         step_time <- Sys.time()
         keep_cols <- unique(c(settings$selectedColumns, settings$groupingVariables, settings$colorVariables))
         dataset_filtered <- dataset[, names(dataset) %in% keep_cols, drop = FALSE]
+        canonical_cols <- names(dataset_filtered)
         kept_rows <- seq_len(nrow(dataset))
         message("==> Completed Step 5: Dataset filtered in ", Sys.time() - step_time)
         print(paste("==> Selected Columns 1: ", length(settings$selectedColumns), 
@@ -485,10 +615,11 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         # Casting non-numeric values to NA
         message("==> Step 6: Casting non-numeric values to NA")
         step_time <- Sys.time()
-        vars_to_cast <- unique(c(settings$colorVariables, settings$groupingVariables))
+        vars_to_cast <- unique(c(settings$groupingVariables, setdiff(settings$colorVariables, settings$selectedColumns)))
         if (is.null(vars_to_cast) || length(vars_to_cast) == 0L){
             vars_to_cast <- character(0)
         } else {
+            vars_to_cast <- as.character(vars_to_cast)
             print(paste("==> Preserving non-numeric columns: ", paste(vars_to_cast, collapse = ", ")))
         }
         dataset_filtered <- castAllStringsToNA(dataset_filtered, vars_to_cast)
@@ -524,6 +655,8 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
                                                     settings$groupingVariables, 
                                                     exclude_pp)
             dataset_filtered <- preProcessMapping$datasetData
+            ordered_cols <- c(intersect(canonical_cols, names(dataset_filtered)), setdiff(names(dataset_filtered), canonical_cols))
+            dataset_filtered <- dataset_filtered[, ordered_cols, drop = FALSE]
             print(paste("==> Selected Columns 4.1: ", length(settings$selectedColumns), 
                         " Dataset columns: ", ncol(dataset_filtered), 
                         " Dataset rows: ", nrow(dataset_filtered)))
@@ -585,6 +718,31 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         res.data$tsne_plot[["main_plot"]]$png <- convertSVGtoPNG(tmp_path)
         message("==> Completed Step 17: SVG to PNG conversion in ", Sys.time() - step_time)
 
+        resolve_info_col_name <- function(remapped_id) {
+            if (is.null(remapped_id) || length(remapped_id) != 1L) {
+                return(character(0))
+            }
+            rid <- as.character(remapped_id)
+            if (is.na(rid) || !nzchar(rid)) {
+                return(character(0))
+            }
+            if (!is.null(tsne_calc$orig_by_remapped) && !is.null(names(tsne_calc$orig_by_remapped)) &&
+                rid %in% names(tsne_calc$orig_by_remapped)) {
+                val <- as.character(unname(tsne_calc$orig_by_remapped[[rid]])[1L])
+                if (!is.na(val) && nzchar(trimws(val))) {
+                    return(val)
+                }
+                return(rid)
+            }
+            hits <- fileHeader$original[fileHeader$remapped %in% rid]
+            if (length(hits) > 0L) {
+                h <- as.character(hits[1L])
+                if (!is.na(h) && nzchar(trimws(h))) return(h)
+                return(rid)
+            }
+            character(0)
+        }
+
         # Processing color variables
         if (!is.null(settings$colorVariables)) {
             message("==> Step 18: Processing color variables")
@@ -599,10 +757,9 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
                     sub_step_time <- Sys.time()
                     
                     # Continue with processing if found
-                    coloringVariable <- fileHeader %>% filter(remapped == colorVariable)
-                    coloringVariable <- coloringVariable$original
+                    coloringVariable <- resolve_info_col_name(colorVariable)
                     
-                    if (coloringVariable %in% colnames(tsne_calc$info.norm)) {
+                    if (length(coloringVariable) == 1L && coloringVariable %in% colnames(tsne_calc$info.norm)) {
                         message(paste("==> Step 18.2: Found colorVariable", coloringVariable, "in tsne_calc$info.norm"))
                         color_plot_time <- Sys.time()
                         
@@ -641,8 +798,11 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
                 group_step_time <- Sys.time()
                 
                 # groupVariable is remapped value
-                groupingVariable <- fileHeader %>% filter(remapped %in% groupVariable)
-                groupingVariable <- groupingVariable$original
+                groupingVariable <- resolve_info_col_name(groupVariable)
+                if (length(groupingVariable) != 1L || !(groupingVariable %in% colnames(tsne_calc$info.norm))) {
+                    print(paste("Warning: groupVariable", groupVariable, "not found in tsne_calc$info.norm"))
+                    next
+                }
                 
                 # Generate t-SNE plot for grouping variable
                 tmp_path <- plot_tsne(tsne_calc$info.norm, groupingVariable, settings, plot_unique_hash$tsne_plot[[groupVariable]])
@@ -659,13 +819,11 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
                     for (colorVariable in settings$colorVariables) {
                         message(paste("==> Processing colorVariable:", colorVariable, "for groupVariable:", groupVariable))
                         
-                        coloringVariable <- fileHeader %>% filter(remapped %in% colorVariable)
-                        coloringVariable <- coloringVariable$original
-                        if (length(coloringVariable) == 0L || !(coloringVariable[1] %in% colnames(tsne_calc$info.norm))) {
+                        coloringVariable <- resolve_info_col_name(colorVariable)
+                        if (length(coloringVariable) != 1L || !(coloringVariable %in% colnames(tsne_calc$info.norm))) {
                             print(paste("Warning: colorVariable", colorVariable, "not found in tsne_calc$info.norm"))
                             next
                         }
-                        coloringVariable <- coloringVariable[1]
                         
                         # Generate color-by plot for current grouping and color variables
                         tmp_path_c <- plot_tsne_color_by(tsne_calc$info.norm, groupingVariable, coloringVariable, settings, plot_unique_hash$tsne_plot[[paste0(groupVariable, colorVariable)]])
@@ -683,135 +841,79 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             message("==> Completed Step 19: Grouping variable processing in ", Sys.time() - step_time)
         }
 
-        print(paste0("===> Clustering using ", settings$clusterType))
+        print(paste0("===> Clustering using ", settings$clusterType, " (", settings$clusterSpace, ")"))
         set.seed(settings$seed)
         clustering_time <- Sys.time()
 
-        run_louvain_grid <- function() {
-            in_range <- list()
-            all_candidates <- list()
-            min_target <- min(settings$target_clusters_range)
-            max_target <- max(settings$target_clusters_range)
-
-            for (res_increment in settings$resolution_increments) {
-                for (min_modularity in settings$min_modularities) {
-                    loop_time <- Sys.time()
-                    tmp <- tryCatch(
-                        cluster_tsne_knn_louvain(tsne_calc$info.norm, tsne_calc$tsne.norm, settings, res_increment, min_modularity),
-                        error = function(e) {
-                            message("===> WARNING: Louvain iteration failed: ", conditionMessage(e))
-                            NULL
-                        }
-                    )
-                    if (is.null(tmp)) next
-                    all_candidates[[length(all_candidates) + 1L]] <- tmp
-
-                    if (tmp$num_clusters < min_target || tmp$num_clusters > max_target) {
-                        message("===> INFO: Skipping cluster with ", tmp$num_clusters, " clusters")
-                        next
-                    }
-
-                    in_range[[length(in_range) + 1L]] <- tmp
-                    message("==> Completed Louvain clustering iteration in ", Sys.time() - loop_time)
-                }
-            }
-
-            # Fallback to closest clustering(s) if no run hit target_clusters_range
-            if (length(in_range) == 0L && length(all_candidates) > 0L) {
-                message("===> WARNING: No Louvain runs landed in target_clusters_range [", min_target, ", ", max_target, "]; falling back to closest candidate(s).")
-                dists <- vapply(all_candidates, function(cand) {
-                    k <- cand$num_clusters
-                    if (k < min_target) min_target - k else if (k > max_target) k - max_target else 0
-                }, numeric(1))
-                in_range <- all_candidates[dists == min(dists)]
-            }
-
-            if (length(in_range) == 0L) {
-                stop("No valid Louvain clustering results produced.")
-            }
-
-            select_time <- Sys.time()
-            selected <- if (settings$pickBestClusterMethod == "Modularity") {
-                pick_best_cluster_modularity(in_range)
-            } else if (settings$pickBestClusterMethod == "Silhouette") {
-                pick_best_cluster_silhouette(in_range)
-            } else if (settings$pickBestClusterMethod == "Overall") {
-                pick_best_cluster_overall(in_range, tsne_calc)
-            } else if (settings$pickBestClusterMethod == "SIMON") {
-                if (is.null(settings$selectedColumnsSIMON)) {
-                    settings$selectedColumnsSIMON <- settings$selectedColumns
-                    print(paste0("===> SIMON: Using selectedColumns: ", paste(settings$selectedColumnsSIMON, collapse = ", ")))
-                }
-                pick_best_cluster_simon(dataset_aligned, in_range, tsne_calc, settings)$tsne_clust
-            } else {
-                pick_best_cluster_modularity(in_range)
-            }
-            message("==> Completed best cluster selection in ", Sys.time() - select_time)
-            return(selected)
-        }
-
-        if (settings$clusterType == "Hierarchical") {
-            message("==> Step 20: Hierarchical clustering")
-            cluster_time <- Sys.time()
-            tsne_clust <- cluster_tsne_hierarchical(tsne_calc$info.norm, tsne_calc$tsne.norm, settings)
-            message("==> Completed Hierarchical clustering in ", Sys.time() - cluster_time)
-
-        } else if (settings$clusterType == "Mclust") {
-            message("==> Step 20: Mclust clustering")
-            cluster_time <- Sys.time()
-            tsne_clust <- cluster_tsne_mclust(tsne_calc$info.norm, tsne_calc$tsne.norm, settings)
-            message("==> Completed Mclust clustering in ", Sys.time() - cluster_time)
-
-        } else if (settings$clusterType == "Density") {
-            message("==> Step 20: Density clustering")
-            cluster_time <- Sys.time()
-            tsne_clust <- cluster_tsne_density(tsne_calc$info.norm, tsne_calc$tsne.norm, settings)
-            message("==> Completed Density clustering in ", Sys.time() - cluster_time)
-
+        emb_2d <- tsne_calc$tsne.norm$Y[, 1:2, drop = FALSE]
+        cluster_coords <- if (identical(settings$clusterSpace, "high_dim") && !is.null(tsne_calc$high_dim_matrix)) {
+            tsne_calc$high_dim_matrix
         } else {
-            message("==> Step 20: Louvain clustering")
-            tsne_clust <- run_louvain_grid()
+            emb_2d
         }
+        tsne_clust <- run_editing_clustering(
+            info_df = tsne_calc$info.norm,
+            cluster_coords = cluster_coords,
+            emb_2d = emb_2d,
+            dim1_col = "tsne1",
+            dim2_col = "tsne2",
+            dataset_aligned = dataset_aligned,
+            calc_obj = tsne_calc,
+            settings = settings
+        )
 
         message("==> Completed Step 20: Clustering in ", Sys.time() - clustering_time)
 
-
+        res.data$clusterSpace <- settings$clusterSpace
+        res.data$clusteringMethod <- settings$clusterType
         res.data$avg_silhouette_score <- if (is.numeric(tsne_clust$avg_silhouette_score) && is.finite(tsne_clust$avg_silhouette_score)) {
             round(tsne_clust$avg_silhouette_score, 2)
         } else {
             NA
         }
+        res.data$modularity <- if (is.numeric(tsne_clust$modularity) && is.finite(tsne_clust$modularity)) {
+            round(tsne_clust$modularity, 4)
+        } else {
+            NA_real_
+        }
+        res.data$num_clusters <- as.integer(tsne_clust$num_clusters)
 
         ## Attach pandora_cluster strictly to the surviving (aligned) rows even after na.omit()
         dataset_with_clusters <- dataset_aligned
+        dwc_cols <- as.character(names(dataset_with_clusters))
+        mapped_names <- dwc_cols
+        if (!is.null(tsne_calc$orig_by_remapped) && length(tsne_calc$orig_by_remapped) > 0L && !is.null(names(tsne_calc$orig_by_remapped))) {
+            hit <- dwc_cols %in% names(tsne_calc$orig_by_remapped)
+            mapped_names[hit] <- as.character(unname(tsne_calc$orig_by_remapped[dwc_cols[hit]]))
+            if (any(!hit) && !is.null(fileHeader) && is.data.frame(fileHeader) && all(c("remapped", "original") %in% names(fileHeader))) {
+                mapped_names[!hit] <- as.character(plyr::mapvalues(dwc_cols[!hit], from = fileHeader$remapped, to = fileHeader$original, warn_missing = FALSE))
+            }
+        } else if (!is.null(fileHeader) && is.data.frame(fileHeader) && all(c("remapped", "original") %in% names(fileHeader))) {
+            mapped_names <- as.character(plyr::mapvalues(dwc_cols, from = fileHeader$remapped, to = fileHeader$original, warn_missing = FALSE))
+        }
+        bad_mapped <- is.na(mapped_names) | !nzchar(trimws(mapped_names))
+        if (any(bad_mapped)) {
+            mapped_names[bad_mapped] <- dwc_cols[bad_mapped]
+        }
+        if (anyDuplicated(mapped_names)) {
+            mapped_names <- make.unique(mapped_names, sep = "_")
+        }
+        names(dataset_with_clusters) <- mapped_names
+        if ("pandora_cluster" %in% names(dataset_with_clusters)) {
+            orig_target <- utils::tail(make.unique(c(names(dataset_with_clusters), "pandora_cluster_orig"), sep = "_"), 1L)
+            names(dataset_with_clusters)[names(dataset_with_clusters) == "pandora_cluster"] <- orig_target
+        }
         if(nrow(dataset_with_clusters) == nrow(tsne_clust$info.norm)){
-            dataset_with_clusters$pandora_cluster <- tsne_clust$info.norm$pandora_cluster
+            dataset_with_clusters$pandora_cluster <- as.character(tsne_clust$info.norm$pandora_cluster)
+            dataset_with_clusters <- remove_outliers_safe(dataset_with_clusters, settings)
         }
 
-
-        # Renaming column names to their original values
-        message("==> Step 21: Renaming column names to originals")
-        rename_time <- Sys.time()
-        names(dataset_with_clusters) <- plyr::mapvalues(names(dataset_with_clusters), from = fileHeader$remapped, to = fileHeader$original, warn_missing = FALSE)
-        message("==> Completed Step 21: Column renaming in ", Sys.time() - rename_time)
-
-        # Removing outliers from dataset with clusters
-        message("==> Step 22: Removing outliers from dataset_with_clusters")
-        outlier_removal_time <- Sys.time()
-        dataset_with_clusters <- remove_outliers(dataset_with_clusters, settings)
-        message("==> Completed Step 22: Outlier removal for dataset_with_clusters in ", Sys.time() - outlier_removal_time)
-
-        # Removing outliers from data for heatmap
-        message("==> Step 23: Removing outliers from data_for_heatmap")
-        heatmap_outlier_time <- Sys.time()
-        data_for_heatmap <- remove_outliers(tsne_clust$info.norm, settings)
-        message("==> Completed Step 23: Outlier removal for data_for_heatmap in ", Sys.time() - heatmap_outlier_time)
-
+        data_for_heatmap <- remove_outliers_safe(tsne_clust$info.norm, settings)
 
         # Plotting clustered t-SNE
         message("==> Step 24: Plotting clustered t-SNE")
         tsne_plot_time <- Sys.time()
-        tmp_path <- plot_clustered_tsne(tsne_clust$info.norm, tsne_clust$cluster_data, settings, plot_unique_hash$tsne_cluster_plot)
+        tmp_path <- plot_clustered_embedding(tsne_clust$info.norm, tsne_clust$cluster_data, "tsne1", "tsne2", "t-SNE dimension 1", "t-SNE dimension 2", settings, plot_unique_hash$tsne_cluster_plot)
         res.data$tsne_cluster_plot <- optimizeSVGFile(tmp_path)
         res.data$tsne_cluster_plot_png <- convertSVGtoPNG(tmp_path)
         message("==> Completed Step 24: Clustered t-SNE plot generation in ", Sys.time() - tsne_plot_time)
@@ -819,7 +921,7 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         # Generating cluster heatmap
         message("==> Step 25: Generating cluster heatmap")
         heatmap_time <- Sys.time()
-        tmp_path <- cluster_heatmap(data_for_heatmap, settings, plot_unique_hash$tsne_cluster_heatmap_plot, fileHeader = fileHeader)
+        tmp_path <- cluster_heatmap_shared(data_for_heatmap, settings, plot_unique_hash$tsne_cluster_heatmap_plot, fileHeader = fileHeader, orig_by_remapped = tsne_calc$orig_by_remapped)
         if (!isFALSE(tmp_path) && !is.null(tmp_path)) {
             res.data$tsne_cluster_heatmap_plot <- optimizeSVGFile(tmp_path)
             res.data$tsne_cluster_heatmap_plot_png <- convertSVGtoPNG(tmp_path)
@@ -829,7 +931,7 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         # Plotting cluster feature means
         message("==> Step 26: Plotting cluster feature means")
         feature_means_time <- Sys.time()
-        tmp_path <- plot_cluster_features_means(data_for_heatmap, settings, plot_unique_hash$cluster_features_means, fileHeader = fileHeader)
+        tmp_path <- plot_cluster_features_means_shared(data_for_heatmap, settings, plot_unique_hash$cluster_features_means, fileHeader = fileHeader, orig_by_remapped = tsne_calc$orig_by_remapped)
         if (!isFALSE(tmp_path) && !is.null(tmp_path)) {
             res.data$cluster_features_means <- optimizeSVGFile(tmp_path)
             res.data$cluster_features_means_png <- convertSVGtoPNG(tmp_path)
@@ -839,12 +941,55 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         # Plotting separated cluster feature means
         message("==> Step 27: Plotting separated cluster feature means")
         separated_means_time <- Sys.time()
-        tmp_path <- plot_cluster_features_means_separated(data_for_heatmap, settings, plot_unique_hash$cluster_features_means_separated, fileHeader = fileHeader)
+        tmp_path <- plot_cluster_features_means_separated_shared(data_for_heatmap, settings, plot_unique_hash$cluster_features_means_separated, fileHeader = fileHeader, orig_by_remapped = tsne_calc$orig_by_remapped)
         if (!isFALSE(tmp_path) && !is.null(tmp_path)) {
             res.data$cluster_features_means_separated <- optimizeSVGFile(tmp_path)
             res.data$cluster_features_means_separated_png <- convertSVGtoPNG(tmp_path)
         }
         message("==> Completed Step 27: Separated cluster feature means plot generation in ", Sys.time() - separated_means_time)
+
+        # One-vs-rest Wilcoxon + Kruskal BH-FDR marker differential table & top-marker heatmap
+        feat_cols_tsne <- character(0)
+        if (!is.null(tsne_calc$feature_cols_orig) && length(tsne_calc$feature_cols_orig) > 0L) {
+            feat_cols_tsne <- intersect(as.character(tsne_calc$feature_cols_orig), names(data_for_heatmap))
+        }
+        if (length(feat_cols_tsne) == 0L && !is.null(tsne_calc$feature_cols)) {
+            fc_chr <- as.character(tsne_calc$feature_cols)
+            mapped_fc <- plyr::mapvalues(fc_chr, from = fileHeader$remapped, to = fileHeader$original, warn_missing = FALSE)
+            if (anyDuplicated(mapped_fc)) {
+                mapped_fc <- make.unique(as.character(mapped_fc), sep = "_")
+            }
+            feat_cols_tsne <- intersect(as.character(mapped_fc), names(data_for_heatmap))
+            if (length(feat_cols_tsne) == 0L) {
+                feat_cols_tsne <- intersect(fc_chr, names(data_for_heatmap))
+            }
+        }
+        if (length(feat_cols_tsne) == 0L && !is.null(tsne_calc$tsne_columns)) {
+            feat_cols_tsne <- intersect(as.character(tsne_calc$tsne_columns), names(data_for_heatmap))
+        }
+        marker_res <- compute_cluster_marker_differential(
+            feature_df = data_for_heatmap,
+            cluster_vec = data_for_heatmap$pandora_cluster,
+            feat_cols = feat_cols_tsne
+        )
+        res.data$markerTable <- marker_res$json_table
+        res.data$markerSummary <- marker_res$summary
+
+        tmp_path <- plot_cluster_marker_heatmap(
+            feature_df = data_for_heatmap,
+            cluster_vec = data_for_heatmap$pandora_cluster,
+            marker_table = marker_res$full_table,
+            feat_cols = feat_cols_tsne,
+            settings = settings,
+            tmp_hash = plot_unique_hash$cluster_marker_heatmap
+        )
+        if (!isFALSE(tmp_path) && !is.null(tmp_path)) {
+            res.data$cluster_marker_heatmap <- optimizeSVGFile(tmp_path)
+            res.data$cluster_marker_heatmap_png <- convertSVGtoPNG(tmp_path)
+        } else {
+            res.data$cluster_marker_heatmap <- FALSE
+            res.data$cluster_marker_heatmap_png <- FALSE
+        }
 
         # Build compact interactive scatter payload for client-side lasso/cohort selection (2.4)
         res.data$interactiveData <- tryCatch({
@@ -868,8 +1013,8 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
                 if (!is.null(settings$groupingVariables) && length(settings$groupingVariables) > 0L) {
                     for (remapped_grp in settings$groupingVariables) {
                         if (!(remapped_grp %in% names(dataset))) next
-                        mi <- match(remapped_grp, fileHeader$remapped)
-                        orig_grp <- if (!is.na(mi) && nzchar(fileHeader$original[mi])) as.character(fileHeader$original[mi]) else as.character(remapped_grp)
+                        orig_grp <- resolve_info_col_name(remapped_grp)
+                        if (length(orig_grp) != 1L || !nzchar(orig_grp)) orig_grp <- as.character(remapped_grp)
                         groups_map[[orig_grp]] <- I(as.character(dataset[kept_rows, remapped_grp, drop = TRUE]))
                     }
                 }
@@ -878,8 +1023,8 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
                 if (!is.null(settings$colorVariables) && length(settings$colorVariables) > 0L) {
                     for (remapped_col in settings$colorVariables) {
                         if (!(remapped_col %in% names(dataset))) next
-                        mi <- match(remapped_col, fileHeader$remapped)
-                        orig_col <- if (!is.na(mi) && nzchar(fileHeader$original[mi])) as.character(fileHeader$original[mi]) else as.character(remapped_col)
+                        orig_col <- resolve_info_col_name(remapped_col)
+                        if (length(orig_col) != 1L || !nzchar(orig_col)) orig_col <- as.character(remapped_col)
                         num_vals <- round(suppressWarnings(as.numeric(dataset[kept_rows, remapped_col, drop = TRUE])), 4)
                         num_vals[!is.finite(num_vals)] <- NA_real_
                         color_map[[orig_col]] <- I(num_vals)
@@ -931,7 +1076,8 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             # The original dataset enriched with the cluster assignments from the t-SNE clustering process, where each row now belongs to a cluster.
             dataset_with_clusters = dataset_with_clusters,
             # The data prepared for heatmap visualization, usually consisting of the clustered t-SNE output with additional features used for heatmap plotting.
-            heatmap_data = data_for_heatmap
+            heatmap_data = data_for_heatmap,
+            marker_table = marker_res$full_table
         )
 
         # Conditionally include raw and filtered datasets if size is under 500MB
@@ -945,12 +1091,44 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         safe_atomic_save_rdata(processingData, tmp_path)
         res.data$saveObjectHash = substr(basename(tmp_path), 1, nchar(basename(tmp_path))-6)
 
-        tmp_path <- tempfile(pattern = plot_unique_hash[["saveDatasetHash"]], tmpdir = cache_dir, fileext = ".csv")
-        safe_atomic_write_csv(dataset_with_clusters, tmp_path)
-        res.data$saveDatasetHash = substr(basename(tmp_path), 1, nchar(basename(tmp_path))-4)
+        ds_csv_path <- file.path(cache_dir, paste0(plot_unique_hash[["saveDatasetHash"]], ".csv"))
+        safe_atomic_write_csv(dataset_with_clusters, ds_csv_path)
+        res.data$saveDatasetHash <- plot_unique_hash[["saveDatasetHash"]]
+
+        mt_csv_path <- file.path(cache_dir, paste0(plot_unique_hash[["saveMarkerTableHash"]], ".csv"))
+        safe_atomic_write_csv(marker_res$full_table, mt_csv_path)
+        res.data$saveMarkerTableHash <- plot_unique_hash[["saveMarkerTableHash"]]
+
+        cl_vals <- sort_cluster_labels_numeric(as.character(dataset_with_clusters$pandora_cluster))
+        res.data$simonHandoff <- list(
+            saveDatasetHash = res.data$saveDatasetHash,
+            outcomeColumn = "pandora_cluster",
+            nRows = as.integer(nrow(dataset_with_clusters)),
+            nCols = as.integer(ncol(dataset_with_clusters)),
+            nClusters = as.integer(length(cl_vals)),
+            clusters = I(as.character(cl_vals)),
+            downloadUrl = paste0("/plots/general/download-saved-object?objectHash=", res.data$saveDatasetHash, "&downloadFilename=tsne_clustered_dataset"),
+            tempPathUrl = paste0("/plots/general/get-temp-file-path?objectHash=", res.data$saveDatasetHash)
+        )
 
         final_response <- list(success = TRUE, message = res.data)
         tryCatch(safe_atomic_save_rds(final_response, resp_cache_path), error = function(e) NULL)
+
+        pandora_log_user(
+            uid = req$uid,
+            channel = "plots",
+            level = "SUCCESS",
+            scope = pandora_resolve_file_label(selectedFileID),
+            event = "plots.tsne.done",
+            message = sprintf(
+                "Computed t-SNE & %s endotype clustering - %d samples, %d cluster(s)",
+                as.character(settings$clustMethod %||% "Louvain"),
+                nrow(dataset_with_clusters),
+                length(cl_vals)
+            ),
+            duration_ms = if (!is.null(req$t0_elapsed)) round((proc.time()[["elapsed"]] - req$t0_elapsed) * 1000) else NULL
+        )
+        req$.pandora_logged_custom <- TRUE
 
         return(final_response)
     }

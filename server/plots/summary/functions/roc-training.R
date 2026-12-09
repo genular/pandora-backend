@@ -1,4 +1,4 @@
-## TRAINIG ROC (PLOT 1):
+## TRAINING ROC (PLOT 1):
 ## One-vs-All Strategy | SINGLE
 roc_training_single <- function(modelData, settings, resampleID, outcome_mappings){
 
@@ -8,7 +8,7 @@ roc_training_single <- function(modelData, settings, resampleID, outcome_mapping
     # Extract observed class labels from the model data
     pred_df <- modelData$training$raw$data$pred
     if (is.null(pred_df) || nrow(pred_df) == 0 || is.null(pred_df$obs)) {
-        return(list(roc_data = NULL, auc_labels = NULL))
+        return(list(roc_data = NULL, auc_labels = NULL, delong_ci = NULL, ci_ribbon_df = NULL))
     }
     observed <- as.character(pred_df$obs)
 
@@ -19,6 +19,8 @@ roc_training_single <- function(modelData, settings, resampleID, outcome_mapping
     defined_classes <- unique(as.character(outcome_mappings$class_remapped))
 
     roc_list <- list()
+    delong_raw <- list()
+    ribbon_raw <- list()
 
     # Compute ROC object for each class
     for (class in classes) {
@@ -44,6 +46,12 @@ roc_training_single <- function(modelData, settings, resampleID, outcome_mapping
             )
             if (!is.null(roc_obj)) {
                 roc_list[[class]] <- roc_obj
+                delong_raw[[class]] <- compute_roc_delong_ci(roc_obj)
+                rib_df <- compute_roc_ci_ribbon(roc_obj, settings)
+                if (!is.null(rib_df) && nrow(rib_df) > 0L) {
+                    rib_df$Class <- class
+                    ribbon_raw[[class]] <- rib_df
+                }
             }
         }
     }
@@ -65,7 +73,7 @@ roc_training_single <- function(modelData, settings, resampleID, outcome_mapping
     }
 
     if (nrow(roc_data) < 1) {
-        return(list(roc_data = NULL, auc_labels = NULL))
+        return(list(roc_data = NULL, auc_labels = NULL, delong_ci = NULL, ci_ribbon_df = NULL))
     }
 
     # Keep only classes present in roc_data and mapped in class_mapping
@@ -82,12 +90,33 @@ roc_training_single <- function(modelData, settings, resampleID, outcome_mapping
     roc_data$Class <- factor(as.character(roc_data$Class), levels = present_classes, labels = class_levels)
     roc_data <- roc_data[order(roc_data$Class, roc_data$FPR, roc_data$TPR), , drop = FALSE]
 
-    # Calculate AUC values and map names to external class names
+    # Calculate AUC values + DeLong 95% CI and map names to external class names
     auc_values <- vapply(present_classes, function(cl) as.numeric(pROC::auc(roc_list[[cl]])), numeric(1))
-    auc_labels <- sprintf("%s - (%.2f)", class_levels, auc_values)
+    delong_ci_map <- setNames(delong_raw[present_classes], class_levels)
+    auc_labels <- vapply(seq_along(present_classes), function(idx) {
+        cl <- present_classes[idx]
+        lbl <- class_levels[idx]
+        format_auc_ci_label(lbl, auc_values[idx], delong_raw[[cl]])
+    }, character(1))
     names(auc_labels) <- class_levels
 
-    return(list(roc_data = roc_data, auc_labels = auc_labels))
+    ci_ribbon_df <- NULL
+    if (length(ribbon_raw) > 0L) {
+        rib_list <- ribbon_raw[intersect(present_classes, names(ribbon_raw))]
+        if (length(rib_list) > 0L) {
+            ci_ribbon_df <- do.call(rbind, rib_list)
+            ci_ribbon_df$Class <- factor(as.character(ci_ribbon_df$Class), levels = present_classes, labels = class_levels)
+            ci_ribbon_df <- ci_ribbon_df[order(ci_ribbon_df$Class, ci_ribbon_df$FPR), , drop = FALSE]
+        }
+    }
+
+    return(list(
+        roc_data = roc_data,
+        auc_labels = auc_labels,
+        roc_objs = setNames(roc_list[present_classes], class_levels),
+        delong_ci = delong_ci_map,
+        ci_ribbon_df = ci_ribbon_df
+    ))
 }
 
 roc_training_multi <- function(modelData, settings, resampleID, outcome_mappings, selected_classes = NULL){
@@ -95,7 +124,7 @@ roc_training_multi <- function(modelData, settings, resampleID, outcome_mappings
     class_mapping <- setNames(as.character(modelData$info$outcome_mapping$class_original), as.character(modelData$info$outcome_mapping$class_remapped))
     pred_df <- modelData$training$raw$data$pred
     if (is.null(pred_df) || nrow(pred_df) == 0 || is.null(pred_df$obs)) {
-        return(list(roc_data = NULL))
+        return(list(roc_data = NULL, delong_ci = NULL, ci_ribbon_df = NULL))
     }
     observed <- as.character(pred_df$obs)
     classes <- sort(unique(observed[!is.na(observed)]), decreasing = TRUE)
@@ -103,7 +132,7 @@ roc_training_multi <- function(modelData, settings, resampleID, outcome_mappings
     defined_classes <- unique(as.character(outcome_mappings$class_remapped))
     target_classes <- classes[classes %in% defined_classes]
     if (length(target_classes) < 2) {
-        return(list(roc_data = NULL))
+        return(list(roc_data = NULL, delong_ci = NULL, ci_ribbon_df = NULL))
     }
     filter_subset <- if (!is.null(selected_classes) && length(selected_classes) > 0L && length(selected_classes) < length(defined_classes)) {
         as.character(selected_classes)
@@ -113,6 +142,8 @@ roc_training_multi <- function(modelData, settings, resampleID, outcome_mappings
 
     roc_data <- data.frame(FPR = numeric(), TPR = numeric(), Class = character(), Comparison = character(), Thresholds = numeric(), stringsAsFactors = FALSE)
     auc_values <- list()
+    delong_ci_map <- list()
+    ribbon_raw <- list()
 
     # True One-vs-One pairwise ROC curves: restrict to samples in {primary_class, comparison_class}
     # and score using primary_class predicted probability with fixed direction = "<".
@@ -157,19 +188,33 @@ roc_training_multi <- function(modelData, settings, resampleID, outcome_mappings
             )
             roc_data <- rbind(roc_data, tmp_data)
             auc_values[[pair_key]] <- as.numeric(pROC::auc(roc_obj))
+            delong_ci_map[[pair_key]] <- compute_roc_delong_ci(roc_obj)
+            rib_df <- compute_roc_ci_ribbon(roc_obj, settings)
+            if (!is.null(rib_df) && nrow(rib_df) > 0L) {
+                rib_df$Comparison <- pair_key
+                ribbon_raw[[pair_key]] <- rib_df
+            }
         }
     }
 
     if (nrow(roc_data) < 1) {
-        return(list(roc_data = NULL))
+        return(list(roc_data = NULL, delong_ci = NULL, ci_ribbon_df = NULL))
     }
 
     auc_labels_vec <- vapply(names(auc_values), function(name) {
-        sprintf("%s - (%.2f)", name, auc_values[[name]])
+        format_auc_ci_label(name, auc_values[[name]], delong_ci_map[[name]])
     }, character(1))
+    names(auc_labels_vec) <- names(auc_values)
 
     roc_data$Label <- unname(auc_labels_vec[roc_data$Comparison])
     roc_data <- roc_data[order(roc_data$Comparison, roc_data$FPR, roc_data$TPR), , drop = FALSE]
 
-    return(list(roc_data = roc_data))
+    ci_ribbon_df <- NULL
+    if (length(ribbon_raw) > 0L) {
+        ci_ribbon_df <- do.call(rbind, ribbon_raw)
+        ci_ribbon_df$Label <- unname(auc_labels_vec[ci_ribbon_df$Comparison])
+        ci_ribbon_df <- ci_ribbon_df[order(ci_ribbon_df$Label, ci_ribbon_df$FPR), , drop = FALSE]
+    }
+
+    return(list(roc_data = roc_data, delong_ci = delong_ci_map, ci_ribbon_df = ci_ribbon_df))
 }

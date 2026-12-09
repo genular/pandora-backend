@@ -71,8 +71,12 @@ pandora$handle$plots$editing$correlation$renderPlot <- expression(
             settings$cutOffColumnSize = 100
         }
 
-        if(is_var_empty(settings$preProcessDataset) == TRUE){
+        if(is_var_empty(settings$preProcessDataset) == TRUE || is.logical(settings$preProcessDataset)){
             settings$preProcessDataset = NULL
+        } else {
+            pp <- as.character(unlist(settings$preProcessDataset))
+            pp <- pp[!is.na(pp) & nzchar(trimws(pp))]
+            settings$preProcessDataset <- if (length(pp) > 0L) pp else NULL
         }
 
         force_refresh <- isTRUE(settings$forceRefresh) ||
@@ -101,7 +105,7 @@ pandora$handle$plots$editing$correlation$renderPlot <- expression(
         )
 
         if (isTRUE(force_refresh)) {
-            tmp_dir_clean <- get_plots_cache_dir()
+            tmp_dir_clean <- resolve_plots_cache_dir()
             for (h_val in unlist(plot_unique_hash)) {
                 old_files <- list.files(tmp_dir_clean, full.names = TRUE, pattern = paste0("^", h_val))
                 if (length(old_files) > 0L) invisible(unlink(old_files))
@@ -218,8 +222,9 @@ pandora$handle$plots$editing$correlation$renderPlot <- expression(
 
             has_valid_ci <- !is.null(p.mat) && any(is.finite(p.mat[[2]][upper.tri(p.mat[[2]])]))
             plot_order <- if (identical(settings$reorder_correlation, "manual")) "original" else settings$reorder_correlation
-            n_rect <- suppressWarnings(as.integer(settings$reorder_correlation_hclust$number_of_rectangles))
-            safe_addrect <- if (identical(plot_order, "hclust") && !is.na(n_rect) && n_rect >= 1L) min(n_rect, ncol(data)) else NULL
+            hclust_cfg <- if (is.list(settings$reorder_correlation_hclust)) settings$reorder_correlation_hclust else list()
+            n_rect <- suppressWarnings(as.integer(unlist(hclust_cfg$number_of_rectangles, use.names = FALSE)))
+            safe_addrect <- if (identical(plot_order, "hclust") && length(n_rect) == 1L && !is.na(n_rect) && n_rect >= 1L) min(n_rect, ncol(data)) else NULL
 
             n_vars <- ncol(data)
             max_lbl_len <- max(c(1L, nchar(colnames(data))), na.rm = TRUE)
@@ -316,7 +321,7 @@ pandora$handle$plots$editing$correlation$renderPlot <- expression(
             }
 
             svg_dim <- min(15, max(9.5, 6.5 + n_vars * 0.22 + max_lbl_len * 0.06))
-            tmp_path <- tempfile(pattern = plot_unique_hash[["correlation_plot"]], tmpdir = get_plots_cache_dir(), fileext = ".svg")
+            tmp_path <- tempfile(pattern = plot_unique_hash[["correlation_plot"]], tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
             svg(tmp_path, width = svg_dim, height = svg_dim, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
             on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
 
@@ -336,7 +341,7 @@ pandora$handle$plots$editing$correlation$renderPlot <- expression(
         }
 
         ## save data for latter use
-        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = get_plots_cache_dir(), fileext = ".Rdata")
+        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = resolve_plots_cache_dir(), fileext = ".Rdata")
 
         processingData = list(
             data = data,

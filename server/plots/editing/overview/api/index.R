@@ -42,7 +42,7 @@ pandora$handle$plots$editing$overview$getAvaliableColumns <- expression(
             if ("updated" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$updated) else ""
         ), collapse = "|")
 
-        cache_dir <- get_plots_cache_dir()
+        cache_dir <- resolve_plots_cache_dir()
         profile_hash <- digest::digest(
             paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_overview_getAvaliableColumns_profile_v3"),
             algo = "md5",
@@ -409,7 +409,7 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
         message("==> Step 3: Checking cache")
         step_time <- Sys.time()
         if (isTRUE(force_refresh)) {
-            tmp_dir_clean <- get_plots_cache_dir()
+            tmp_dir_clean <- resolve_plots_cache_dir()
             for (h_val in unlist(plot_unique_hash)) {
                 old_files <- list.files(tmp_dir_clean, full.names = TRUE, pattern = paste0("^", h_val))
                 if (length(old_files) > 0L) invisible(unlink(old_files))
@@ -494,7 +494,7 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
         step_time <- Sys.time()
         rendered_plot_tableplot <- plot_tableplot(dataset_filtered, settings, fileHeader)
         if(rendered_plot_tableplot$status == TRUE){
-            tmp_path <- tempfile(pattern = plot_unique_hash[["table_plot"]], tmpdir = get_plots_cache_dir(), fileext = ".svg")
+            tmp_path <- tempfile(pattern = plot_unique_hash[["table_plot"]], tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
             save_tableplot_info <- save_tableplot(rendered_plot_tableplot$data, tmp_path, settings)
             if(save_tableplot_info$status == TRUE){
                 response_data$table_plot = optimizeSVGFile(tmp_path)
@@ -508,12 +508,15 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
         step_time <- Sys.time()
         rendered_plot_matrix <- plot_matrix_plot(dataset_filtered, settings, fileHeader)
         if(!is.null(rendered_plot_matrix)){
-            tmp_path <- tempfile(pattern = plot_unique_hash[["distribution_plot"]], tmpdir = get_plots_cache_dir(), fileext = ".svg")
+            tmp_path <- tempfile(pattern = plot_unique_hash[["distribution_plot"]], tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
             message("==> Saving distribution plot to ", tmp_path)
             
             svg(tmp_path, width = 12 * settings$aspect_ratio, height = 12, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+            tryCatch({
                 print(rendered_plot_matrix)
-            dev.off()
+            }, finally = {
+                if (grDevices::dev.cur() > 1L) grDevices::dev.off()
+            })
             
             message("==> Optimizing SVG file")
             response_data$distribution_plot = optimizeSVGFile(tmp_path)
@@ -525,7 +528,7 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
         # Step 11 - Save cached data
         message("==> Step 11: Caching data")
         step_time <- Sys.time()
-        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = get_plots_cache_dir(), fileext = ".Rdata")
+        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = resolve_plots_cache_dir(), fileext = ".Rdata")
         processingData <- list(
             plot_tableplot = if (exists("rendered_plot_tableplot") && length(rendered_plot_tableplot) > 0) rendered_plot_tableplot else FALSE,
             plot_matrix = if (exists("rendered_plot_matrix") && length(rendered_plot_matrix) > 0) rendered_plot_matrix else FALSE,

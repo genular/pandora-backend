@@ -1,0 +1,779 @@
+[
+  {
+    "id": "BTM_M75",
+    "name": "Antiviral IFN signature",
+    "category": "Interferon / Antiviral",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["IFI27", "IFIT1", "IFIT2", "IFIT3", "IFIT5", "ISG15", "MX1", "MX2", "OAS1", "OAS2", "OAS3", "OASL", "STAT1", "IRF7", "RSAD2", "HERC5", "IFI44", "IFI44L", "IFI6", "IFI35", "EPSTI1", "XAF1", "USP18", "DDX58", "DHX58", "EIF2AK2", "BST2", "PARP9"]
+  },
+  {
+    "id": "BTM_M127",
+    "name": "Type I interferon response",
+    "category": "Interferon / Antiviral",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["IFNA1", "IFNB1", "IFNAR1", "IFNAR2", "STAT1", "STAT2", "IRF9", "IRF7", "ISG15", "ISG20", "MX1", "OAS1", "IFIT1", "IFITM1", "IFITM3", "IFI27", "SAMHD1", "ADAR", "TRIM25", "STAT3"]
+  },
+  {
+    "id": "BTM_M150",
+    "name": "Innate antiviral response",
+    "category": "Interferon / Antiviral",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["DDX58", "IFIH1", "MAVS", "TBK1", "IKBKE", "IRF3", "IRF7", "TLR3", "TLR7", "TLR8", "MYD88", "OAS1", "OAS2", "RNASEL", "ISG15", "MX1", "IFIT1", "RSAD2", "APOBEC3G", "TRIM22"]
+  },
+  {
+    "id": "BTM_M165",
+    "name": "Enriched in activated dendritic cells",
+    "category": "Dendritic Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CCR7", "LAMP3", "CD80", "CD83", "CD86", "CD40", "CCL19", "CCL22", "FSC1", "FSCN1", "IDO1", "IL12B", "IL15", "IL23A", "MARCKSL1", "BIRC3", "TRAF1", "RELB", "NFKB2", "STAT4"]
+  },
+  {
+    "id": "BTM_M67",
+    "name": "Activated dendritic cells",
+    "category": "Dendritic Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CD1A", "CD1C", "CLEC9A", "CLEC10A", "XCR1", "BATF3", "IRF8", "IRF4", "FLT3", "CD83", "CD86", "HLA-DQA1", "HLA-DQB1", "HLA-DRA", "HLA-DRB1", "CIITA", "ITGAX", "ZBTB46", "CADM1"]
+  },
+  {
+    "id": "BTM_M40",
+    "name": "Complement activation (I)",
+    "category": "Complement / Humoral",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["C1QA", "C1QB", "C1QC", "C1R", "C1S", "C2", "C3", "C4A", "C4B", "C5", "C5AR1", "C3AR1", "CFB", "CFD", "CFH", "CFI", "CFP", "SERPING1", "CR1", "CR2"]
+  },
+  {
+    "id": "BTM_M112_0",
+    "name": "Complement and coagulation cascade",
+    "category": "Complement / Humoral",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["C1QA", "C1QB", "C1QC", "C3", "C5", "C6", "C7", "C8A", "C9", "F2", "F5", "F7", "F10", "FGA", "FGB", "FGG", "PLG", "SERPINA1", "SERPINC1", "VWF"]
+  },
+  {
+    "id": "BTM_M11_0",
+    "name": "Enriched in monocytes (I)",
+    "category": "Myeloid / Monocytes",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CD14", "FCGR3A", "CSF1R", "CCR2", "CX3CR1", "S100A8", "S100A9", "S100A12", "VCAN", "FCN1", "LYZ", "MNDA", "CTSS", "CD68", "CD163", "MRC1", "TLR2", "TLR4", "ITGAM", "AIF1"]
+  },
+  {
+    "id": "BTM_M11_1",
+    "name": "Enriched in monocytes (II)",
+    "category": "Myeloid / Monocytes",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["MS4A7", "LST1", "LILRB1", "LILRB2", "LILRA2", "FPR1", "FPR2", "CLEC7A", "CLEC4E", "CYBB", "NCF1", "NCF2", "NCF4", "PLAUR", "TREM1", "TYROBP", "FCER1G", "SPI1", "MAFB"]
+  },
+  {
+    "id": "BTM_M37_0",
+    "name": "Immune activation - generic cluster",
+    "category": "Inflammation / Innate",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["IL1B", "IL6", "TNF", "CCL2", "CCL3", "CCL4", "CXCL8", "CXCL10", "NFKB1", "NFKBIA", "RELA", "JUN", "FOS", "ICAM1", "VCAM1", "PTGS2", "SOCS3", "TNFAIP3", "CD69", "STAT3"]
+  },
+  {
+    "id": "BTM_M16",
+    "name": "TLR and inflammatory signaling",
+    "category": "Inflammation / Innate",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["TLR1", "TLR2", "TLR4", "TLR5", "TLR6", "TLR9", "MYD88", "TIRAP", "TICAM1", "IRAK1", "IRAK4", "TRAF6", "TAB1", "TAB2", "MAP3K7", "MAPK14", "IKBKB", "NFKB1", "IL1B", "TNF"]
+  },
+  {
+    "id": "BTM_M27_0",
+    "name": "Chemokine cluster (I)",
+    "category": "Cytokines / Chemokines",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CCL2", "CCL3", "CCL4", "CCL5", "CCL7", "CCL8", "CCL17", "CCL19", "CCL20", "CCL22", "CXCL1", "CXCL2", "CXCL3", "CXCL5", "CXCL8", "CXCL9", "CXCL10", "CXCL11", "CXCL13", "XCL1"]
+  },
+  {
+    "id": "BTM_M27_1",
+    "name": "Chemokine receptor signaling",
+    "category": "Cytokines / Chemokines",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CCR1", "CCR2", "CCR3", "CCR4", "CCR5", "CCR6", "CCR7", "CCR9", "CCR10", "CXCR1", "CXCR2", "CXCR3", "CXCR4", "CXCR5", "CXCR6", "CX3CR1", "XCR1", "GNAI2", "PLCB2", "PIK3CG"]
+  },
+  {
+    "id": "BTM_M37_1",
+    "name": "Enriched in neutrophils (I)",
+    "category": "Myeloid / Neutrophils",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CSF3R", "CXCR1", "CXCR2", "FCGR3B", "MPO", "ELANE", "PRTN3", "CTSG", "AZU1", "LCN2", "MMP8", "MMP9", "CEACAM8", "S100A8", "S100A9", "S100A12", "SELL", "ITGAM", "PADI4", "ALOX5"]
+  },
+  {
+    "id": "BTM_M163",
+    "name": "Enriched in neutrophils (II) / degranulation",
+    "category": "Myeloid / Neutrophils",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CAMP", "DEFA1", "DEFA3", "DEFA4", "BPI", "LTF", "OLFM4", "CD177", "SLPI", "ARG1", "CHI3L1", "HP", "ORM1", "PGLYRP1", "CRISP3", "TCN1", "RETN", "CEACAM6"]
+  },
+  {
+    "id": "BTM_M7_0",
+    "name": "Enriched in T cells (I)",
+    "category": "Lymphoid / T Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CD3D", "CD3E", "CD3G", "CD247", "CD4", "CD8A", "CD8B", "TRAC", "TRBC1", "TRBC2", "LCK", "ZAP70", "LAT", "ITK", "CD28", "ICOS", "CD2", "CD5", "CD7", "TCF7"]
+  },
+  {
+    "id": "BTM_M7_1",
+    "name": "T cell activation and signaling",
+    "category": "Lymphoid / T Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CD3D", "CD3E", "CD28", "ICOS", "CD40LG", "IL2", "IL2RA", "IFNG", "TNF", "LCK", "FYN", "ZAP70", "PLCG1", "PRKCQ", "CARD11", "BCL10", "MALT1", "NFATC1", "NFATC2", "MAPK1"]
+  },
+  {
+    "id": "BTM_M7_2",
+    "name": "Enriched in NK cells (I)",
+    "category": "Lymphoid / NK Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["NCAM1", "FCGR3A", "KLRB1", "KLRC1", "KLRC2", "KLRD1", "KLRF1", "KLRK1", "NCR1", "NCR3", "KIR2DL1", "KIR2DL3", "KIR3DL1", "NKG7", "GNLY", "PRF1", "GZMA", "GZMB", "GZMH", "GZMK"]
+  },
+  {
+    "id": "BTM_M61_0",
+    "name": "NK cell cytotoxicity",
+    "category": "Lymphoid / NK Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["PRF1", "GZMB", "GZMA", "GZMH", "GNLY", "FASLG", "TNFSF10", "NKG7", "TBX21", "EOMES", "KLRK1", "NCR1", "SH2D1A", "SH2D1B", "VAV1", "SYK", "ZAP70", "IFNG", "CCL3", "CCL4"]
+  },
+  {
+    "id": "BTM_M47_0",
+    "name": "Enriched in B cells (I)",
+    "category": "Lymphoid / B Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CD19", "MS4A1", "CD79A", "CD79B", "PAX5", "EBF1", "BLNK", "BTK", "SYK", "BLK", "BANK1", "FCRL1", "FCRL2", "FCRL5", "CR2", "CD22", "CD24", "CD37", "TCF4", "POU2AF1"]
+  },
+  {
+    "id": "BTM_M47_1",
+    "name": "B cell receptor signaling",
+    "category": "Lymphoid / B Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CD79A", "CD79B", "CD19", "CD22", "CD72", "LYN", "SYK", "BTK", "BLNK", "PLCG2", "PIK3CD", "AKT1", "NFKB1", "BCL6", "PAX5", "IRF4", "PRDM1", "XBP1"]
+  },
+  {
+    "id": "BTM_M156_0",
+    "name": "Plasma cells, immunoglobulins",
+    "category": "Lymphoid / B Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["SDC1", "TNFRSF17", "SLAMF7", "CD38", "CD27", "MZB1", "JCHAIN", "XBP1", "PRDM1", "IRF4", "IGHG1", "IGHG2", "IGHG3", "IGHG4", "IGHA1", "IGHA2", "IGHM", "IGKC", "IGLC2", "SSR4"]
+  },
+  {
+    "id": "BTM_M156_1",
+    "name": "Plasmablast cell cycle",
+    "category": "Lymphoid / B Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["MKI67", "TOP2A", "CDK1", "CCNB1", "CCNB2", "CDC20", "UBE2C", "BIRC5", "TYMS", "RRM2", "CD38", "CD27", "MZB1", "XBP1", "PRDM1", "IRF4", "IGJ", "TXNDC5"]
+  },
+  {
+    "id": "BTM_M4_0",
+    "name": "Cell cycle and transcription",
+    "category": "Cell Cycle / Proliferation",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["MKI67", "PCNA", "MCM2", "MCM3", "MCM4", "MCM5", "MCM6", "MCM7", "CDC6", "CDC45", "CDK1", "CDK2", "CCNA2", "CCNB1", "CCNE1", "E2F1", "FOXM1", "AURKA", "AURKB", "PLK1"]
+  },
+  {
+    "id": "BTM_M4_1",
+    "name": "Mitotic cell cycle in stimulated CD4 T cells",
+    "category": "Cell Cycle / Proliferation",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["MKI67", "TOP2A", "BUB1", "BUB1B", "CENPA", "CENPE", "CENPF", "KIF11", "KIF20A", "MAD2L1", "NDC80", "NUSAP1", "PRC1", "TPX2", "TTK", "UBE2C", "IL2RA", "CD4"]
+  },
+  {
+    "id": "BTM_M53",
+    "name": "Inflammasome and IL-1 signaling",
+    "category": "Inflammation / Innate",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["NLRP3", "NLRC4", "NLRP1", "AIM2", "PYCARD", "CASP1", "CASP4", "CASP5", "IL1B", "IL18", "IL1A", "IL1RN", "IL1R1", "IL1R2", "GSDMD", "MEFV", "PSTPIP1", "P2RX7"]
+  },
+  {
+    "id": "BTM_M32_0",
+    "name": "Platelet activation (I)",
+    "category": "Platelet / Vascular",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["ITGA2B", "ITGB3", "GP1BA", "GP1BB", "GP9", "GP6", "PF4", "PPBP", "SELP", "TREML1", "CLEC1B", "VWF", "THBS1", "TUBB1", "MYL9", "MPL", "PDGFA", "PDGFB"]
+  },
+  {
+    "id": "BTM_M85",
+    "name": "Platelet activation and actin cytoskeleton",
+    "category": "Platelet / Vascular",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["PF4", "PPBP", "SELP", "CD36", "CLU", "SDPR", "CAVIN2", "SPARC", "F13A1", "GNG11", "NGFRAP1", "NRGN", "PTGS1", "RGS18", "TMP1", "TPM1", "ACTB", "FLNA"]
+  },
+  {
+    "id": "BTM_M171",
+    "name": "Erythroid differentiation",
+    "category": "Erythroid / Heme",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["HBA1", "HBA2", "HBB", "HBD", "HBG1", "HBG2", "ALAS2", "GYPA", "GYPB", "SLC4A1", "ANK1", "EPB41", "EPB42", "FECH", "HEMGN", "KLF1", "GATA1", "AHSP"]
+  },
+  {
+    "id": "BTM_M28",
+    "name": "Antigen presentation MHC Class I",
+    "category": "Antigen Presentation",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["HLA-A", "HLA-B", "HLA-C", "HLA-E", "HLA-F", "HLA-G", "B2M", "TAP1", "TAP2", "TAPBP", "CALR", "CANX", "PDIA3", "ERAP1", "ERAP2", "PSMB8", "PSMB9", "PSMB10"]
+  },
+  {
+    "id": "BTM_M95",
+    "name": "Antigen presentation MHC Class II",
+    "category": "Antigen Presentation",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["HLA-DRA", "HLA-DRB1", "HLA-DRB5", "HLA-DPA1", "HLA-DPB1", "HLA-DQA1", "HLA-DQB1", "HLA-DMA", "HLA-DMB", "HLA-DOA", "HLA-DOB", "CD74", "CIITA", "CTSS", "CTSL", "LGMN"]
+  },
+  {
+    "id": "BTM_M18",
+    "name": "T cell differentiation (Th1)",
+    "category": "Lymphoid / T Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["TBX21", "STAT1", "STAT4", "IFNG", "IL12RB1", "IL12RB2", "CXCR3", "CCR5", "LTA", "TNF", "IL2", "RUNX3", "EOMES", "HLX", "CSF2"]
+  },
+  {
+    "id": "BTM_M19",
+    "name": "T cell differentiation (Th2)",
+    "category": "Lymphoid / T Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["GATA3", "STAT6", "IL4", "IL5", "IL13", "IL4R", "CCR3", "CCR4", "CCR8", "PTGDR2", "MAF", "IRF4", "IL1RL1", "AREG", "BATF"]
+  },
+  {
+    "id": "BTM_M20",
+    "name": "T cell differentiation (Th17)",
+    "category": "Lymphoid / T Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["RORC", "STAT3", "IL17A", "IL17F", "IL21", "IL22", "IL23R", "CCR6", "BATF", "IRF4", "AHR", "TGFB1", "IL6R", "KLRB1", "CCL20"]
+  },
+  {
+    "id": "BTM_M21",
+    "name": "Regulatory T cell (Treg) signature",
+    "category": "Lymphoid / T Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["FOXP3", "IL2RA", "CTLA4", "IKZF2", "TNFRSF18", "TNFRSF4", "TIGIT", "LAG3", "CCR4", "CCR8", "LRRC32", "TGFB1", "IL10", "ENTPD1", "NT5E", "STAT5A", "STAT5B"]
+  },
+  {
+    "id": "BTM_M22",
+    "name": "T follicular helper (Tfh) signature",
+    "category": "Lymphoid / T Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["BCL6", "CXCR5", "PDCD1", "ICOS", "CD40LG", "IL21", "SH2D1A", "ASCL2", "MAF", "BATF", "TOX2", "CD200", "BTLA", "SLAMF1", "TIGIT"]
+  },
+  {
+    "id": "BTM_M23",
+    "name": "CD8 T cell exhaustion & checkpoint",
+    "category": "Checkpoints / Exhaustion",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["PDCD1", "CTLA4", "LAG3", "HAVCR2", "TIGIT", "TOX", "TOX2", "ENTPD1", "CD244", "CD160", "BTLA", "VSIR", "LAYN", "CXCL13", "EOMES", "PRDM1", "NR4A1", "NR4A2"]
+  },
+  {
+    "id": "BTM_M24",
+    "name": "CD8 effector memory cytotoxicity",
+    "category": "Lymphoid / T Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CD8A", "CD8B", "GZMA", "GZMB", "GZMH", "GZMK", "GZMM", "PRF1", "GNLY", "NKG7", "CST7", "CCL5", "IFNG", "CX3CR1", "TBX21", "ZEB2", "S1PR5", "FGFBP2"]
+  },
+  {
+    "id": "BTM_M25",
+    "name": "Naive & central memory T cell",
+    "category": "Lymphoid / T Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CCR7", "SELL", "TCF7", "LEF1", "IL7R", "MAL", "BACH2", "SATB1", "FOXP1", "KLF2", "S1PR1", "CD27", "CD28", "NELL2", "NOSIP", "PIK3IP1"]
+  },
+  {
+    "id": "BTM_M26",
+    "name": "Mucosal-associated invariant T (MAIT) & gamma-delta T",
+    "category": "Lymphoid / T Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["SLC4A10", "KLRB1", "TRAV1-2", "ZBTB16", "RORC", "IL18R1", "IL18RAP", "DPP4", "CCR6", "CXCR6", "TRDC", "TRGC1", "TRGC2", "GZMK", "IFNG", "TNF"]
+  },
+  {
+    "id": "BTM_M29",
+    "name": "Tissue-resident memory T cell (Trm)",
+    "category": "Lymphoid / T Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CD69", "ITGAE", "ITGA1", "CXCR6", "PRDM1", "ZNF683", "RUNX3", "BHLHE40", "RBPJ", "CRTAM", "IFNG", "GZMB", "NR4A1", "PDCD1"]
+  },
+  {
+    "id": "BTM_M30",
+    "name": "Macrophage M1 pro-inflammatory polarization",
+    "category": "Myeloid / Macrophages",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["NOS2", "IDO1", "CD80", "CD86", "IL1B", "IL6", "IL12A", "IL12B", "IL23A", "TNF", "CXCL9", "CXCL10", "CXCL11", "CCL5", "IRF5", "STAT1", "SOCS3", "FCGR1A"]
+  },
+  {
+    "id": "BTM_M31",
+    "name": "Macrophage M2 tissue-repair / immunoregulatory",
+    "category": "Myeloid / Macrophages",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["MRC1", "CD163", "MSR1", "MARCO", "ARG1", "IL10", "TGFB1", "CCL17", "CCL18", "CCL22", "STAT6", "IRF4", "KLF4", "PPARG", "MERTK", "AXL", "VSIG4", "TREM2"]
+  },
+  {
+    "id": "BTM_M33",
+    "name": "Myeloid-derived suppressor cell (MDSC) signature",
+    "category": "Myeloid / Suppressor",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["S100A8", "S100A9", "S100A12", "ARG1", "NOS2", "IDO1", "OLR1", "CD33", "ITGAM", "CEACAM8", "CYBB", "PTGS2", "IL10", "TGFB1", "VEGFA", "MMP9", "STAT3"]
+  },
+  {
+    "id": "BTM_M34",
+    "name": "Plasmacytoid dendritic cell (pDC) signature",
+    "category": "Dendritic Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["IL3RA", "CLEC4C", "NRP1", "LILRA4", "TCF4", "IRF7", "IRF8", "TLR7", "TLR9", "GZMB", "SERPINF1", "PACSIN1", "SCT", "PLD4", "LAMP5", "SPIB"]
+  },
+  {
+    "id": "BTM_M35",
+    "name": "cDC1 cross-presentation dendritic cell",
+    "category": "Dendritic Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CLEC9A", "XCR1", "CADM1", "BATF3", "IRF8", "ID2", "THBD", "BTLA", "TLR3", "WDFY4", "SEC22B", "CLNK", "DNASE1L3", "SNX22", "RAB43"]
+  },
+  {
+    "id": "BTM_M36",
+    "name": "Mast cell & basophil effector signature",
+    "category": "Granulocytes / Mast",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["KIT", "TPSAB1", "TPSB2", "CPA3", "CMA1", "HDC", "MS4A2", "FCER1A", "FCER1G", "HPGDS", "IL4", "IL13", "IL3RA", "ENPP3", "CCR3", "GATA2"]
+  },
+  {
+    "id": "BTM_M38",
+    "name": "Eosinophil granule & activation signature",
+    "category": "Granulocytes / Eosinophils",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CLC", "RNASE2", "RNASE3", "PRG2", "EPX", "CCR3", "IL5RA", "SIGLEC8", "PTGDR2", "ALOX15", "CYSLTR1", "SMPD3", "GATA1", "CEBPE"]
+  },
+  {
+    "id": "BTM_M39",
+    "name": "Memory B cell & germinal center",
+    "category": "Lymphoid / B Cells",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["BCL6", "AICDA", "MME", "CD38", "CD27", "MS4A1", "CD19", "CXCR4", "CXCR5", "RGS13", "LMO2", "MEF2B", "S1PR2", "BACH2", "SPIB", "ELL3"]
+  },
+  {
+    "id": "BTM_M41",
+    "name": "Fc receptor & ADCC / phagocytosis",
+    "category": "Humoral / Fc Receptor",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["FCGR1A", "FCGR2A", "FCGR2B", "FCGR2C", "FCGR3A", "FCGR3B", "FCER1G", "FCAR", "SYK", "LYN", "HCK", "FGR", "VAV1", "RAC2", "NCF1", "NCF2", "CYBB", "PIK3CD"]
+  },
+  {
+    "id": "BTM_M42",
+    "name": "Reactive oxygen species (ROS) & respiratory burst",
+    "category": "Metabolism / Oxidative Stress",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CYBB", "CYBA", "NCF1", "NCF2", "NCF4", "RAC1", "RAC2", "SOD1", "SOD2", "CAT", "GPX1", "GPX4", "PRDX1", "TXN", "TXNRD1", "GSR", "GCLC", "NFE2L2"]
+  },
+  {
+    "id": "BTM_M43",
+    "name": "Immunometabolism: glycolysis & Warburg effector",
+    "category": "Metabolism / Bioenergetics",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["SLC2A1", "SLC2A3", "HK1", "HK2", "PFKM", "PFKFB3", "ALDOA", "GAPDH", "PKM", "LDHA", "SLC16A1", "SLC16A3", "HIF1A", "MYC", "MTOR", "RPTOR"]
+  },
+  {
+    "id": "BTM_M44",
+    "name": "Immunometabolism: OXPHOS & memory T/B bioenergetics",
+    "category": "Metabolism / Bioenergetics",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CPT1A", "PRKAA1", "PPARGC1A", "TFAM", "NDUFA1", "NDUFB8", "SDHB", "UQCRC2", "COX4I1", "ATP5F1A", "CS", "IDH2", "OGDH", "PDHA1", "SIRT1", "FOXO1"]
+  },
+  {
+    "id": "BTM_M45",
+    "name": "Amino acid transport & IDO/arginase immunoregulation",
+    "category": "Metabolism / Amino Acid",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["IDO1", "IDO2", "TDO2", "KYNU", "KMO", "ARG1", "ARG2", "NOS2", "SLC7A5", "SLC3A2", "SLC1A5", "SLC7A11", "GLS", "ASNS", "EIF2AK4", "ATF4"]
+  },
+  {
+    "id": "BTM_M46",
+    "name": "Lymphocyte homing, integrins & extravasation",
+    "category": "Trafficking / Adhesion",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["SELL", "SELP", "SELE", "SELPLG", "ITGAL", "ITGB2", "ITGA4", "ITGB1", "ITGB7", "ICAM1", "VCAM1", "MADCAM1", "PECAM1", "CD44", "S1PR1", "CCR7"]
+  },
+  {
+    "id": "BTM_M48",
+    "name": "Type I / III interferon-stimulated restriction factors",
+    "category": "Interferon / Antiviral",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["IFITM1", "IFITM2", "IFITM3", "TRIM5", "TRIM21", "TRIM22", "TRIM25", "BST2", "SAMHD1", "APOBEC3A", "APOBEC3G", "MOV10", "ZC3HAV1", "MX1", "MX2", "CH25H"]
+  },
+  {
+    "id": "BTM_M49",
+    "name": "cGAS-STING cytosolic DNA sensing",
+    "category": "Innate Sensing",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CGAS", "STING1", "TMEM173", "TBK1", "IKBKE", "IRF3", "TREX1", "SAMHD1", "IFI16", "ZBP1", "DDX41", "IFNB1", "CXCL10", "CCL5", "STAT1"]
+  },
+  {
+    "id": "BTM_M50",
+    "name": "RIG-I / MDA5 cytosolic RNA sensing",
+    "category": "Innate Sensing",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["DDX58", "IFIH1", "DHX58", "MAVS", "TRIM25", "RIPLET", "RNF135", "TRAF3", "TANK", "TBK1", "IRF3", "IRF7", "IFNB1", "IFNL1", "ISG15"]
+  },
+  {
+    "id": "BTM_M51",
+    "name": "JAK-STAT cytokine signaling core",
+    "category": "Cytokines / Signaling",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["JAK1", "JAK2", "JAK3", "TYK2", "STAT1", "STAT2", "STAT3", "STAT4", "STAT5A", "STAT5B", "STAT6", "SOCS1", "SOCS2", "SOCS3", "CISH", "PIAS1"]
+  },
+  {
+    "id": "BTM_M52",
+    "name": "NF-kB canonical & non-canonical activation",
+    "category": "Inflammation / Signaling",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["NFKB1", "NFKB2", "RELA", "RELB", "REL", "NFKBIA", "NFKBIB", "NFKBIE", "CHUK", "IKBKB", "IKBKG", "MAP3K14", "TNFAIP3", "BIRC2", "BIRC3", "TRAF2"]
+  },
+  {
+    "id": "BTM_M54",
+    "name": "TNF superfamily costimulation & death receptors",
+    "category": "Cytokines / Costimulation",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["TNF", "TNFRSF1A", "TNFRSF1B", "LTA", "LTB", "LTBR", "CD40", "CD40LG", "CD27", "CD70", "TNFRSF4", "TNFSF4", "TNFRSF9", "TNFSF9", "TNFRSF18", "FAS", "FASLG"]
+  },
+  {
+    "id": "BTM_M55",
+    "name": "IL-10 & TGF-beta anti-inflammatory axis",
+    "category": "Immune Regulation",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["IL10", "IL10RA", "IL10RB", "TGFB1", "TGFB2", "TGFB3", "TGFBR1", "TGFBR2", "SMAD2", "SMAD3", "SMAD4", "SMAD7", "STAT3", "SOCS3", "ZFP36", "DUSP1"]
+  },
+  {
+    "id": "BTM_M56",
+    "name": "IL-6 / gp130 acute phase & systemic inflammation",
+    "category": "Cytokines / Inflammation",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["IL6", "IL6R", "IL6ST", "CRP", "SAA1", "SAA2", "HP", "FGA", "FGB", "FGG", "STAT3", "JAK1", "JAK2", "SOCS3", "CEBPB", "CEBPD"]
+  },
+  {
+    "id": "BTM_M57",
+    "name": "IL-17 / IL-23 mucosal barrier immunity",
+    "category": "Cytokines / Mucosal",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["IL17A", "IL17F", "IL17RA", "IL17RC", "IL23A", "IL23R", "IL22", "IL22RA1", "CCL20", "CXCL1", "CXCL2", "CXCL5", "LCN2", "DEFB4A", "S100A7", "S100A8"]
+  },
+  {
+    "id": "BTM_M58",
+    "name": "Type 2 alarmin & IL-4/IL-13 allergic axis",
+    "category": "Cytokines / Type 2",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["TSLP", "IL33", "IL25", "IL1RL1", "CRLF2", "IL4", "IL5", "IL13", "IL4R", "IL13RA1", "POSTN", "CLCA1", "SERPINB2", "CCL11", "CCL24", "CCL26"]
+  },
+  {
+    "id": "BTM_M59",
+    "name": "Cytotoxic granule exocytosis & perforin pathway",
+    "category": "Cytotoxicity",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["PRF1", "GZMB", "GZMA", "GZMH", "GZMK", "GNLY", "SRGN", "CTSC", "LAMP1", "RAB27A", "UNC13D", "STX11", "STXBP2", "LYST", "AP3B1", "CASP3"]
+  },
+  {
+    "id": "BTM_M60",
+    "name": "Autophagy & lysosome antigen processing",
+    "category": "Cell Biology / Antigen Processing",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["BECN1", "ATG5", "ATG7", "ATG12", "ATG16L1", "MAP1LC3B", "SQSTM1", "ULK1", "LAMP1", "LAMP2", "CTSB", "CTSD", "CTSL", "CTSS", "TFEB", "UVRAG"]
+  },
+  {
+    "id": "BTM_M62",
+    "name": "Unfolded protein response & ER stress in plasma cells",
+    "category": "Cell Biology / Secretory",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["XBP1", "ERN1", "ATF4", "ATF6", "EIF2AK3", "DDIT3", "HSPA5", "HSP90B1", "CALR", "PDIA3", "PDIA4", "EDEM1", "SEC61A1", "SSR4", "MZB1", "PRDM1"]
+  },
+  {
+    "id": "BTM_M63",
+    "name": "Endothelial activation & vascular permeability",
+    "category": "Platelet / Vascular",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["PECAM1", "CDH5", "VWF", "KDR", "FLT1", "ANGPT2", "TEK", "SELE", "SELP", "ICAM1", "VCAM1", "ACKR1", "CLDN5", "NOS3", "EDN1", "PROCR"]
+  },
+  {
+    "id": "BTM_M64",
+    "name": "Extracellular matrix & fibrosis remodeling",
+    "category": "Tissue Remodeling",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["COL1A1", "COL1A2", "COL3A1", "FN1", "POSTN", "ACTA2", "FAP", "MMP2", "MMP9", "MMP14", "TIMP1", "TIMP2", "LOX", "LOXL2", "TGFB1", "CTGF"]
+  },
+  {
+    "id": "BTM_M65",
+    "name": "Microglia / CNS myeloid activation",
+    "category": "Neuroimmunology / Myeloid",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["P2RY12", "TMEM119", "CX3CR1", "TREM2", "TYROBP", "AIF1", "C1QA", "C1QB", "C1QC", "GPR34", "SALL1", "HEXB", "CSF1R", "APOE", "SPP1"]
+  },
+  {
+    "id": "BTM_M66",
+    "name": "Blood-brain barrier & neurovascular inflammation",
+    "category": "Neuroimmunology / Vascular",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CLDN5", "OCLN", "TJP1", "VCAM1", "ICAM1", "MMP9", "AQP4", "GFAP", "S100B", "CCL2", "CXCL10", "CXCL12", "ITGA4", "PECAM1", "LRP1", "ABCB1"]
+  },
+  {
+    "id": "BTM_M68",
+    "name": "Immunoproteasome & antigen processing",
+    "category": "Antigen Presentation",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["PSMB8", "PSMB9", "PSMB10", "PSME1", "PSME2", "TAP1", "TAP2", "TAPBP", "ERAP1", "ERAP2", "HLA-A", "HLA-B", "HLA-C", "B2M", "UBE2L6", "ISG15"]
+  },
+  {
+    "id": "BTM_M69",
+    "name": "Myeloid checkpoint & CD47-SIRPa / LILRB axis",
+    "category": "Checkpoints / Exhaustion",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CD47", "SIRPA", "LILRB1", "LILRB2", "LILRB4", "SIGLEC10", "CD24", "CD274", "PDCD1LG2", "VSIR", "SIGLEC15", "TIMD4", "MERTK", "AXL", "TYRO3"]
+  },
+  {
+    "id": "BTM_M70",
+    "name": "Tertiary lymphoid structure (TLS) chemokine core",
+    "category": "Lymphoid / TLS",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["CXCL13", "CCL19", "CCL21", "LTA", "LTB", "LTBR", "CXCR5", "CCR7", "CR2", "FDCSP", "LAMP3", "MS4A1", "CD79A", "BCL6", "MADCAM1", "PNAd"]
+  },
+  {
+    "id": "BTM_M71",
+    "name": "Antibody-secreting cell & vaccine plasmablast burst",
+    "category": "Vaccine / Humoral",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["TNFRSF17", "SDC1", "MZB1", "XBP1", "PRDM1", "IRF4", "CD38", "CD27", "SLAMF7", "POU2AF1", "DERL3", "FKBP11", "TXNDC5", "JCHAIN", "IGHG1", "IGHA1"]
+  },
+  {
+    "id": "BTM_M72",
+    "name": "Mitochondrial translation & ribosomal biogenesis",
+    "category": "Metabolism / Translation",
+    "source": "BTM (Li et al. 2014)",
+    "genes": ["MRPL11", "MRPL12", "MRPS12", "MRPS15", "NPM1", "FBL", "DKC1", "BOP1", "NOP56", "NOP58", "RPL5", "RPL11", "RPS3", "RPS6", "EIF4E", "MYC"]
+  },
+  {
+    "id": "HALLMARK_INTERFERON_ALPHA_RESPONSE",
+    "name": "Hallmark Interferon Alpha Response",
+    "category": "Interferon / Antiviral",
+    "source": "MSigDB Hallmark",
+    "genes": ["ADAR", "B2M", "BATF2", "BST2", "CASP1", "CASP8", "CCRL2", "CD47", "CD74", "CMPK2", "CNP", "CSF1", "CXCL10", "CXCL11", "DDX60", "DHX58", "EIF2AK2", "EPSTI1", "GBP2", "GBP4", "HERC6", "HLA-C", "IFI27", "IFI30", "IFI35", "IFI44", "IFI44L", "IFIH1", "IFIT1", "IFIT2", "IFIT3", "IFITM1", "IFITM2", "IFITM3", "IRF1", "IRF2", "IRF7", "IRF9", "ISG15", "ISG20", "LAP3", "LGALS3BP", "MX1", "NMI", "OAS1", "OASL", "PARP9", "PARP12", "PARP14", "PLSCR1", "PSMB8", "PSMB9", "RSAD2", "RTP4", "SAMD9", "SAMD9L", "SELL", "SP110", "STAT1", "STAT2", "TAP1", "TRIM14", "TRIM21", "TRIM25", "UBE2L6", "USP18", "WARS1"]
+  },
+  {
+    "id": "HALLMARK_INTERFERON_GAMMA_RESPONSE",
+    "name": "Hallmark Interferon Gamma Response",
+    "category": "Interferon / Antiviral",
+    "source": "MSigDB Hallmark",
+    "genes": ["ADAR", "APOL6", "B2M", "BATF2", "BPGM", "BST2", "CASP1", "CASP3", "CASP4", "CASP7", "CASP8", "CCL2", "CCL5", "CCL7", "CD274", "CD38", "CD40", "CD69", "CD74", "CD86", "CIITA", "CMKLR1", "CMPK2", "CSF2RB", "CXCL9", "CXCL10", "CXCL11", "DDX58", "DHX58", "EIF2AK2", "EPSTI1", "FAS", "FCGR1A", "FGL2", "GBP1", "GBP4", "GBP6", "GCH1", "GZMA", "HLA-A", "HLA-B", "HLA-DMA", "HLA-DQA1", "HLA-DRB1", "ICAM1", "IDO1", "IFI27", "IFI30", "IFI35", "IFI44", "IFI44L", "IFIH1", "IFIT1", "IFIT2", "IFIT3", "IFITM2", "IFITM3", "IFNAR2", "IL10RA", "IL15", "IL15RA", "IL18BP", "IL2RB", "IL4R", "IL6", "IL7", "IRF1", "IRF2", "IRF4", "IRF5", "IRF7", "IRF8", "IRF9", "ISG15", "ISG20", "JAK2", "LAP3", "MX1", "MX2", "MYD88", "NFKB1", "NLRC5", "NOD1", "OAS2", "OAS3", "OASL", "PARP12", "PARP14", "PIM1", "PSMB10", "PSMB8", "PSMB9", "PSME1", "PSME2", "PTPN1", "PTPN6", "RIPK1", "RIPK2", "RSAD2", "SAMD9L", "SELL", "SOCS1", "SOCS3", "SP110", "STAT1", "STAT2", "STAT3", "STAT4", "TAP1", "TAPBP", "TNFAIP2", "TNFAIP3", "TNFSF10", "TRAFD1", "TRIM21", "TRIM25", "UBE2L6", "USP18", "VCAM1"]
+  },
+  {
+    "id": "HALLMARK_INFLAMMATORY_RESPONSE",
+    "name": "Hallmark Inflammatory Response",
+    "category": "Inflammation / Innate",
+    "source": "MSigDB Hallmark",
+    "genes": ["ABCA1", "ABI1", "ACVR1B", "ADGRE1", "ADORA2B", "ADRM1", "AHR", "APLNR", "AQP9", "ATP2A2", "ATP2B1", "ATP2C1", "AXL", "BDKRB1", "BST2", "BTG2", "C3AR1", "C5AR1", "CALCRL", "CCL2", "CCL5", "CCL7", "CCL17", "CCL20", "CCL22", "CCL24", "CCR7", "CCRL2", "CD14", "CD40", "CD48", "CD55", "CD69", "CD70", "CD82", "CDKN1A", "CHST2", "CLEC5A", "CMKLR1", "CSF1", "CSF3", "CSF3R", "CX3CL1", "CXCL6", "CXCL8", "CXCL9", "CXCL10", "CXCL11", "CXCR6", "CYBB", "DCBLD2", "EBI3", "EDN1", "EIF2AK2", "EMP3", "EREG", "F3", "FFAR2", "FPR1", "FZD5", "GABBR1", "GCH1", "GNA15", "GNAI3", "GP1BA", "GPC3", "GPR132", "GPR183", "HAS2", "HBEGF", "HIF1A", "HPN", "HRH1", "ICAM1", "ICOSLG", "IFITM1", "IFNAR1", "IFNGR2", "IL10", "IL10RA", "IL12B", "IL15", "IL15RA", "IL18", "IL18R1", "IL18RAP", "IL1A", "IL1B", "IL1R1", "IL2RB", "IL4R", "IL6", "IL7R", "INHBA", "IRAK2", "IRF1", "IRF7", "ITGA5", "ITGB3", "ITGB8", "KCNA3", "KCNJ2", "KLF6", "LCP2", "LDLR", "LIF", "LPAR1", "LTA", "LY6E", "LYN", "MARCO", "MEFV", "MEP1A", "MET", "MMP14", "MSR1", "MYC", "NAMPT", "NDP", "NFKB1", "NFKBIA", "NLRP3", "NMI", "NMUR1", "NOD2", "NPFFR2", "OLR1", "OPRK1", "OSM", "OSMR", "P2RX4", "P2RX7", "P2RY2", "PCDH7", "PDE4B", "PDPN", "PIK3R5", "PLAUR", "PROK2", "PSEN1", "PTAFR", "PTGER2", "PTGER4", "PTGIR", "PTPRE", "PVR", "RAF1", "RASGRP1", "RELA", "RGS1", "RGS16", "RHOG", "RIPK2", "RNF144B", "ROS1", "RTP4", "SCARF1", "SCN1B", "SELE", "SELL", "SEMA4D", "SERPINE1", "SGMS2", "SLAMF1", "SLC11A2", "SLC1A2", "SLC28A2", "SLC31A1", "SLC31A2", "SLC4A4", "SLC7A1", "SLC7A2", "SPHK1", "SRI", "STAB1", "TACR1", "TACR3", "TAPBP", "TIMP1", "TLR1", "TLR2", "TLR3", "TNFAIP6", "TNFRSF1B", "TNFRSF9", "TNFSF10", "TNFSF15", "TNFSF9", "TPBG", "VIP"]
+  },
+  {
+    "id": "HALLMARK_TNFA_SIGNALING_VIA_NFKB",
+    "name": "Hallmark TNFa Signaling via NFkB",
+    "category": "Inflammation / Signaling",
+    "source": "MSigDB Hallmark",
+    "genes": ["ABCA1", "ACKR3", "AREG", "ATF3", "ATP2B1", "B4GALT1", "B4GALT5", "BCL2A1", "BCL3", "BCL6", "BHLHE40", "BIRC2", "BIRC3", "BMP2", "BTG1", "BTG2", "BTG3", "CCL2", "CCL4", "CCL5", "CCL20", "CCND1", "CCNL1", "CCRL2", "CD44", "CD69", "CD80", "CD83", "CDKN1A", "CEBPB", "CEBPD", "CFLAR", "CLCF1", "CSF1", "CSF2", "CXCL1", "CXCL2", "CXCL3", "CXCL6", "CXCL10", "CXCL11", "CYR61", "DDX58", "DNAJB4", "DUSP1", "DUSP2", "DUSP4", "DUSP5", "EDN1", "EFNA1", "EGR1", "EGR2", "EGR3", "EHD1", "EIF1", "ETS2", "F2RL1", "F3", "FJX1", "FOS", "FOSB", "FOSL1", "FOSL2", "FUT4", "G0S2", "GADD45A", "GADD45B", "GCH1", "GEM", "GFPT2", "GPR183", "HBEGF", "HES1", "ICAM1", "ICOSLG", "ID2", "IER2", "IER3", "IER5", "IFIH1", "IFIT2", "IFNGR2", "IL12B", "IL15RA", "IL18", "IL1A", "IL1B", "IL23A", "IL6", "IL6ST", "IL7R", "INHBA", "IRF1", "IRS2", "JAG1", "JUN", "JUNB", "KDM6B", "KLF2", "KLF4", "KLF6", "KLF9", "KLF10", "KYNU", "LAMB3", "LDLR", "LIF", "LITAF", "MAFF", "MAP2K3", "MAP3K8", "MARCKS", "MCL1", "MSC", "MXD1", "MYC", "NAMPT", "NFAT5", "NFE2L2", "NFIL3", "NFKB1", "NFKB2", "NFKBIA", "NFKBIE", "NINJ1", "NR4A1", "NR4A2", "NR4A3", "OLR1", "PANX1", "PDE4B", "PDLIM5", "PER1", "PFKFB3", "PHLDA1", "PHLDA2", "PLAU", "PLAUR", "PLEK", "PLK2", "PMEPA1", "PNRC1", "PPAP2B", "PPP1R15A", "PTGER4", "PTGS2", "PTPRE", "PTX3", "RCAN1", "REL", "RELA", "RELB", "RHOB", "RIGI", "RIPK2", "RNF19B", "SAT1", "SDC4", "SERPINB2", "SERPINB8", "SERPINE1", "SGK1", "SIK1", "SLC16A6", "SLC2A3", "SLC2A6", "SMAD3", "SNN", "SOCS3", "SOD2", "SPHK1", "SPSB1", "SQSTM1", "STAT5A", "TANK", "TAP1", "TGIF1", "TIPARP", "TLR2", "TNC", "TNF", "TNFAIP2", "TNFAIP3", "TNFAIP6", "TNFAIP8", "TNFRSF9", "TNFSF9", "TNIP1", "TNIP2", "TRAF1", "TRIB1", "TRIP10", "TSC22D1", "TUBB2A", "VEGFA", "YRDC", "ZBTB10", "ZC3H12A", "ZFP36"]
+  },
+  {
+    "id": "HALLMARK_IL6_JAK_STAT3_SIGNALING",
+    "name": "Hallmark IL6 JAK STAT3 Signaling",
+    "category": "Cytokines / Signaling",
+    "source": "MSigDB Hallmark",
+    "genes": ["A2M", "ACVR1B", "ACVRL1", "BAK1", "CBL", "CCL7", "CCR1", "CD14", "CD36", "CD38", "CD44", "CD9", "CNTFR", "CRLF2", "CSF1", "CSF2", "CSF2RA", "CSF2RB", "CSF3R", "CXCL1", "CXCL3", "CXCL9", "CXCL10", "CXCL11", "CXCL13", "DNTT", "EBI3", "FAS", "GRB2", "HAX1", "HMOX1", "IFNAR1", "IFNGR1", "IFNGR2", "IL10RB", "IL12RB1", "IL13RA1", "IL15RA", "IL17RA", "IL18R1", "IL1B", "IL1R1", "IL1R2", "IL2RA", "IL2RG", "IL3RA", "IL4R", "IL6", "IL6R", "IL6ST", "IL7", "IL9R", "INHBE", "IRF1", "IRF9", "ITGA4", "ITGB3", "JAK1", "JAK2", "JAK3", "JUN", "LEPR", "LTB", "LTBR", "MAP3K8", "MYD88", "OSMR", "PDGFC", "PF4", "PIK3R5", "PIM1", "PLA2G2A", "PTPN1", "PTPN2", "PTPN11", "REG1A", "SOCS1", "SOCS3", "STAM2", "STAT1", "STAT2", "STAT3", "TGFB1", "TLR2", "TNF", "TNFRSF12A", "TNFRSF1A", "TNFRSF1B", "TNFRSF21", "TYK2"]
+  },
+  {
+    "id": "HALLMARK_IL2_STAT5_SIGNALING",
+    "name": "Hallmark IL2 STAT5 Signaling",
+    "category": "Lymphoid / T Cells",
+    "source": "MSigDB Hallmark",
+    "genes": ["ABCB1", "ADAM19", "AGER", "AHNAK", "ALCAM", "AMACR", "ANXA4", "APLP1", "ARL4A", "BATF", "BATF3", "BCL2", "BCL2L1", "BHLHE40", "BMP2", "BMPR2", "CA2", "CAPG", "CAPN3", "CASP3", "CCND2", "CCND3", "CCNE1", "CCR4", "CD44", "CD48", "CD79B", "CD81", "CD83", "CD86", "CDKN1C", "CISH", "CKAP4", "COCH", "COL6A1", "CSF1", "CSF2", "CST7", "CTLA4", "CTSZ", "CXCL10", "CYFIP1", "DCPS", "DENND5A", "DHRS3", "ECM1", "EEF1AKMT1", "EMP1", "ENO3", "ENPP1", "EOMES", "ETV4", "F2RL2", "FAH", "FAM126B", "FGL2", "FLT3LG", "FURIN", "GABARAPL1", "GADD45B", "GALM", "GATA1", "GBP4", "GLIPR2", "GPR65", "GPR83", "GPX4", "GSTO1", "GUCY1B1", "HIPK2", "HK2", "HOPX", "HUWE1", "HYCC2", "ICOS", "IFITM3", "IFNGR1", "IGF1R", "IGF2R", "IKZF2", "IKZF4", "IL10", "IL10RA", "IL13", "IL18R1", "IL1R2", "IL1RL1", "IL2RA", "IL2RB", "IL3RA", "IL4R", "IRF4", "IRF6", "IRF8", "ITGA6", "ITGAE", "ITGAV", "ITIH5", "KLF6", "LCLAT1", "LIF", "LRIG1", "LRRC8C", "LTB", "MAFF", "MAP3K8", "MAP6", "MAPKAPK2", "MUC1", "MXD1", "MYC", "MYO1C", "MYO1E", "NCOA3", "NCS1", "NDRG1", "NFIL3", "NFKBIZ", "NOP2", "NRP1", "NT5E", "ODC1", "P2RX4", "P4HA1", "PDCD2L", "PENK", "PHLDA1", "PHTF2", "PIM1", "PLAGL1", "PLEC", "PLIN2", "PLSCR1", "PNP", "POU2F1", "PRAF2", "PRKCH", "PRNP", "PTCH1", "PTGER2", "PTH1R", "PTRH2", "PUS1", "RABGAP1L", "RGS16", "RHOB", "RNH1", "RORA", "RRAGD", "S100A1", "SCN9A", "SELL", "SELP", "SERPINB6", "SERPINC1", "SH3BGRL2", "SHE", "SLC1A5", "SLC29A2", "SLC2A3", "SLC39A8", "SMPDL3A", "SNX14", "SNX9", "SOCS1", "SOCS2", "SPP1", "SPRED2", "SPRY4", "ST3GAL4", "SWAP70", "SYNPO2", "THBD", "TIAM1", "TLR7", "TNFRSF18", "TNFRSF4", "TNFRSF8", "TNFRSF9", "TNFSF10", "TNFSF11", "TRAF1", "TWSG1", "UCK2", "UMPS", "WLS", "XBP1"]
+  },
+  {
+    "id": "HALLMARK_ALLOGRAFT_REJECTION",
+    "name": "Hallmark Allograft Rejection",
+    "category": "Adaptive / Cytotoxicity",
+    "source": "MSigDB Hallmark",
+    "genes": ["AARS1", "ABCE1", "ABI1", "ACHE", "ACVR2A", "AKT1", "APBB1", "B2M", "BCAT1", "BCL10", "BCL3", "BRCA1", "C2", "CAPG", "CARTPT", "CCL2", "CCL4", "CCL5", "CCL7", "CCL11", "CCL13", "CCL19", "CCL22", "CCR1", "CCR2", "CCR5", "CD1D", "CD2", "CD247", "CD28", "CD3D", "CD3E", "CD3G", "CD4", "CD40", "CD40LG", "CD47", "CD7", "CD74", "CD79A", "CD80", "CD86", "CD8A", "CD8B", "CD96", "CDK1", "CDKN2A", "CFP", "CRTAM", "CSF1", "CTSS", "CXCL9", "CXCL10", "CXCL13", "CXCR3", "DARS1", "DEGS1", "DYRK3", "EIF3A", "EIF3D", "EIF3J", "EIF4G3", "EIF5A", "ELK4", "ETS1", "F2", "F2R", "FAS", "FASLG", "FCGR2B", "FGR", "FLNA", "FYB1", "GADD45B", "GALNT1", "GBP2", "GCNT1", "GLMN", "GPR65", "GZMA", "GZMB", "HCLS1", "HDAC9", "HIF1A", "HLA-A", "HLA-DMA", "HLA-DMB", "HLA-DOA", "HLA-DOB", "HLA-DQA1", "HLA-DRA", "HLA-E", "HLA-G", "ICAM1", "ICOSLG", "IFNG", "IFNGR1", "IFNGR2", "IGSF6", "IKBKB", "IL10", "IL11", "IL12A", "IL12B", "IL12RB1", "IL13", "IL15", "IL16", "IL18", "IL18RAP", "IL1B", "IL2", "IL27RA", "IL2RA", "IL2RB", "IL2RG", "IL4", "IL4R", "IL6", "IL7", "IL9", "INHBA", "INHBB", "IRF4", "IRF7", "IRF8", "ITGAL", "ITGB2", "ITK", "JAK2", "KRT1", "LCK", "LCP2", "LIF", "LTB", "LY75", "LY86", "LYN", "MAP3K7", "MAP4K1", "MRPL3", "MTIF2", "NCK1", "NLRP3", "NME1", "NOS2", "NPM1", "PF4", "PRKCB", "PRKCG", "PRF1", "PSMB10", "PTPN6", "PTPRC", "RPL39", "RPL9", "RPS19", "RPS3A", "RPS9", "SIT1", "SOCS1", "SOCS5", "SPI1", "SRGN", "ST8SIA4", "STAT1", "STAT4", "TAP1", "TAP2", "TAPBP", "TGFB1", "THY1", "TIMP1", "TLR1", "TLR2", "TLR3", "TLR6", "TNF", "TRAF2", "TRAT1", "UBE2D1", "UBE2N", "WARS1", "WAS", "ZAP70"]
+  },
+  {
+    "id": "HALLMARK_COMPLEMENT",
+    "name": "Hallmark Complement",
+    "category": "Complement / Humoral",
+    "source": "MSigDB Hallmark",
+    "genes": ["ACTN2", "ADAM9", "ADRA2B", "AKAP10", "ANG", "ANXA5", "APOA4", "APOBEC3F", "APOBEC3G", "APOC1", "ATOX1", "BRPF3", "C1QA", "C1QC", "C1R", "C1S", "C2", "C3", "C4BPB", "C9", "CA2", "CALM1", "CALM3", "CASP1", "CASP10", "CASP3", "CASP4", "CASP5", "CASP7", "CASP9", "CCL5", "CD36", "CD40LG", "CD46", "CD55", "CD59", "CDA", "CDH13", "CDK5R1", "CEBPB", "CFB", "CFD", "CFH", "CFI", "CLU", "COL4A2", "CP", "CPB2", "CPQ", "CR1", "CR2", "CSRP1", "CTSB", "CTSC", "CTSD", "CTSH", "CTSL", "CTSO", "CTSS", "CXCL1", "DGKG", "DOCK10", "DOCK4", "DOCK9", "DPP4", "DUSP5", "DUSP6", "DYRK2", "EHD1", "ERAP2", "F10", "F2", "F3", "F5", "F7", "F8", "FCER1G", "FCN1", "FDX1", "FN1", "FYN", "GATA3", "GCA", "GMFB", "GNAI2", "GNAI3", "GNB2", "GNB4", "GNG2", "GNGT2", "GP1BA", "GP9", "GPD2", "GRB2", "GZMA", "GZMB", "GZMK", "HNF4A", "HPCAL4", "HSPA1A", "HSPA5", "IRF1", "IRF2", "IRF7", "ITGAM", "ITIH1", "JAK2", "KCNIP2", "KCNIP3", "KIF2A", "KLK1", "KLKB1", "KYNU", "L3MBTL4", "LAMP2", "LAP3", "LCK", "LCP2", "LGALS3", "LGMN", "LIPA", "LRP1", "LTA4H", "LTF", "LYN", "MAFF", "ME1", "MMP12", "MMP13", "MMP14", "MMP15", "MMP8", "MSRB1", "MT3", "NOTCH4", "OLR1", "PCLO", "PCSK9", "PDGFB", "PDP1", "PFN1", "PHEX", "PIK3CA", "PIK3CG", "PIK3R5", "PIM1", "PLA2G4A", "PLA2G7", "PLAT", "PLAUR", "PLEK", "PLG", "PLSCR1", "PMP22", "PPAP2B", "PPP2CB", "PPP4C", "PRCP", "PRDM4", "PRKCD", "PRSS3", "PRSS36", "PSEN1", "PSMB9", "RABIF", "RAF1", "RASGRP1", "RBSN", "RCE1", "RHOG", "RNF4", "S100A12", "S100A13", "S100A9", "SCG3", "SEC14L1", "SELP", "SERPINA1", "SERPINB2", "SERPINC1", "SERPINE1", "SERPING1", "SH2B3", "SIRT6", "SPOCK2", "SRC", "STX4", "TFPI2", "TIMP1", "TIMP2", "TMPRSS6", "TNFAIP3", "USP14", "USP15", "USP16", "USP8", "VCPIP1", "VWF", "XPNPEP1", "ZEB1"]
+  },
+  {
+    "id": "HALLMARK_COAGULATION",
+    "name": "Hallmark Coagulation",
+    "category": "Platelet / Vascular",
+    "source": "MSigDB Hallmark",
+    "genes": ["A2M", "ACOX2", "ADAM9", "ANG", "ANXA1", "APOA1", "APOC1", "APOC2", "APOC3", "BMP1", "C1QA", "C1QB", "C1R", "C1S", "C2", "C3", "C8A", "C8B", "C9", "CAPN2", "CAPN5", "CASP9", "CD9", "CFB", "CFD", "CFH", "CFI", "CLU", "COMP", "CPB2", "CPN1", "CPQ", "CRAT", "CSRP1", "CTSB", "CTSE", "CTSH", "CTSK", "CTSO", "CTSV", "DUSP14", "DUSP6", "F10", "F11", "F12", "F13B", "F2", "F2RL2", "F3", "F8", "F9", "FGA", "FGB", "FGG", "FN1", "FURIN", "FYN", "GDA", "GNAI2", "GNB2", "GNG12", "GP1BA", "GP9", "GSN", "HRG", "HTRA1", "ISCU", "ITGA2", "ITGB3", "ITIH1", "KLF7", "KLK8", "KLKB1", "LAMP2", "LEFTY2", "LRP1", "LTBP1", "MAFF", "MASP2", "MBL2", "MMP1", "MMP10", "MMP11", "MMP14", "MMP15", "MMP2", "MMP3", "MMP7", "MMP8", "MMP9", "MSRB2", "MST1", "NFKB1", "OLR1", "P2RY1", "PDGFA", "PECAM1", "PF4", "PLAT", "PLAU", "PLAUR", "PLG", "PMP22", "PREP", "PRKCD", "PROC", "PROS1", "PROZ", "PRSS23", "RABIF", "RAC1", "RAPGEF3", "RGN", "S100A1", "S100A13", "SELPLG", "SEPP1", "SERPINA1", "SERPINB2", "SERPINC1", "SERPINE1", "SERPING1", "SH2B2", "SIRT2", "SPARC", "TF", "TFPI2", "THBD", "THBS1", "TIMP1", "TIMP3", "TMPRSS6", "USP11", "VWF", "WDR1"]
+  },
+  {
+    "id": "HALLMARK_APOPTOSIS",
+    "name": "Hallmark Apoptosis",
+    "category": "Cell Death / Survival",
+    "source": "MSigDB Hallmark",
+    "genes": ["ADD1", "AIFM3", "ANKH", "ANXA1", "APP", "ATF3", "AVPR1A", "BAX", "BCAP31", "BCL10", "BCL2L1", "BCL2L10", "BCL2L11", "BCL2L2", "BGN", "BID", "BIK", "BIRC3", "BMF", "BMP2", "BNIP3L", "BRCA1", "BTG2", "BTG3", "CASP1", "CASP2", "CASP3", "CASP4", "CASP6", "CASP7", "CASP8", "CASP9", "CAV1", "CCNA1", "CCND1", "CCND2", "CD14", "CD2", "CD38", "CD44", "CD69", "CDC25B", "CDK2", "CDKN1A", "CDKN1B", "CFLAR", "CLU", "CREBBP", "CTH", "CTNNB1", "CYLD", "DAP", "DAP3", "DCN", "DDIT3", "DFFA", "DIABLO", "DNAJA1", "DNAJC3", "DNM1L", "DPYD", "EBP", "EGR3", "EMP1", "ENO2", "ERBB2", "ERBB3", "EREG", "ETF1", "F2", "F2R", "FAS", "FASLG", "FDXR", "FEZ1", "GADD45A", "GADD45B", "GCH1", "GNA15", "GPX1", "GPX3", "GPX4", "GSN", "GSR", "GSTM1", "GUCY2D", "H1-0", "HGF", "HMGB2", "HMOX1", "HSPB1", "IER3", "IFITM3", "IFNB1", "IFNGR1", "IGF2R", "IGFBP6", "IL18", "IL1A", "IL1B", "IL6", "IRF1", "ISG20", "JUN", "KRT18", "LEF1", "LGALS3", "LMNA", "LPPR4", "LUM", "MADD", "MCL1", "MGMT", "MMP2", "NEDD9", "NEFH", "NFKB1", "NFKBIA", "NHERF1", "PDCD4", "PDGFRB", "PEA15", "PLAT", "PLCB2", "PMAIP1", "PPP2R5B", "PPP3R1", "PPT1", "PRF1", "PSEN1", "PSEN2", "PTK2", "RARA", "RELA", "RETSAT", "RHOB", "RHOT2", "RNASEL", "ROCK1", "SAT1", "SATB1", "SC5D", "SLC20A1", "SMAD7", "SOD1", "SOD2", "SPTAN1", "SQSTM1", "TAP1", "TGFB2", "TGFBR3", "TIMP1", "TIMP2", "TIMP3", "TNF", "TNFRSF12A", "TNFSF10", "TOP2A", "TP53", "TP63", "TRADD", "TRAF2", "TSPO", "TXNIP", "VDAC2", "WEE1", "XIAP"]
+  },
+  {
+    "id": "HALLMARK_COMPLEMENT_ALTERNATIVE",
+    "name": "Alternative & Lectin Complement Pathway",
+    "category": "Complement / Humoral",
+    "source": "Curated Immunology",
+    "genes": ["MBL2", "MASP1", "MASP2", "FCN1", "FCN2", "FCN3", "CFB", "CFD", "CFP", "CFH", "CFI", "C3", "C5", "C3AR1", "C5AR1", "C5AR2", "CD46", "CD55", "CD59"]
+  },
+  {
+    "id": "IMM_CYTOKINE_STORM_CRS",
+    "name": "Cytokine Release Syndrome / Hyperinflammation",
+    "category": "Cytokines / Inflammation",
+    "source": "Curated Immunology",
+    "genes": ["IL6", "IL1B", "IL18", "IL10", "TNF", "IFNG", "CSF2", "CSF3", "CCL2", "CCL3", "CCL4", "CXCL8", "CXCL9", "CXCL10", "IL2RA", "IL1RN", "CRP", "FERRITIN", "FTL", "FTH1", "ANGPT2"]
+  },
+  {
+    "id": "IMM_GUT_MUCOSAL_IGA",
+    "name": "Mucosal Homing & Secretory IgA Axis",
+    "category": "Cytokines / Mucosal",
+    "source": "Curated Immunology",
+    "genes": ["CCR9", "CCR10", "CCL25", "CCL28", "ITGA4", "ITGB7", "MADCAM1", "PIGR", "IGHA1", "IGHA2", "JCHAIN", "TGFB1", "RA", "ALDH1A1", "ALDH1A2", "IL22"]
+  },
+  {
+    "id": "IMM_SEPSIS_ENDOTOXIN_TOLERANCE",
+    "name": "Sepsis & Monocyte HLA-DR Immunoparalysis",
+    "category": "Inflammation / Clinical",
+    "source": "Curated Immunology",
+    "genes": ["HLA-DRA", "HLA-DRB1", "HLA-DPA1", "HLA-DPB1", "CD74", "CIITA", "S100A8", "S100A9", "S100A12", "IL1R2", "IL10", "IRAK3", "SOCS3", "ARG1", "CD177", "MMP8", "LCN2", "RETN"]
+  },
+  {
+    "id": "IMM_COVID_SEVERE_MYELOID",
+    "name": "Severe Viral Pneumonia Myeloid & Neutrophil Axis",
+    "category": "Inflammation / Clinical",
+    "source": "Curated Immunology",
+    "genes": ["S100A8", "S100A9", "S100A12", "LCN2", "MPO", "ELANE", "CD177", "MMP8", "MMP9", "IL6", "CXCL8", "CCL2", "CXCL10", "CD163", "FCGR1A", "IFI27", "ISG15", "OLFM4"]
+  },
+  {
+    "id": "IMM_CHECKPOINT_THERAPY_RESPONSE",
+    "name": "Immune Checkpoint Blockade T-Cell Inflamed Signature",
+    "category": "Checkpoints / Exhaustion",
+    "source": "Curated Immunology",
+    "genes": ["IFNG", "STAT1", "CXCL9", "CXCL10", "IDO1", "HLA-DRA", "CD274", "PDCD1", "CTLA4", "LAG3", "TIGIT", "CD8A", "GZMB", "PRF1", "NKG7", "CCL5", "CD27", "ICOS"]
+  },
+  {
+    "id": "IMM_BRAIN_NEUROINFLAMMATION",
+    "name": "Neuroinflammatory Cytokine & Chemokine Axis",
+    "category": "Neuroimmunology / Cytokines",
+    "source": "Curated Immunology",
+    "genes": ["IL1B", "IL6", "TNF", "IFNG", "CCL2", "CCL5", "CXCL10", "CXCL13", "CHI3L1", "GFAP", "NEFL", "TREM2", "SPP1", "C1QA", "C1QB", "C3", "MMP9", "VCAM1"]
+  },
+  {
+    "id": "IMM_SLE_TYPE1_IFN",
+    "name": "Autoimmune Lupus Type I IFN & Plasmablast",
+    "category": "Autoimmunity / IFN",
+    "source": "Curated Immunology",
+    "genes": ["IFI27", "IFI44", "IFI44L", "ISG15", "MX1", "OAS1", "RSAD2", "SIGLEC1", "EPSTI1", "LY6E", "IRF7", "STAT1", "CD38", "MZB1", "XBP1", "TNFRSF17", "BAFF", "TNFSF13B"]
+  },
+  {
+    "id": "IMM_RHEUMATOID_SYNOVIAL",
+    "name": "Synovial Fibroblast & Myeloid Pannus Inflammation",
+    "category": "Autoimmunity / Joint",
+    "source": "Curated Immunology",
+    "genes": ["TNF", "IL6", "IL1B", "IL17A", "RANKL", "TNFSF11", "MMP1", "MMP3", "MMP13", "FAP", "THY1", "PDPN", "CXCL13", "CXCL8", "CCL2", "GM-CSF", "CSF2"]
+  },
+  {
+    "id": "IMM_IBD_INTESTINAL_INFLAMMATION",
+    "name": "Intestinal Mucosal Barrier & IBD Inflammation",
+    "category": "Autoimmunity / Mucosal",
+    "source": "Curated Immunology",
+    "genes": ["OSM", "OSMR", "IL23A", "IL23R", "IL17A", "IL22", "IFNG", "TNF", "IL1B", "S100A8", "S100A9", "LCN2", "DUOX2", "REG1A", "REG3A", "CXCL1", "CXCL8", "ITGA4", "ITGB7"]
+  },
+  {
+    "id": "IMM_TRANSPLANT_TCMR",
+    "name": "T-Cell Mediated Allograft Rejection (TCMR)",
+    "category": "Transplant / Rejection",
+    "source": "Curated Immunology",
+    "genes": ["IFNG", "CXCL9", "CXCL10", "CXCL11", "CXCR3", "GZMB", "PRF1", "GNLY", "CD8A", "CD3D", "CD3E", "TBX21", "STAT1", "IDO1", "LAG3", "ICOS", "CD28", "CTLA4"]
+  },
+  {
+    "id": "IMM_TRANSPLANT_ABMR",
+    "name": "Antibody-Mediated Rejection (ABMR) Endothelial & NK",
+    "category": "Transplant / Rejection",
+    "source": "Curated Immunology",
+    "genes": ["FCGR3A", "KLRF1", "KLRD1", "GNLY", "PRF1", "FGFBP2", "CX3CR1", "ROBO4", "CAV1", "DARC", "ACKR1", "VWF", "PECAM1", "CDH5", "PLA1A", "CCL4", "IFNG"]
+  },
+  {
+    "id": "IMM_SENESCENCE_SASP",
+    "name": "Immunosenescence & SASP Inflammatory Secretome",
+    "category": "Aging / SASP",
+    "source": "Curated Immunology",
+    "genes": ["CDKN2A", "CDKN1A", "IL6", "CXCL8", "CCL2", "IL1A", "IL1B", "MMP1", "MMP3", "SERPINE1", "IGFBP3", "IGFBP7", "GDF15", "TNF", "KLRG1", "B3GAT1", "CD28"]
+  },
+  {
+    "id": "IMM_MEMORY_B_ANTIBODY_DURABILITY",
+    "name": "Long-Lived Plasma Cell & Germinal Center Recall",
+    "category": "Vaccine / Humoral",
+    "source": "Curated Immunology",
+    "genes": ["BCL6", "CXCR5", "IL21", "CD40", "CD40LG", "ICOS", "AICDA", "IRF4", "PRDM1", "XBP1", "SDC1", "TNFRSF17", "BCL2", "MCL1", "CXCR4", "CXCL12"]
+  },
+  {
+    "id": "IMM_IL15_HOMEOTASIS_NK_CD8",
+    "name": "IL-15 / IL-7 Lymphocyte Survival & Homeostasis",
+    "category": "Cytokines / Lymphoid",
+    "source": "Curated Immunology",
+    "genes": ["IL7", "IL7R", "IL15", "IL15RA", "IL2RB", "IL2RG", "JAK1", "JAK3", "STAT5A", "STAT5B", "BCL2", "MCL1", "PIM1", "TCF7", "EOMES", "CD8A", "KLRK1"]
+  },
+  {
+    "id": "IMM_STING_TUMOR_PRIMING",
+    "name": "Innate Cross-Priming & STING-Type I IFN Axis",
+    "category": "Innate Sensing",
+    "source": "Curated Immunology",
+    "genes": ["CGAS", "STING1", "TBK1", "IRF3", "IFNB1", "IFNAR1", "CXCL9", "CXCL10", "CCL4", "CCL5", "BATF3", "XCR1", "CLEC9A", "CD80", "CD86", "IL12B"]
+  },
+  {
+    "id": "IMM_PYROPTOSIS_GASDERMIN",
+    "name": "Pyroptosis & Gasdermin Pore Formation",
+    "category": "Cell Death / Innate",
+    "source": "Curated Immunology",
+    "genes": ["GSDMD", "GSDME", "CASP1", "CASP4", "CASP5", "NLRP3", "NLRC4", "AIM2", "PYCARD", "IL1B", "IL18", "HMGB1", "NINJ1", "P2RX7", "PANX1"]
+  },
+  {
+    "id": "IMM_FERROPTOSIS_IMMUNE",
+    "name": "Ferroptosis & Lipid Peroxidation Stress",
+    "category": "Cell Death / Metabolism",
+    "source": "Curated Immunology",
+    "genes": ["GPX4", "SLC7A11", "ACSL4", "LPCAT3", "ALOX15", "TFRC", "NCOA4", "FTH1", "FTL", "HMOX1", "NFE2L2", "GCLC", "GSS", "AIFM2", "CD36"]
+  },
+  {
+    "id": "IMM_ADENOSINE_IMMUNOSUPPRESSION",
+    "name": "CD39/CD73 Adenosine Immunosuppressive Axis",
+    "category": "Immune Regulation",
+    "source": "Curated Immunology",
+    "genes": ["ENTPD1", "NT5E", "ADORA2A", "ADORA2B", "ADA", "DPP4", "HIF1A", "TGFB1", "FOXP3", "IL10", "CREB1", "PRKACA", "CD38", "ENPP1"]
+  },
+  {
+    "id": "IMM_MONOCYTE_NONCLASSICAL",
+    "name": "Non-Classical Patrolling Monocytes (CD16+)",
+    "category": "Myeloid / Monocytes",
+    "source": "Curated Immunology",
+    "genes": ["FCGR3A", "CX3CR1", "NR4A1", "CSF1R", "LST1", "MS4A7", "LILRB1", "LILRB2", "ITGAL", "ITGB2", "RHOC", "TCF7L2", "CDKN1C", "MTSS1", "VMO1"]
+  },
+  {
+    "id": "IMM_MONOCYTE_CLASSICAL",
+    "name": "Classical Inflammatory Monocytes (CD14+)",
+    "category": "Myeloid / Monocytes",
+    "source": "Curated Immunology",
+    "genes": ["CD14", "CCR2", "SELL", "S100A8", "S100A9", "S100A12", "VCAN", "FCN1", "LYZ", "RETN", "ALOX5AP", "CLU", "PLBD1", "CLEC4D", "CTSD"]
+  },
+  {
+    "id": "IMM_TCR_RECEPTOR_PROXIMAL",
+    "name": "TCR Proximal Signalosome & Calcium Flux",
+    "category": "Lymphoid / T Cells",
+    "source": "Curated Immunology",
+    "genes": ["CD3D", "CD3E", "CD3G", "CD247", "LCK", "FYN", "ZAP70", "LAT", "LCP2", "PLCG1", "ITK", "VAV1", "NCK1", "GRAP2", "PRKCQ", "PPP3CA", "NFATC1", "RASGRP1"]
+  },
+  {
+    "id": "IMM_CAR_T_CYTOKINE_MEMORY",
+    "name": "Polyfunctional Memory & Stem-Like T Cell",
+    "category": "Lymphoid / T Cells",
+    "source": "Curated Immunology",
+    "genes": ["TCF7", "LEF1", "CCR7", "SELL", "IL7R", "CD27", "CD28", "SLAMF6", "BCL6", "FOXO1", "ID3", "BACH2", "IFNG", "IL2", "TNF", "GZMB"]
+  },
+  {
+    "id": "IMM_MONOCYTE_INTERFERON_SIGLEC1",
+    "name": "IFN-Activated SIGLEC1+ Monocyte Axis",
+    "category": "Interferon / Myeloid",
+    "source": "Curated Immunology",
+    "genes": ["SIGLEC1", "CD14", "FCGR1A", "CXCL10", "CCL2", "ISG15", "IFI27", "MX1", "OAS1", "IFIT1", "IFIT3", "STAT1", "IRF7", "TNFSF10", "BST2"]
+  }
+]

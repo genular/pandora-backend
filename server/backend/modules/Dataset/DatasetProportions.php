@@ -27,7 +27,7 @@ class DatasetProportions {
 		$this->logger = $logger;
 		$this->Helpers = $Helpers;
 		// Log anything.
-		$this->logger->addInfo("==> INFO: PANDORA\Dataset\DatasetProportions constructed");
+		$this->logger->addDebug("==> INFO: PANDORA\Dataset\DatasetProportions constructed");
 	}
 
 	/**
@@ -52,36 +52,32 @@ class DatasetProportions {
 	 * @return array
 	 */
 	public function mapRenamedToOriginal($searchColumn, $searchArray, $selectedOptions) {
-		$mappingExist = false;
 		$mappings = [];
 		foreach ($searchArray as $searchArrayKey => $searchArrayValue) {
-			$remappedValue = $searchArrayValue[$searchColumn];
+			$remappedValue = $searchArrayValue[$searchColumn] ?? '';
 			if (isset($mappings[$remappedValue])) {
 				$searchArray[$searchArrayKey]["original"] = $mappings[$remappedValue];
 				continue;
 			}
 			foreach ($selectedOptions as $selectedOptionsSubArrays) {
-				if (is_array($selectedOptionsSubArrays)) {
-					foreach ($selectedOptionsSubArrays as $subKey => $subValue) {
-						if (isset($subValue["remapped"]) && $subValue["remapped"] === $remappedValue) {
-							if (!isset($mappings[$remappedValue])) {
-								$mappings[$remappedValue] = $subValue["original"];
-								$searchArray[$searchArrayKey]["original"] = $mappings[$remappedValue];
-								if ($mappingExist === false) {
-									$mappingExist = true;
-								}
-								break 2;
-							}
-						}
+				if (!is_array($selectedOptionsSubArrays)) {
+					continue;
+				}
+				if (isset($selectedOptionsSubArrays["remapped"]) && $selectedOptionsSubArrays["remapped"] === $remappedValue) {
+					$mappings[$remappedValue] = $selectedOptionsSubArrays["original"] ?? $remappedValue;
+					$searchArray[$searchArrayKey]["original"] = $mappings[$remappedValue];
+					break;
+				}
+				foreach ($selectedOptionsSubArrays as $subKey => $subValue) {
+					if (is_array($subValue) && isset($subValue["remapped"]) && $subValue["remapped"] === $remappedValue) {
+						$mappings[$remappedValue] = $subValue["original"] ?? $remappedValue;
+						$searchArray[$searchArrayKey]["original"] = $mappings[$remappedValue];
+						break 2;
 					}
 				}
-
 			}
-		}
-		// No mapping detected this means we made PCA or some other preprocessing method and set our own column names
-		if ($mappingExist === false) {
-			foreach ($searchArray as $searchArrayKey => $searchArrayValue) {
-				$searchArray[$searchArrayKey]["original"] = $searchArrayValue[$searchColumn];
+			if (!isset($searchArray[$searchArrayKey]["original"])) {
+				$searchArray[$searchArrayKey]["original"] = $remappedValue;
 			}
 		}
 		return $searchArray;

@@ -23,7 +23,7 @@ class UsersApps {
 		$this->database = $database;
 		$this->logger = $logger;
 
-		$this->logger->addInfo("==> INFO: PANDORA\Users\UsersApps constructed");
+		$this->logger->addDebug("==> INFO: PANDORA\Users\UsersApps constructed");
 	}
 
 	/**

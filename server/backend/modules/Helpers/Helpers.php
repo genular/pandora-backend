@@ -20,7 +20,7 @@ class Helpers {
         $this->logger = $logger;
         $this->cache  = $cache;
         // Uncomment the following line to enable logging upon construction.
-        // $this->logger->addInfo("==> INFO PANDORA\Helpers\Helpers constructed");
+        // $this->logger->addDebug("==> INFO PANDORA\Helpers\Helpers constructed");
     }
 
 
@@ -31,6 +31,9 @@ class Helpers {
      * @return bool Returns true if the string is a valid JSON, false otherwise.
      */
     public function isJson($string) {
+        if (!is_string($string) || $string === '') {
+            return false;
+        }
         json_decode($string);
         return json_last_error() === JSON_ERROR_NONE;
     }
@@ -358,10 +361,10 @@ class Helpers {
 	 */
 	public function validateCSVFileHeader($filePath) {
 
-	    $this->logger->addInfo("==> INFO: PANDORA\Helpers\Helpers\validateCSVFileHeader: filePath: " . $filePath);
+	    $this->logger->addDebug("==> INFO: PANDORA\Helpers\Helpers\validateCSVFileHeader: filePath: " . $filePath);
 
 	    // Extract path information and file details
-	    $this->logger->addInfo("==> Starting path and file details extraction.");
+	    $this->logger->addDebug("==> Starting path and file details extraction.");
 	    $path_parts = pathinfo($filePath);
 
 	    $data = array(
@@ -374,13 +377,15 @@ class Helpers {
 	        'mime_type' => mime_content_type($filePath),
 	        'filesize' => filesize($filePath),
 	        'file_hash' => hash_file('sha256', $filePath),
+	        'rows_total' => null,
+	        'columns_total' => null,
 	        'details' => array("header" => array("original" => "", "formatted" => [])),
 	        'message' => []
 	    );
-	    $this->logger->addInfo("==> File details extracted: ", $data);
+	    $this->logger->addDebug("==> File details extracted.");
 
 	    if (file_exists($filePath) && $data['item_type'] === 1 && $data['extension'] === '.csv') {
-	        $this->logger->addInfo("==> Valid CSV file confirmed for header check.");
+	        $this->logger->addDebug("==> Valid CSV file confirmed for header check.");
 
 	        // Open the original file for reading and a temporary file for writing
 	        $fileHandle = fopen($filePath, 'r');
@@ -390,35 +395,67 @@ class Helpers {
 	        if ($fileHandle === false || $tempFileHandle === false) {
 	            $this->logger->addError("==> Unable to open files for processing.");
 	            if ($fileHandle) fclose($fileHandle);
-	            if ($tempFileHandle) fclose($tempFileHandle);
+	            if ($tempFileHandle) {
+	                fclose($tempFileHandle);
+	                @unlink($tempFilePath);
+	            }
 	            return false;
 	        }
 
 	        // Read the first line and check for BOM
-	        $this->logger->addInfo("==> Reading and processing header.");
+	        $this->logger->addDebug("==> Reading and processing header.");
 	        $header = fgets($fileHandle);
+	        if ($header === false) {
+	            $this->logger->addWarning("==> Empty CSV file: unable to read header.");
+	            fclose($fileHandle);
+	            fclose($tempFileHandle);
+	            @unlink($tempFilePath);
+	            array_push($data['message'], "delimiters_check");
+	            return $data;
+	        }
+
 	        $bom = pack("CCC", 0xef, 0xbb, 0xbf);
 	        if (strncmp($header, $bom, 3) === 0) {
-	            $this->logger->addInfo("==> BOM detected in header. Removing BOM.");
+	            $this->logger->addDebug("==> BOM detected in header. Removing BOM.");
 	            $header = substr($header, 3); // Remove BOM from header
 	        }
 
-	        // Store and log original header
-	        $header = rtrim($header, "\n"); // Remove any newline characters
-	        $data['details']["header"]["original"] = $header;
-	        $this->logger->addInfo("==> Original header extracted: " . $header);
+	        // Support multiline quoted CSV headers (RFC 4180), bounded to prevent runaway on malformed files
+	        $headerLines = 1;
+	        while ((substr_count($header, '"') & 1) !== 0 && $headerLines < 64 && strlen($header) < 2097152) {
+	            $nextHeaderLine = fgets($fileHandle);
+	            if ($nextHeaderLine === false) {
+	                break;
+	            }
+	            $header .= $nextHeaderLine;
+	            $headerLines++;
+	        }
 
-	        // Remap header items if valid
-	        $header_items = str_getcsv($header, ",", '"', "\\");
+	        if ((substr_count($header, '"') & 1) !== 0) {
+	            $this->logger->addWarning("==> Malformed CSV header: unclosed quote or header exceeds multiline bounds.");
+	            fclose($fileHandle);
+	            fclose($tempFileHandle);
+	            @unlink($tempFilePath);
+	            array_push($data['message'], "delimiters_check");
+	            return $data;
+	        }
+
+	        // Store and log original header (strip both CR and LF)
+	        $header = rtrim($header, "\r\n");
+	        $data['details']["header"]["original"] = $header;
+
+	        // Remap header items if valid (RFC 4180 empty escape matching pandas escapechar=None)
+	        $header_items = str_getcsv($header, ",", '"', "");
 	        if (is_array($header_items) && count($header_items) > 2) {
-	            $this->logger->addInfo("==> Header is valid with at least 3 columns.");
+	            $data['columns_total'] = count($header_items);
+	            $this->logger->addDebug("==> Header is valid with " . count($header_items) . " columns.");
 
 	            $remapped = array_map(function ($index) {
 	                return "column" . $index;
 	            }, array_keys($header_items));
 
 				foreach ($header_items as $itemKey => $itemValue) {
-					$itemValueHash = md5($itemKey . $itemValue);
+					$itemValueHash = md5($itemKey . "\0" . $itemValue);
 					if (!isset($data['details']["header"]["formatted"][$itemValueHash])) {
 						$data['details']["header"]["formatted"][$itemValueHash] = array("original" => $itemValue, "position" => $itemKey, "remapped" => $remapped[$itemKey]);
 					}
@@ -426,13 +463,31 @@ class Helpers {
 
 	            $headerReplacedCSV = "\"" . implode('","', $remapped) . "\"\n";
 	            fwrite($tempFileHandle, $headerReplacedCSV); // Write new header to temporary file
-	            $this->logger->addInfo("==> New header written to temporary file.");
 
-	            // Copy remaining lines from the original file
-	            $this->logger->addInfo("==> Copying remaining lines to temporary file.");
-	            while (($line = fgets($fileHandle)) !== false) {
-	                fwrite($tempFileHandle, $line);
+	            // Copy remaining lines in 1MB chunks while counting exact data lines
+	            $dataLineCount = 0;
+	            $lastByte = '';
+	            while (!feof($fileHandle)) {
+	                $chunk = fread($fileHandle, 1048576);
+	                if ($chunk === false) {
+	                    break;
+	                }
+	                if ($chunk !== '') {
+	                    $dataLineCount += substr_count($chunk, "\n");
+	                    $lastByte = $chunk[strlen($chunk) - 1];
+	                    if (fwrite($tempFileHandle, $chunk) === false) {
+	                        $this->logger->addError("==> Error writing chunk to temporary file.");
+	                        fclose($fileHandle);
+	                        fclose($tempFileHandle);
+	                        @unlink($tempFilePath);
+	                        return false;
+	                    }
+	                }
 	            }
+	            $exactDataRows = ($dataLineCount === 0)
+	                ? 1
+	                : (($lastByte === "\n") ? $dataLineCount : ($dataLineCount + 1));
+	            $data['rows_total'] = $exactDataRows;
 
 	            fclose($fileHandle);
 	            fclose($tempFileHandle);
@@ -440,53 +495,226 @@ class Helpers {
 	            // Replace the original file with the temporary file
 	            if (!rename($tempFilePath, $filePath)) {
 	                $this->logger->addError("==> Error replacing the original file with the updated file.");
+	                @unlink($tempFilePath);
 	                return false;
 	            }
-	            $this->logger->addInfo("==> Header replacement completed successfully.");
 
-	            // Run Pandas command to get unique counts (pass path safely via environment variable)
-	            try {
-	                $this->logger->addInfo("==> Executing Pandas command for unique counts.");
-	                $escapedPath = escapeshellarg($filePath);
-	                $pyScript = escapeshellarg("import os, pandas as pd; df = pd.read_csv(os.environ['PANDORA_CSV_PATH'], low_memory=False); print(df.nunique().to_json())");
-	                $pandas_command = "eval \"\$(conda shell.bash hook)\" && PANDORA_CSV_PATH={$escapedPath} python -c {$pyScript}";
-
-	                $pandas_output = shell_exec($pandas_command);
-	                if ($pandas_output === null) {
-	                    $this->logger->addError("==> Error executing Pandas command. Command returned null.");
-	                } else {
-	                    $this->logger->addInfo("==> Pandas command executed. Output: " . $pandas_output);
-	                }
-
-	                $pandas_output = json_decode(trim($pandas_output), true);
-	            } catch (Exception $e) {
-	                $this->logger->addError("==> Error during Pandas command execution: " . $e->getMessage());
-	                return false;
-	            }
+	            // Compute per-column unique counts natively in streaming column bands (matching pandas nunique(dropna=True))
+	            $uniqueCounts = $this->computeCsvColumnUniqueCounts(
+	                $filePath,
+	                count($header_items),
+	                $exactDataRows
+	            );
 
 	            // Process unique counts and update header information
-	            $this->logger->addInfo("==> Processing unique counts for each column.");
 	            foreach ($data['details']["header"]["formatted"] as $itemKey => $itemValue) {
-	                if (is_array($pandas_output) && isset($pandas_output[$itemValue["remapped"]])) {
-	                    $itemValue["unique_count"] = $pandas_output[$itemValue["remapped"]];
-	                    $data['details']["header"]["formatted"][$itemKey] = $itemValue;
-	                } else {
-	                    $itemValue["unique_count"] = false;
-	                    $data['details']["header"]["formatted"][$itemKey] = $itemValue;
-	                }
+	                $pos = $itemValue["position"];
+	                $itemValue["unique_count"] = (is_array($uniqueCounts) && array_key_exists($pos, $uniqueCounts))
+	                    ? $uniqueCounts[$pos]
+	                    : false;
+	                $data['details']["header"]["formatted"][$itemKey] = $itemValue;
 	            }
-	            $this->logger->addInfo("==> Unique counts processed and updated.");
 
 	        } else {
 	            $this->logger->addWarning("==> Invalid header: less than 3 columns found.");
+	            fclose($fileHandle);
+	            fclose($tempFileHandle);
+	            @unlink($tempFilePath);
 	            array_push($data['message'], "delimiters_check");
 	        }
 	    } else {
-	        $this->logger->addWarning("==> Skipped header check for system files or non-CSV files.");
+	        $this->logger->addDebug("==> Skipped header check for system files or non-CSV files.");
 	    }
 
-	    $this->logger->addInfo("==> Completed validateCSVFileHeader process.");
+	    $this->logger->addDebug("==> Completed validateCSVFileHeader process.");
 	    return $data;
+	}
+
+	/**
+	 * Streaming column-banded unique value counter matching pandas.read_csv(..., low_memory=False).nunique(dropna=True).
+	 * Keeps memory usage bounded well within PHP-FPM 128M memory_limit on high-dimensional omics datasets.
+	 *
+	 * @param string $filePath
+	 * @param int    $numCols
+	 * @param int    $exactRows
+	 * @return array
+	 */
+	private function computeCsvColumnUniqueCounts(string $filePath, int $numCols, int $exactRows = 0): array {
+	    static $naTokens = [
+	        '' => true, '#N/A' => true, '#N/A N/A' => true, '#NA' => true,
+	        '-1.#IND' => true, '-1.#QNAN' => true, '-NaN' => true, '-nan' => true,
+	        '1.#IND' => true, '1.#QNAN' => true, '<NA>' => true, 'N/A' => true,
+	        'NA' => true, 'NULL' => true, 'NaN' => true, 'n/a' => true,
+	        'nan' => true, 'null' => true,
+	    ];
+	    static $boolTokens = [
+	        'true' => true, 'True' => true, 'TRUE' => true,
+	        'false' => true, 'False' => true, 'FALSE' => true,
+	    ];
+
+	    if ($exactRows <= 0) {
+	        $lineCount = 0;
+	        $fhCount = fopen($filePath, 'rb');
+	        if ($fhCount !== false) {
+	            while (!feof($fhCount)) {
+	                $chunk = fread($fhCount, 1048576);
+	                if ($chunk !== false && $chunk !== '') {
+	                    $lineCount += substr_count($chunk, "\n");
+	                }
+	            }
+	            fclose($fhCount);
+	        }
+	        $estRows = max(1, $lineCount);
+	    } else {
+	        $estRows = $exactRows;
+	    }
+
+	    // Band budget <= 280,000 active entries per band (< 40 MB peak in PHP-FPM 128M, < 2.0s on 5000x500)
+	    $bandBudget = 280000;
+	    $bandSize = max(1, min($numCols, (int)floor($bandBudget / max(1, min($estRows, $bandBudget)))));
+	    $counts = array_fill(0, $numCols, 0);
+	    $zeroPack = pack('d', 0.0);
+	    $posInfPack = pack('d', INF);
+	    $negInfPack = pack('d', -INF);
+
+	    for ($startCol = 0; $startCol < $numCols; $startCol += $bandSize) {
+	        $endCol = min($numCols, $startCol + $bandSize);
+	        $bandLen = $endCol - $startCol;
+	        $explodeLimit = $endCol + 1;
+	        $rawSets = array_fill(0, $bandLen, []);
+
+	        $fh = fopen($filePath, 'r');
+	        if ($fh === false) {
+	            return array_fill(0, $numCols, false);
+	        }
+	        // Skip header row (already validated/rewritten)
+	        $hdrLine = fgets($fh);
+	        while ($hdrLine !== false && (substr_count($hdrLine, '"') & 1) !== 0) {
+	            $next = fgets($fh);
+	            if ($next === false) {
+	                break;
+	            }
+	            $hdrLine .= $next;
+	        }
+
+	        while (($line = fgets($fh)) !== false) {
+	            if (strpos($line, '"') === false) {
+	                $trimmedLine = rtrim($line, "\r\n");
+	                if ($trimmedLine === '' || ($trimmedLine[0] <= ' ' && trim($trimmedLine) === '')) {
+	                    continue; // skip blank and whitespace-only lines (pandas skip_blank_lines=True)
+	                }
+	                $row = explode(',', $trimmedLine, $explodeLimit);
+	                $rowCount = count($row);
+	                $limit = ($endCol < $rowCount) ? $endCol : $rowCount;
+	                for ($c = $startCol, $b = 0; $c < $limit; $c++, $b++) {
+	                    $val = $row[$c];
+	                    if (!isset($naTokens[$val])) {
+	                        $rawSets[$b][$val] = true;
+	                    }
+	                }
+	            } else {
+	                while ((substr_count($line, '"') & 1) !== 0) {
+	                    $next = fgets($fh);
+	                    if ($next === false) {
+	                        break;
+	                    }
+	                    $line .= $next;
+	                }
+	                $trimmedLine = rtrim($line, "\r\n");
+	                if (trim($trimmedLine) === '') {
+	                    continue; // skip blank and whitespace-only lines (pandas skip_blank_lines=True)
+	                }
+	                $row = str_getcsv($trimmedLine, ',', '"', '');
+	                if (count($row) === 1 && $row[0] === null) {
+	                    continue;
+	                }
+	                $rowCount = count($row);
+	                $limit = ($endCol < $rowCount) ? $endCol : $rowCount;
+	                for ($c = $startCol, $b = 0; $c < $limit; $c++, $b++) {
+	                    $val = $row[$c];
+	                    if ($val !== null && !isset($naTokens[$val])) {
+	                        $rawSets[$b][$val] = true;
+	                    }
+	                }
+	            }
+	        }
+	        fclose($fh);
+
+	        for ($b = 0; $b < $bandLen; $b++) {
+	            $c = $startCol + $b;
+	            $set = $rawSets[$b];
+	            $rawSets[$b] = null;
+	            if (empty($set)) {
+	                $counts[$c] = 0;
+	                continue;
+	            }
+	            $isAllNum = true;
+	            $isAllInt = true;
+	            $intNorm = [];
+	            $floatNorm = [];
+	            foreach ($set as $k => $_) {
+	                if (is_numeric($k)) {
+	                    if ($isAllInt) {
+	                        if (is_int($k)) {
+	                            $intNorm[$k] = true;
+	                            continue;
+	                        }
+	                        $tk = trim((string)$k);
+	                        if (strpos($tk, '.') === false && stripos($tk, 'e') === false && ($iv = filter_var($tk, FILTER_VALIDATE_INT)) !== false) {
+	                            $intNorm[$iv] = true;
+	                            continue;
+	                        }
+	                        $isAllInt = false;
+	                        foreach ($intNorm as $ik => $_i) {
+	                            $floatNorm[($ik === 0) ? $zeroPack : pack('d', (float)$ik)] = true;
+	                        }
+	                        $intNorm = null;
+	                    }
+	                    $f = (float)$k;
+	                    $floatNorm[($f == 0.0) ? $zeroPack : pack('d', $f)] = true;
+	                } elseif (preg_match('/^\s*([+-]?)(?:inf|infinity)\s*$/i', (string)$k, $infMatch)) {
+	                    if ($isAllInt) {
+	                        $isAllInt = false;
+	                        foreach ($intNorm as $ik => $_i) {
+	                            $floatNorm[($ik === 0) ? $zeroPack : pack('d', (float)$ik)] = true;
+	                        }
+	                        $intNorm = null;
+	                    }
+	                    $floatNorm[($infMatch[1] === '-') ? $negInfPack : $posInfPack] = true;
+	                } else {
+	                    $isAllNum = false;
+	                    $intNorm = null;
+	                    $floatNorm = null;
+	                    break;
+	                }
+	            }
+	            if ($isAllNum) {
+	                $counts[$c] = $isAllInt ? count($intNorm) : count($floatNorm);
+	            } else {
+	                $isAllBool = true;
+	                foreach ($set as $k => $_) {
+	                    if (!isset($boolTokens[$k])) {
+	                        $isAllBool = false;
+	                        break;
+	                    }
+	                }
+	                if ($isAllBool) {
+	                    $boolNorm = [];
+	                    foreach ($set as $k => $_) {
+	                        $boolNorm[strtolower((string)$k)] = true;
+	                    }
+	                    $counts[$c] = count($boolNorm);
+	                    unset($boolNorm);
+	                } else {
+	                    $counts[$c] = count($set);
+	                }
+	            }
+	            unset($set, $intNorm, $floatNorm);
+	        }
+	        unset($rawSets);
+	    }
+
+	    return $counts;
 	}
 
 
@@ -845,5 +1073,254 @@ class Helpers {
 		fclose($i_handle);
 		fclose($o_handle);
 		return $cnt;
+	}
+
+	/**
+	 * Mode-anchored normalized binomial PMF table for n <= 20000 (exact without underflow).
+	 */
+	private function binomPmfTable(int $n, float $p): array {
+		if ($n <= 0) {
+			return [0 => 1.0];
+		}
+		if ($p <= 0.0) {
+			return [0 => 1.0];
+		}
+		if ($p >= 1.0) {
+			return [$n => 1.0];
+		}
+
+		$mode = max(0, min($n, (int) floor(($n + 1) * $p)));
+		$pmf = [$mode => 1.0];
+		$ratioUp = $p / (1.0 - $p);
+		$ratioDown = (1.0 - $p) / $p;
+
+		$val = 1.0;
+		for ($k = $mode; $k < $n; $k++) {
+			$val *= (($n - $k) / ($k + 1)) * $ratioUp;
+			if ($val < 1e-300) {
+				break;
+			}
+			$pmf[$k + 1] = $val;
+		}
+
+		$val = 1.0;
+		for ($k = $mode; $k > 0; $k--) {
+			$val *= ($k / ($n - $k + 1)) * $ratioDown;
+			if ($val < 1e-300) {
+				break;
+			}
+			$pmf[$k - 1] = $val;
+		}
+
+		ksort($pmf, SORT_NUMERIC);
+		$sum = array_sum($pmf);
+		if ($sum > 0.0) {
+			foreach ($pmf as $k => $v) {
+				$pmf[$k] = $v / $sum;
+			}
+		}
+		return $pmf;
+	}
+
+	/**
+	 * Lanczos approximation for ln(Gamma(z)) (lgamma is absent in PHP 8.2).
+	 */
+	private function logGamma(float $z): float {
+		static $cof = [
+			676.5203681218851,
+			-1259.1392167224028,
+			771.32342877765313,
+			-176.61502916214059,
+			12.507343278686905,
+			-0.13857109526572012,
+			9.9843695780195716e-6,
+			1.5056327351493116e-7,
+		];
+		if ($z < 0.5) {
+			return log(M_PI / sin(M_PI * $z)) - $this->logGamma(1.0 - $z);
+		}
+		$z -= 1.0;
+		$x = 0.99999999999980993;
+		foreach ($cof as $i => $c) {
+			$x += $c / ($z + $i + 1.0);
+		}
+		$t = $z + 7.5;
+		return 0.5 * log(2.0 * M_PI) + ($z + 0.5) * log($t) - $t + log($x);
+	}
+
+	/**
+	 * Continued fraction for regularized incomplete beta I_x(a, b) via modified Lentz method.
+	 */
+	private function betaCf(float $x, float $a, float $b): float {
+		$maxIter = 200;
+		$eps = 3.0e-14;
+		$fpmin = 1.0e-300;
+
+		$qab = $a + $b;
+		$qap = $a + 1.0;
+		$qam = $a - 1.0;
+		$c = 1.0;
+		$d = 1.0 - $qab * $x / $qap;
+		if (abs($d) < $fpmin) {
+			$d = $fpmin;
+		}
+		$d = 1.0 / $d;
+		$h = $d;
+
+		for ($m = 1; $m <= $maxIter; $m++) {
+			$m2 = 2 * $m;
+			$aa = ($m * ($b - $m) * $x) / (($qam + $m2) * ($a + $m2));
+			$d = 1.0 + $aa * $d;
+			if (abs($d) < $fpmin) {
+				$d = $fpmin;
+			}
+			$c = 1.0 + $aa / $c;
+			if (abs($c) < $fpmin) {
+				$c = $fpmin;
+			}
+			$d = 1.0 / $d;
+			$h *= $d * $c;
+
+			$aa = -(($a + $m) * ($qab + $m) * $x) / (($a + $m2) * ($qap + $m2));
+			$d = 1.0 + $aa * $d;
+			if (abs($d) < $fpmin) {
+				$d = $fpmin;
+			}
+			$c = 1.0 + $aa / $c;
+			if (abs($c) < $fpmin) {
+				$c = $fpmin;
+			}
+			$d = 1.0 / $d;
+			$del = $d * $c;
+			$h *= $del;
+			if (abs($del - 1.0) <= $eps) {
+				break;
+			}
+		}
+		return $h;
+	}
+
+	/**
+	 * Regularized incomplete beta function I_x(a, b).
+	 */
+	private function betaInc(float $x, float $a, float $b): float {
+		if ($x <= 0.0) {
+			return 0.0;
+		}
+		if ($x >= 1.0) {
+			return 1.0;
+		}
+		$bt = exp(
+			$this->logGamma($a + $b) - $this->logGamma($a) - $this->logGamma($b)
+			+ $a * log($x) + $b * log(1.0 - $x)
+		);
+		if ($x < ($a + 1.0) / ($a + $b + 2.0)) {
+			return $bt * $this->betaCf($x, $a, $b) / $a;
+		}
+		return 1.0 - ($bt * $this->betaCf(1.0 - $x, $b, $a) / $b);
+	}
+
+	/**
+	 * Exact binomial quantile matching R stats::qbinom(prob, size = n, prob = p).
+	 */
+	public function binomQbinom(float $prob, int $n, float $p): int {
+		if ($n <= 0 || $prob <= 0.0 || $p <= 0.0) {
+			return 0;
+		}
+		if ($prob >= 1.0 || $p >= 1.0) {
+			return $n;
+		}
+
+		$target = $prob - 1.0e-12;
+		if ($n <= 20000) {
+			$pmf = $this->binomPmfTable($n, $p);
+			$cdf = 0.0;
+			foreach ($pmf as $k => $mass) {
+				$cdf += $mass;
+				if ($cdf >= $target) {
+					return (int) $k;
+				}
+			}
+			return $n;
+		}
+
+		$lo = 0;
+		$hi = $n;
+		while ($lo < $hi) {
+			$mid = intdiv($lo + $hi, 2);
+			$cdf = ($mid >= $n) ? 1.0 : (1.0 - $this->betaInc($p, (float) ($mid + 1), (float) ($n - $mid)));
+			if ($cdf >= $target) {
+				$hi = $mid;
+			} else {
+				$lo = $mid + 1;
+			}
+		}
+		return $lo;
+	}
+
+	/**
+	 * Exact one-sided binomial test P(X >= k) matching R stats::binom.test(k, n, p, "greater")$p.value.
+	 */
+	public function binomTestGreater(int $k, int $n, float $p): float {
+		if ($n <= 0 || $k <= 0) {
+			return 1.0;
+		}
+		if ($k > $n) {
+			return 0.0;
+		}
+		if ($p <= 0.0) {
+			return 0.0;
+		}
+		if ($p >= 1.0) {
+			return 1.0;
+		}
+
+		if ($n <= 20000) {
+			$pmf = $this->binomPmfTable($n, $p);
+			$pval = 0.0;
+			foreach ($pmf as $i => $mass) {
+				if ($i >= $k) {
+					$pval += $mass;
+				}
+			}
+			return min(1.0, max(0.0, $pval));
+		}
+
+		$pval = $this->betaInc($p, (float) $k, (float) ($n - $k + 1));
+		return min(1.0, max(0.0, $pval));
+	}
+
+	/**
+	 * Compute Combrisson & Jerbi (2015) small-sample statistical chance thresholds for a classification resample.
+	 */
+	public function computeResampleChanceStats(int $nTest, int $nTrain, int $numClasses, float $majorityClassNIR): ?array {
+		if ($nTest < 1 || $numClasses < 2) {
+			return null;
+		}
+		$theoretical = 1.0 / $numClasses;
+		$nir = max(0.0, min(1.0, $majorityClassNIR));
+		if ($nir <= 0.0) {
+			$nir = $theoretical;
+		}
+
+		return [
+			'nTest' => $nTest,
+			'nTrain' => $nTrain,
+			'numClasses' => $numClasses,
+			'theoreticalChance' => round($theoretical, 6),
+			'majorityClassNIR' => round($nir, 6),
+			'thresholds' => [
+				'theoretical' => [
+					'alpha05' => round($this->binomQbinom(0.95, $nTest, $theoretical) / $nTest, 6),
+					'alpha01' => round($this->binomQbinom(0.99, $nTest, $theoretical) / $nTest, 6),
+					'alpha001' => round($this->binomQbinom(0.999, $nTest, $theoretical) / $nTest, 6),
+				],
+				'nir' => [
+					'alpha05' => round($this->binomQbinom(0.95, $nTest, $nir) / $nTest, 6),
+					'alpha01' => round($this->binomQbinom(0.99, $nTest, $nir) / $nTest, 6),
+					'alpha001' => round($this->binomQbinom(0.999, $nTest, $nir) / $nTest, 6),
+				],
+			],
+		];
 	}
 }

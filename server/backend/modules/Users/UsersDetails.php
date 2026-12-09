@@ -27,7 +27,7 @@ class UsersDetails {
 		$this->logger = $logger;
 		$this->Helpers = $Helpers;
 
-		$this->logger->addInfo("==> INFO: PANDORA\Users\UsersDetails constructed");
+		$this->logger->addDebug("==> INFO: PANDORA\Users\UsersDetails constructed");
 	}
 
 	/**

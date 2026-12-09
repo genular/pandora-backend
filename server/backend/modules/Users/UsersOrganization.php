@@ -28,7 +28,7 @@ class UsersOrganization {
 		$this->logger = $logger;
 		$this->Organization = $Organization;
 
-		$this->logger->addInfo("==> INFO: PANDORA\Users\UsersOrganization constructed");
+		$this->logger->addDebug("==> INFO: PANDORA\Users\UsersOrganization constructed");
 	}
 
 	/**

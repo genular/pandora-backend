@@ -84,6 +84,7 @@ $app->get('/backend/system/filesystem/create/{submitData:.*}', function (Request
  * @return Response JSON response indicating the success of the upload and details of the uploaded file.
  */
 $app->post('/backend/system/filesystem/upload', function (Request $request, Response $response, array $args) {
+	$uploadStart = microtime(true);
 	$success = false;
 	$message = array();
 
@@ -92,6 +93,8 @@ $app->post('/backend/system/filesystem/upload', function (Request $request, Resp
 	$ResumableUpload = $this->get('PANDORA\System\ResumableUpload');
 
 	$Helpers = $this->get('PANDORA\Helpers\Helpers');
+	/** @var \PANDORA\System\UserActivityLogger $UserActivityLogger */
+	$UserActivityLogger = $this->get('PANDORA\System\UserActivityLogger');
 
 	$user_details = $request->getAttribute('user');
 	$user_id = $user_details['user_id'];
@@ -107,18 +110,18 @@ $app->post('/backend/system/filesystem/upload', function (Request $request, Resp
 		$uploadPath = $uploadPath[0];
 	}
 
-	$this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' uploadPath " . $uploadPath);
+	$this->get('Monolog\Logger')->debug("PANDORA '/backend/system/filesystem/upload' uploadPath " . $uploadPath);
 
 	if (!empty($_FILES)) {
 		foreach ($_FILES as $file) {
 			if ($file['error'] !== 0) {
 				$message[] = 'file_error_' . $file['error'];
-				$this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' file_error " . json_encode($file));
+				$this->get('Monolog\Logger')->warning("PANDORA '/backend/system/filesystem/upload' file_error " . $file['error']);
 				continue;
 			}
 			if (!$file['tmp_name']) {
 				$message[] = 'file_error_tmp';
-				$this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' file_error_tmp " . json_encode($file));
+				$this->get('Monolog\Logger')->warning("PANDORA '/backend/system/filesystem/upload' file_error_tmp");
 				continue;
 			}
 			$uploaded_path = $file['tmp_name'];
@@ -145,68 +148,71 @@ $app->post('/backend/system/filesystem/upload', function (Request $request, Resp
 
     if ($success === true) {
         // Step 1: Validate File Header and Rename Columns
-        $this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' Starting validation and renaming process for uploaded file.");
         $details = $Helpers->validateCSVFileHeader($uploaded_path);
         
-        if (count($details["message"]) === 0) {
-            $this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' File header validated successfully. Details: " . json_encode($details));
+        if (is_array($details) && count($details["message"]) === 0) {
+            $rowsCount = isset($details['rows_total']) ? (int) $details['rows_total'] : null;
+            $colsCount = isset($details['columns_total']) ? (int) $details['columns_total'] : null;
+            $this->get('Monolog\Logger')->info(sprintf(
+                "Validated uploaded CSV '%s' (%s rows x %s cols)",
+                $details['basename'] ?? 'file',
+                $rowsCount ?? '?',
+                $colsCount ?? '?'
+            ));
 
             // Step 2: Rename the file to hash-based standard
             $renamed_path = $Helpers->renamePathToHash($details);
-            $this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' File renamed to: " . $renamed_path);
 
             // Step 3: Compress the file if it is a CSV
             if ($details['extension'] === ".csv") {
-                $this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' File is a CSV. Starting compression.");
                 $gzipped_path = $Helpers->compressPath($renamed_path);
-                $this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' Compression completed. Compressed file path: " . $gzipped_path);
             } else {
                 $gzipped_path = $renamed_path;
-                $this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' File is not a CSV. Skipping compression.");
             }
 
             // Step 4: Upload compressed file to the storage
-            $this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' Starting upload to remote storage. File path: " . $gzipped_path);
             try {
                 $remote_path = $FileSystem->uploadFile($user_id, $gzipped_path, $uploadPath);
-                $this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' File uploaded successfully to storage. Remote path: " . $remote_path);
             } catch (Exception $e) {
                 $this->get('Monolog\Logger')->error("PANDORA '/backend/system/filesystem/upload' Error during file upload: " . $e->getMessage());
-                $success = false;
-                $message = "Error during file upload.";
-                return;
+                if (isset($uploaded_path) && file_exists($uploaded_path)) {
+                    @unlink($uploaded_path);
+                }
+                if (isset($renamed_path) && file_exists($renamed_path)) {
+                    @unlink($renamed_path);
+                }
+                if (isset($gzipped_path) && file_exists($gzipped_path)) {
+                    @unlink($gzipped_path);
+                }
+                $UserActivityLogger->log(
+                    (int) $user_id,
+                    'api-backend',
+                    'ERROR',
+                    'Dataset storage upload failed: ' . $e->getMessage(),
+                    isset($filename) ? (string) $filename : 'Dataset Upload',
+                    (int) round((microtime(true) - $uploadStart) * 1000),
+                    'workspace.upload.error'
+                );
+                return $response->withJson(["success" => false, "message" => "Error during file upload."]);
             }
 
             // Step 5: Insert file reference to the database
-            $this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' Inserting file reference into the database. Remote path: " . $remote_path);
             $file_id = $UsersFiles->insertFileToDatabase($user_id, $details, $remote_path);
-            sleep(5);
-
-            if($file_id){
-                $this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' File reference inserted into database. File ID: " . $file_id);
-            }
 
             // Step 6: Cleanup - Delete local files
-            sleep(5); // Delay to ensure any pending processes are completed
-            $this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' Starting cleanup of local files.");
-
             if (file_exists($uploaded_path)) {
                 @unlink($uploaded_path);
-                $this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' Deleted original uploaded file: " . $uploaded_path);
             }
             if (file_exists($renamed_path)) {
                 @unlink($renamed_path);
-                $this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' Deleted renamed file: " . $renamed_path);
             }
             if (file_exists($gzipped_path)) {
                 @unlink($gzipped_path);
-                $this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' Deleted compressed file: " . $gzipped_path);
             }
 
             $file_details = false;
             if($file_id){
                 // Step 7: Fetch file details
-                $this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' Fetching file details from the database for response.");
                 $file_details = $UsersFiles->getFileDetails($file_id, ["id", "size", "display_filename", "extension", "mime_type", "item_type"], true);
             }
 
@@ -220,7 +226,23 @@ $app->post('/backend/system/filesystem/upload', function (Request $request, Resp
                     "mime_type" => $file_details["mime_type"],
                     "item_type" => $file_details["item_type"],
                 );
-                $this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/upload' File details retrieved successfully: " . json_encode($message));
+                $dispName = $file_details["display_filename"] . $file_details["extension"];
+                $sizeBytes = isset($details['filesize']) ? (int) $details['filesize'] : (int) $file_details["size"];
+                $sizeTxt = $sizeBytes >= 1048576
+                    ? sprintf('%.2f MB', $sizeBytes / 1048576.0)
+                    : sprintf('%.1f KB', max(0.1, $sizeBytes / 1024.0));
+                $dimTxt = ($rowsCount !== null && $colsCount !== null)
+                    ? sprintf('%d samples x %d columns, ', $rowsCount, $colsCount)
+                    : '';
+                $UserActivityLogger->log(
+                    (int) $user_id,
+                    'api-backend',
+                    'SUCCESS',
+                    sprintf('Uploaded & profiled dataset "%s" (#%d) — %s%s', $dispName, (int) $file_details["id"], $dimTxt, $sizeTxt),
+                    $dispName,
+                    (int) round((microtime(true) - $uploadStart) * 1000),
+                    'workspace.upload.done'
+                );
             } else {
                 $this->get('Monolog\Logger')->error("PANDORA '/backend/system/filesystem/upload' Failed to retrieve file details for file ID: " . $file_id);
                 $success = false;
@@ -228,8 +250,20 @@ $app->post('/backend/system/filesystem/upload', function (Request $request, Resp
             }
         } else {
             $success = false;
-            $message = $details["message"];
-            $this->get('Monolog\Logger')->error("PANDORA '/backend/system/filesystem/upload' File header validation failed. Details: " . json_encode($details["message"]));
+            $message = is_array($details) ? $details["message"] : ["file_processing_error"];
+            if (isset($uploaded_path) && is_string($uploaded_path) && file_exists($uploaded_path)) {
+                @unlink($uploaded_path);
+            }
+            $this->get('Monolog\Logger')->warning("PANDORA '/backend/system/filesystem/upload' File header validation failed. Details: " . json_encode($message));
+            $UserActivityLogger->log(
+                (int) $user_id,
+                'api-backend',
+                'WARN',
+                'Rejected uploaded file — CSV header validation failed (' . implode(', ', (array) $message) . '; ensure comma-delimited CSV with >= 3 columns)',
+                isset($filename) ? (string) $filename : 'Dataset Upload',
+                (int) round((microtime(true) - $uploadStart) * 1000),
+                'workspace.upload.rejected'
+            );
         }
     }
 
@@ -292,6 +326,17 @@ $app->get('/backend/system/filesystem/directory-create/{submitData:.*}', functio
 
     // Attempt to insert the directory reference into the database
     $message = $UsersFiles->insertFileToDatabase($user_id, $details, $remote_path);
+    if ($message && $subDirectory) {
+        $this->get('PANDORA\System\UserActivityLogger')->log(
+            (int) $user_id,
+            'api-backend',
+            'INFO',
+            'Created workspace folder "' . $subDirectory . '"',
+            'Files',
+            null,
+            'workspace.folder.created'
+        );
+    }
 
     // Return the operation result
     return $response->withJson(["success" => $success, "message" => $message]);
@@ -329,6 +374,14 @@ $app->get('/backend/system/filesystem/preview-file/{submitData:.*}', function (R
     if (!$fileId) {
         // Respond with an error if file ID is missing
         return $response->withJson(['success' => false, 'message' => 'File ID is missing.'], 400);
+    }
+
+    $user_details = $request->getAttribute('user');
+    $callerUid = is_array($user_details) ? (int) ($user_details['user_id'] ?? 0) : 0;
+    /** @var \PANDORA\System\AdminService $AdminService */
+    $AdminService = $this->get('PANDORA\System\AdminService');
+    if (!$AdminService->isGlobalAdmin($callerUid) && !$UsersFiles->isOwner($callerUid, (int) $fileId)) {
+        return $response->withJson(['success' => false, 'message' => 'Access denied for requested file.'], 403);
     }
 
     // Retrieve file details using the provided file ID
@@ -432,16 +485,21 @@ $app->get('/backend/system/filesystem/local-upload/{local_file_path:.*}/{new_fil
 	$new_file_name = $request->getAttribute('new_file_name');
 	$new_file_name = base64_decode($new_file_name);
 
-	// Use PHP's temporary directory as the destination
+	// Use PHP's temporary directory as the destination and validate source resides under /tmp
 	$destination_directory = sys_get_temp_dir();
-	// Full path to the new file in the temporary directory
-	$new_full_path = $destination_directory . DIRECTORY_SEPARATOR . basename($local_file_path);
+	$resolved_tmp = realpath($destination_directory);
+	$resolved_local = is_string($local_file_path) && $local_file_path !== '' ? realpath($local_file_path) : false;
 
-	if(file_exists($local_file_path)){
-		if (copy($local_file_path, $new_full_path)) {
+	if ($resolved_local !== false && $resolved_tmp !== false && strpos($resolved_local, $resolved_tmp . DIRECTORY_SEPARATOR) === 0 && is_file($resolved_local)) {
+		$new_full_path = $destination_directory . DIRECTORY_SEPARATOR . uniqid('local_up_', true) . '_' . basename($resolved_local);
+		if (copy($resolved_local, $new_full_path)) {
 			$success = true;
 			// make a new copy of the file
 			$uploaded_path = $ResumableUpload->moveUploadedFile($new_full_path, $new_file_name);
+			if ($uploaded_path === false && file_exists($new_full_path)) {
+				@unlink($new_full_path);
+				$success = false;
+			}
 		}
 	}
 
@@ -451,7 +509,7 @@ $app->get('/backend/system/filesystem/local-upload/{local_file_path:.*}/{new_fil
 		$details = $Helpers->validateCSVFileHeader($uploaded_path);
 
 
-		if (count($details["message"]) === 0) {
+		if (is_array($details) && count($details["message"]) === 0) {
 			$renamed_path = $Helpers->renamePathToHash($details);
 			// Compress original file to GZ archive format
 			$gzipped_path = $Helpers->compressPath($renamed_path);
@@ -461,6 +519,9 @@ $app->get('/backend/system/filesystem/local-upload/{local_file_path:.*}/{new_fil
 			$file_id = $UsersFiles->insertFileToDatabase($user_id, $details, $remote_path);
 
 
+			if (isset($uploaded_path) && is_string($uploaded_path) && file_exists($uploaded_path)) {
+				@unlink($uploaded_path);
+			}
 			if (file_exists($renamed_path)) {
 				@unlink($renamed_path);
 			}
@@ -482,7 +543,10 @@ $app->get('/backend/system/filesystem/local-upload/{local_file_path:.*}/{new_fil
 			}
 		} else {
 			$success = false;
-			$message = $details["message"];
+			$message = is_array($details) ? $details["message"] : ["file_processing_error"];
+			if (isset($uploaded_path) && is_string($uploaded_path) && file_exists($uploaded_path)) {
+				@unlink($uploaded_path);
+			}
 		}
 	}
 	
@@ -491,9 +555,129 @@ $app->get('/backend/system/filesystem/local-upload/{local_file_path:.*}/{new_fil
     if ($token) {
         return $response->withHeader('Content-Type', 'text/html')->write('<script>window.close();</script>');
     }else{
-        $message["details"] = $details["details"];
+        $message["details"] = (isset($details) && is_array($details) && isset($details["details"])) ? $details["details"] : [];
         return $response->withJson(["success" => $success, "message" => $message]);
     }
+});
+
+/**
+ * Registers a local temp CSV file (by validated /tmp path or plots_cache objectHash) into user workspace.
+ */
+$app->post('/backend/system/filesystem/local-upload', function (Request $request, Response $response, array $args) {
+	$success = false;
+	$uploaded_path = false;
+	$message = array();
+	$details = null;
+
+	$Config = $this->get('Noodlehaus\Config');
+	$FileSystem = $this->get('PANDORA\System\FileSystem');
+	$UsersFiles = $this->get('PANDORA\Users\UsersFiles');
+	$ResumableUpload = $this->get('PANDORA\System\ResumableUpload');
+	$Helpers = $this->get('PANDORA\Helpers\Helpers');
+
+	$user_details = $request->getAttribute('user');
+	$user_id = $user_details['user_id'];
+
+	$body = $request->getParsedBody();
+	if (!is_array($body)) {
+		$raw_body = (string)$request->getBody();
+		$decoded = json_decode($raw_body, true);
+		$body = is_array($decoded) ? $decoded : array();
+	}
+
+	$local_file_path = isset($body['local_file_path']) ? trim((string)$body['local_file_path']) : '';
+	$object_hash = isset($body['objectHash']) ? trim((string)$body['objectHash']) : '';
+	$new_file_name = isset($body['new_file_name']) ? trim((string)$body['new_file_name']) : '';
+
+	if ($local_file_path === '' && $object_hash !== '') {
+		if (strpos($object_hash, '..') === false && preg_match('/^[A-Za-z0-9_.-]+$/', $object_hash)) {
+			$salt = (string)$Config->get('default.salt');
+			$local_file_path = sys_get_temp_dir() . DIRECTORY_SEPARATOR . $salt . DIRECTORY_SEPARATOR . 'plots_cache' . DIRECTORY_SEPARATOR . basename($object_hash) . '.csv';
+		}
+	}
+
+	$destination_directory = sys_get_temp_dir();
+	$resolved_tmp = realpath($destination_directory);
+	$resolved_local = $local_file_path !== '' ? realpath($local_file_path) : false;
+
+	if ($resolved_local !== false && $resolved_tmp !== false && strpos($resolved_local, $resolved_tmp . DIRECTORY_SEPARATOR) === 0 && is_file($resolved_local)) {
+		if ($new_file_name === '') {
+			$new_file_name = basename($resolved_local);
+		}
+		$new_full_path = $destination_directory . DIRECTORY_SEPARATOR . uniqid('local_up_', true) . '_' . basename($resolved_local);
+		if (copy($resolved_local, $new_full_path)) {
+			$uploaded_path = $ResumableUpload->moveUploadedFile($new_full_path, $new_file_name);
+			if ($uploaded_path !== false) {
+				$success = true;
+			} else {
+				$message = ["local_file_copy_failed"];
+				if (file_exists($new_full_path)) {
+					@unlink($new_full_path);
+				}
+			}
+		} else {
+			$message = ["local_file_copy_failed"];
+		}
+	} else {
+		$message = ["invalid_local_file_path"];
+	}
+
+	if ($success === true) {
+		$details = $Helpers->validateCSVFileHeader($uploaded_path);
+
+		if (is_array($details) && count($details["message"]) === 0) {
+			$renamed_path = $Helpers->renamePathToHash($details);
+			$gzipped_path = $Helpers->compressPath($renamed_path);
+			$remote_path = $FileSystem->uploadFile($user_id, $gzipped_path, "uploads");
+			$file_id = $UsersFiles->insertFileToDatabase($user_id, $details, $remote_path);
+
+			if (isset($uploaded_path) && is_string($uploaded_path) && file_exists($uploaded_path)) {
+				@unlink($uploaded_path);
+			}
+			if (file_exists($renamed_path)) {
+				@unlink($renamed_path);
+			}
+			if (file_exists($gzipped_path)) {
+				@unlink($gzipped_path);
+			}
+
+			$file_details = $UsersFiles->getFileDetails($file_id, ["id", "size", "display_filename", "extension", "mime_type", "item_type"], true);
+			if ($file_details !== false) {
+				$message = array(
+					"id" => $file_details["id"],
+					"size" => $file_details["size"],
+					"display_filename" => $file_details["display_filename"],
+					"extension" => $file_details["extension"],
+					"mime_type" => $file_details["mime_type"],
+					"item_type" => $file_details["item_type"],
+				);
+				$dispName = $file_details["display_filename"] . $file_details["extension"];
+				$dimTxt = (!empty($details['rows_total']) && !empty($details['columns_total']))
+					? sprintf(' (%d samples x %d columns)', (int) $details['rows_total'], (int) $details['columns_total'])
+					: '';
+				$this->get('PANDORA\System\UserActivityLogger')->log(
+					(int) $user_id,
+					'api-backend',
+					'SUCCESS',
+					sprintf('Saved derived cohort dataset "%s" (#%d)%s to workspace', $dispName, (int) $file_details["id"], $dimTxt),
+					$dispName,
+					null,
+					'workspace.cohort.saved'
+				);
+			}
+		} else {
+			$success = false;
+			$message = is_array($details) ? $details["message"] : ["file_processing_error"];
+			if (isset($uploaded_path) && is_string($uploaded_path) && file_exists($uploaded_path)) {
+				@unlink($uploaded_path);
+			}
+		}
+	}
+
+	if (is_array($message)) {
+		$message["details"] = (isset($details) && is_array($details) && isset($details["details"])) ? $details["details"] : [];
+	}
+	return $response->withJson(["success" => $success, "message" => $message]);
 });
 
 /**
@@ -622,7 +806,7 @@ $app->get('/backend/system/filesystem/delete/{submitData:.*}', function (Request
 
 			$file_details = $UsersFiles->getFileDetails($fileID, ["uid", "file_path"], false);
 
-			if ($file_details !== false && $user_id == $file_details["uid"]) {
+			if (is_array($file_details) && isset($file_details["uid"]) && $user_id == $file_details["uid"]) {
 
 				if($fileType === 1){
 					$message = $FileSystem->deleteFileByID($fileID, $file_details["file_path"]);	
@@ -657,6 +841,17 @@ $app->get('/backend/system/filesystem/delete/{submitData:.*}', function (Request
 			} else {
 				$success = false;
 			}
+		}
+		if ($success && count($submitData['selectedFiles']) > 0) {
+			$this->get('PANDORA\System\UserActivityLogger')->log(
+				(int) $user_id,
+				'api-backend',
+				'INFO',
+				sprintf('Deleted %d workspace item(s)', count($submitData['selectedFiles'])),
+				'Files',
+				null,
+				'workspace.files.deleted'
+			);
 		}
 	}
 
@@ -855,6 +1050,15 @@ $app->get('/backend/system/filesystem/download/{submitData:.*}', function (Reque
         if (count($downloadLinks) > 0) {
             $message = $downloadLinks;
             $success = true;
+            $this->get('PANDORA\System\UserActivityLogger')->log(
+                (int) $user_id,
+                'api-backend',
+                'INFO',
+                sprintf('Prepared %d archive file(s) for %s download', count($downloadLinks), (string) $downloadType),
+                ucfirst((string) $downloadType) . ' #' . (is_array($recordID) ? implode(',', $recordID) : $recordID),
+                null,
+                'workspace.download.prepared'
+            );
         } else {
             $success = false;
             $message = "No files found for download!";

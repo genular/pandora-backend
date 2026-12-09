@@ -5,9 +5,15 @@
 #' @examples
 #' caretModelSpec("rf", tuneLength=5, preProcess="ica")
 caretModelSpec <- function(methodInclude="rf", ...){
-    if(methodInclude == "catboost.caret"){
-        ## Return a R function instead string in method
-        methodInclude = base::get(methodInclude)
+    if (identical(methodInclude, "catboost.caret")) {
+        ## Return R list/model definition via namespace lookup without requiring attached search path
+        if (requireNamespace("catboost", quietly = TRUE)) {
+            methodInclude <- utils::getFromNamespace("catboost.caret", "catboost")
+        } else if (exists("catboost.caret", mode = "list")) {
+            methodInclude <- base::get("catboost.caret")
+        } else {
+            stop("catboost package is not installed")
+        }
     }
     out <- c(list(method=methodInclude), list(...))
     return(out)
@@ -138,6 +144,262 @@ extractCaretTarget.formula <- function(form, data, ...){
     return(y)
 }
 
+#' @title Pure-R SMOTE sampler using RANN::nn2 with n < 5 upsampling fallback
+#' @keywords internal
+pandoraSmoteSampling <- function(k_neighbors = 5L) {
+    list(
+        name = "pandora_smote",
+        first = FALSE,
+        func = function(x, y) {
+            was_mat <- is.matrix(x)
+            x_df <- as.data.frame(x, stringsAsFactors = FALSE, check.names = FALSE)
+            y_fac <- factor(y)
+            cls_tbl <- table(y_fac)
+            if (length(cls_tbl) < 2L || max(cls_tbl) == min(cls_tbl)) {
+                return(list(x = x, y = y))
+            }
+
+            max_n <- max(cls_tbl)
+            num_cols <- names(x_df)[vapply(x_df, is.numeric, logical(1))]
+            synth_x_list <- list()
+            synth_y_list <- character(0)
+
+            for (cl in names(cls_tbl)) {
+                idx_cl <- which(as.character(y_fac) == cl)
+                n_cur <- length(idx_cl)
+                if (n_cur == 0L || n_cur >= max_n) next
+                n_needed <- max_n - n_cur
+
+                if (n_cur < 5L || length(num_cols) == 0L) {
+                    up_idx <- idx_cl[sample.int(n_cur, size = n_needed, replace = TRUE)]
+                    synth_x_list[[length(synth_x_list) + 1L]] <- x_df[up_idx, , drop = FALSE]
+                    synth_y_list <- c(synth_y_list, rep(cl, n_needed))
+                    next
+                }
+
+                X_min <- as.matrix(x_df[idx_cl, num_cols, drop = FALSE])
+                storage.mode(X_min) <- "double"
+
+                # Scratch matrix for kNN search only (original X_min NAs preserved for interpolation)
+                X_knn <- X_min
+                for (j in seq_len(ncol(X_knn))) {
+                    col_v <- X_knn[, j]
+                    fin <- is.finite(col_v)
+                    if (!all(fin)) {
+                        med_j <- if (any(fin)) stats::median(col_v[fin]) else 0.0
+                        X_knn[!fin, j] <- med_j
+                    }
+                }
+                col_sd <- apply(X_knn, 2L, stats::sd)
+                X_scaled <- X_knn
+                nz_sd <- which(is.finite(col_sd) & col_sd > 0)
+                if (length(nz_sd) > 0L) {
+                    X_scaled[, nz_sd] <- scale(X_knn[, nz_sd, drop = FALSE])
+                }
+
+                k_eff <- min(as.integer(k_neighbors) + 1L, n_cur)
+                nn_res <- tryCatch(
+                    RANN::nn2(data = X_scaled, query = X_scaled, k = k_eff),
+                    error = function(e) NULL
+                )
+                if (is.null(nn_res) || is.null(nn_res$nn.idx)) {
+                    up_idx <- idx_cl[sample.int(n_cur, size = n_needed, replace = TRUE)]
+                    synth_x_list[[length(synth_x_list) + 1L]] <- x_df[up_idx, , drop = FALSE]
+                    synth_y_list <- c(synth_y_list, rep(cl, n_needed))
+                    next
+                }
+
+                nn_idx <- nn_res$nn.idx
+                base_picks <- sample.int(n_cur, size = n_needed, replace = TRUE)
+                synth_mat <- matrix(NA_real_, nrow = n_needed, ncol = ncol(X_min))
+                colnames(synth_mat) <- num_cols
+
+                for (s_i in seq_len(n_needed)) {
+                    b <- base_picks[s_i]
+                    cand_nns <- nn_idx[b, ]
+                    cand_nns <- cand_nns[cand_nns != b]
+                    if (length(cand_nns) == 0L) cand_nns <- nn_idx[b, ]
+                    nb <- cand_nns[sample.int(length(cand_nns), 1L)]
+                    lam <- stats::runif(1L)
+                    v1 <- X_min[b, ]
+                    v2 <- X_min[nb, ]
+                    both_fin <- is.finite(v1) & is.finite(v2)
+                    only1 <- is.finite(v1) & !is.finite(v2)
+                    only2 <- !is.finite(v1) & is.finite(v2)
+                    row_v <- rep(NA_real_, length(v1))
+                    row_v[both_fin] <- v1[both_fin] + lam * (v2[both_fin] - v1[both_fin])
+                    row_v[only1] <- v1[only1]
+                    row_v[only2] <- v2[only2]
+                    synth_mat[s_i, ] <- row_v
+                }
+
+                synth_df <- x_df[idx_cl[base_picks], , drop = FALSE]
+                for (j in seq_along(num_cols)) {
+                    synth_df[[num_cols[j]]] <- as.numeric(synth_mat[, j])
+                }
+                synth_x_list[[length(synth_x_list) + 1L]] <- synth_df
+                synth_y_list <- c(synth_y_list, rep(cl, n_needed))
+            }
+
+            if (length(synth_x_list) == 0L) {
+                return(list(x = x, y = y))
+            }
+
+            out_df <- do.call(base::rbind, c(list(x_df), synth_x_list))
+            rownames(out_df) <- NULL
+            out_y <- factor(c(as.character(y_fac), synth_y_list), levels = levels(y_fac))
+
+            if (was_mat) {
+                out_mat <- as.matrix(out_df)
+                storage.mode(out_mat) <- "double"
+                return(list(x = out_mat, y = out_y))
+            }
+            list(x = out_df, y = out_y)
+        }
+    )
+}
+
+#' @title Deterministic outcome-stratified donor/group-blocked CV folds
+#' @keywords internal
+pandoraGroupFolds <- function(group, y = NULL, k = 10L, repeats = 1L) {
+    g_chr <- as.character(group)
+    na_g <- is.na(g_chr) | !nzchar(trimws(g_chr))
+    if (any(na_g)) {
+        g_chr[na_g] <- paste0("__ungrouped_", seq_len(sum(na_g)))
+    }
+    u_groups <- unique(g_chr)
+    m <- length(u_groups)
+    if (m < 2L) {
+        stop("Donor/group-blocked CV requires at least 2 unique groups in groupVec.")
+    }
+    k_eff <- max(2L, min(as.integer(k), m))
+    reps <- max(1L, as.integer(repeats))
+
+    if (!is.null(y) && length(y) == length(g_chr)) {
+        if (is.numeric(y)) {
+            g_means <- vapply(u_groups, function(g) {
+                vals <- y[g_chr == g]
+                vals <- vals[is.finite(vals)]
+                if (length(vals) > 0L) mean(vals) else 0.0
+            }, numeric(1))
+            n_u <- length(unique(g_means))
+            if (n_u >= 2L) {
+                g_strata <- as.character(cut(g_means, breaks = min(5L, n_u), include.lowest = TRUE, labels = FALSE))
+            } else {
+                g_strata <- rep("1", m)
+            }
+        } else {
+            y_chr <- as.character(y)
+            g_strata <- vapply(u_groups, function(g) {
+                vals <- y_chr[g_chr == g]
+                vals <- vals[!is.na(vals)]
+                if (length(vals) == 0L) return("__NA")
+                tbl <- table(vals)
+                names(tbl)[which.max(tbl)]
+            }, character(1))
+        }
+    } else {
+        g_strata <- rep("1", m)
+    }
+
+    index_list <- list()
+    u_strata <- sort(unique(g_strata))
+
+    for (r in seq_len(reps)) {
+        set.seed(1337L + r)
+        fold_assign <- integer(m)
+        cursor <- 0L
+        for (st in u_strata) {
+            st_idx <- which(g_strata == st)
+            if (length(st_idx) > 1L) {
+                st_idx <- st_idx[sample.int(length(st_idx))]
+            }
+            for (gi in st_idx) {
+                cursor <- (cursor %% k_eff) + 1L
+                fold_assign[gi] <- cursor
+            }
+        }
+        for (f in seq_len(k_eff)) {
+            held_out <- u_groups[fold_assign == f]
+            train_idx <- which(!(g_chr %in% held_out))
+            if (length(train_idx) == 0L || length(train_idx) == length(g_chr)) {
+                stop("pandoraGroupFolds produced an empty train or validation fold")
+            }
+            if (length(intersect(g_chr[train_idx], g_chr[-train_idx])) != 0L) {
+                stop("pandoraGroupFolds detected group overlap across fold boundary")
+            }
+            nm <- if (reps > 1L) sprintf("Fold%02d.Rep%d", f, r) else sprintf("Fold%02d", f)
+            index_list[[nm]] <- train_idx
+        }
+    }
+    index_list
+}
+
+#' @title Wrap a caret modelInfo list to execute 4-stage leak-free assay + caret preprocessing inside each CV fold
+#' @keywords internal
+pandoraCaretWrap <- function(orig_model_info, pp_split) {
+    wrapped <- orig_model_info
+    orig_fit <- orig_model_info$fit
+    orig_predict <- orig_model_info$predict
+    orig_prob <- orig_model_info$prob
+    orig_grid <- orig_model_info$grid
+    orig_trim <- orig_model_info$trim
+
+    wrapped$fit <- function(x, y, wts, param, lev, last, classProbs, ...) {
+        pp_res <- pandoraFitFoldPP(x, y = y, pp_split = pp_split)
+        mod_fit <- orig_fit(
+            x = pp_res$x_proc, y = y, wts = wts, param = param,
+            lev = lev, last = last, classProbs = classProbs, ...
+        )
+        attr(mod_fit, "pandora_fold_pp") <- pp_res$fold_pp
+        mod_fit
+    }
+
+    wrapped$predict <- function(modelFit, newdata, preProc = NULL, submodels = NULL) {
+        fold_pp <- attr(modelFit, "pandora_fold_pp")
+        if (!is.null(newdata) && !is.null(fold_pp)) {
+            newdata <- pandoraApplyFoldPP(newdata, fold_pp)
+        }
+        if ("preProc" %in% names(formals(orig_predict))) {
+            orig_predict(modelFit = modelFit, newdata = newdata, preProc = preProc, submodels = submodels)
+        } else {
+            orig_predict(modelFit = modelFit, newdata = newdata, submodels = submodels)
+        }
+    }
+
+    if (is.function(orig_prob)) {
+        wrapped$prob <- function(modelFit, newdata, preProc = NULL, submodels = NULL) {
+            fold_pp <- attr(modelFit, "pandora_fold_pp")
+            if (!is.null(newdata) && !is.null(fold_pp)) {
+                newdata <- pandoraApplyFoldPP(newdata, fold_pp)
+            }
+            if ("preProc" %in% names(formals(orig_prob))) {
+                orig_prob(modelFit = modelFit, newdata = newdata, preProc = preProc, submodels = submodels)
+            } else {
+                orig_prob(modelFit = modelFit, newdata = newdata, submodels = submodels)
+            }
+        }
+    }
+
+    if (is.function(orig_grid)) {
+        wrapped$grid <- function(x, y, len = NULL, search = "grid") {
+            x_tmp <- tryCatch(pandoraFitFoldPP(x, y = y, pp_split = pp_split)$x_proc, error = function(e) x)
+            orig_grid(x = x_tmp, y = y, len = len, search = search)
+        }
+    }
+
+    if (is.function(orig_trim)) {
+        wrapped$trim <- function(x) {
+            fpp <- attr(x, "pandora_fold_pp")
+            out <- orig_trim(x)
+            if (!is.null(fpp)) attr(out, "pandora_fold_pp") <- fpp
+            out
+        }
+    }
+
+    wrapped
+}
+
 #' @title Prepares and Trains Model with caret::train
 #' @description This function prepares all parameters to use with caret::train function
 #' @param data Data frame with features and outcome
@@ -147,8 +409,10 @@ extractCaretTarget.formula <- function(form, data, ...){
 #' @param preProcess c("pca")
 #' @param resampleID Current Feature set ID
 #' @param dataDir Data root save dir for current analysis (TEMP_DIR,"/cron_data/",dataset$userID,"/",dataset$queueID,"/",dataset$resampleID)
+#' @param groupVec Optional donor/batch grouping vector aligned with nrow(data)
+#' @param imbalanceSampling Optional fold-internal sampling mode: "none", "down", "up", "smote"
 #' @return model fit
-caretTrainModel <- function(data, model_details, problemType, outcomeColumn, preProcess = NULL, resampleID, dataDir){
+caretTrainModel <- function(data, model_details, problemType, outcomeColumn, preProcess = NULL, resampleID, dataDir, groupVec = NULL, imbalanceSampling = "none"){
     set.seed(1337)
 
     results <- list(status = FALSE, data = NULL)
@@ -166,6 +430,25 @@ caretTrainModel <- function(data, model_details, problemType, outcomeColumn, pre
     tc_verbose <- if (is.null(tc_cfg[["verboseIter"]])) TRUE else isTRUE(tc_cfg[["verboseIter"]])
     tc_parallel <- if (is.null(tc_cfg[["allowParallel"]])) TRUE else isTRUE(tc_cfg[["allowParallel"]])
 
+    has_groups <- !is.null(groupVec) && length(groupVec) == nrow(data)
+    group_hash_tag <- ""
+    if (has_groups) {
+        g_chr <- as.character(groupVec)
+        na_g <- is.na(g_chr) | !nzchar(trimws(g_chr))
+        if (any(na_g)) g_chr[na_g] <- paste0("__ungrouped_", seq_len(sum(na_g)))
+        n_u_groups <- length(unique(g_chr))
+        if (n_u_groups < 2L) {
+            results$data <- "Donor/group-blocked CV requires at least 2 unique groups in training data."
+            return(results)
+        }
+        groupVec <- g_chr
+        group_hash_tag <- paste0("_grp_", substr(digest::digest(g_chr, algo = "md5", serialize = TRUE), 1L, 10L))
+        if (tc_method %in% c("cv", "repeatedcv", "adaptive_cv") && n_u_groups < tc_number) {
+            cat(paste0("===> WARNING: Only ", n_u_groups, " unique training donors (< ", tc_number, " folds); adjusting k-folds to ", n_u_groups, "\r\n"))
+            tc_number <- as.integer(n_u_groups)
+        }
+    }
+
     # Guard k against very small training sets
     if (tc_method %in% c("cv", "repeatedcv", "adaptive_cv") && nrow(data) >= 2) {
         tc_number <- max(2L, min(tc_number, nrow(data)))
@@ -178,58 +461,84 @@ caretTrainModel <- function(data, model_details, problemType, outcomeColumn, pre
         }
     }
 
+    samp_mode <- tolower(trimws(as.character(imbalanceSampling %||% "none")[1]))
+    if (!(samp_mode %in% c("none", "down", "up", "smote")) || problemType != "classification") {
+        samp_mode <- "none"
+    }
+    tc_sampling <- if (samp_mode == "down") {
+        "down"
+    } else if (samp_mode == "up") {
+        "up"
+    } else if (samp_mode == "smote") {
+        pandoraSmoteSampling()
+    } else {
+        NULL
+    }
+
     if(problemType == "classification"){
         trControl <- caret::trainControl(
                 method = tc_method,
-                ## Either the number of folds or number of resampling iterations
                 number = tc_number,
-                ## For repeated k-fold cross-validation only: the number of complete sets of folds to compute
                 repeats = tc_repeats,
                 savePredictions = tc_save_preds,
                 classProbs = tc_class_probs,
                 summaryFunction = tc_summary_fn,
+                sampling = tc_sampling,
                 verboseIter = tc_verbose,
                 allowParallel = tc_parallel
             )
     }else{
         trControl <- caret::trainControl(
                 method = tc_method,
-                ## Either the number of folds or number of resampling iterations
                 number = tc_number,
-                ## For repeated k-fold cross-validation only: the number of complete sets of folds to compute
                 repeats = tc_repeats,
                 savePredictions = tc_save_preds,
+                classProbs = FALSE,
+                summaryFunction = caret::defaultSummary,
                 verboseIter = tc_verbose,
                 allowParallel = tc_parallel
             )
     }
 
-    # Normalize & validate preprocessing methods so caret::train fits them inside EVERY CV fold (zero leakage)
-    preProcess_clean <- if (exists("normalizePreProcessMethods", mode = "function")) {
-        normalizePreProcessMethods(preProcess)
-    } else if (!is.null(preProcess) && !is.logical(preProcess)) {
-        unique(as.character(unlist(preProcess)))
+    pp_split <- if (exists("splitPreProcessMethods", mode = "function")) {
+        splitPreProcessMethods(preProcess)
     } else {
-        character(0)
-    }
-    if (length(preProcess_clean) == 0) {
-        preProcess_clean <- NULL
-    } else {
-        # Ensure zero-variance removal runs inside folds when scaling/pca/ica are requested
-        if (any(c("scale", "pca", "ica") %in% preProcess_clean) && !("zv" %in% preProcess_clean)) {
-            preProcess_clean <- c("zv", preProcess_clean)
-        }
-        n_pred_cols <- ncol(data) - 1L
-        if (n_pred_cols < 2L) {
-            preProcess_clean <- setdiff(preProcess_clean, c("pca", "ica", "corr", "knnImpute", "bagImpute", "spatialSign"))
-            if (length(preProcess_clean) == 0) preProcess_clean <- NULL
-        }
+        m <- if (!is.null(preProcess) && !is.logical(preProcess)) unique(as.character(unlist(preProcess))) else character(0)
+        list(all = m, assay_all = character(0), assay_stage1 = character(0), caret_stage2 = m, assay_stage3 = character(0), caret_stage4 = character(0), caret_all = m)
     }
 
-    # Make a tuneList
-    # The tuneLength parameter tells the algorithm to try different default values for the main parameter
+    n_pred_cols <- ncol(data) - 1L
+    if (n_pred_cols < 2L && length(pp_split$all) > 0L) {
+        filtered_m <- setdiff(pp_split$all, c("pca", "ica", "corr", "knnImpute", "bagImpute", "spatialSign"))
+        pp_split <- splitPreProcessMethods(filtered_m)
+    }
+
     tune_len <- if (!is.null(model_details[["tuneLength"]])) as.integer(model_details$tuneLength) else 2L
-    tuneList <- caretModelSpec(model_details$internal_id, tuneLength = tune_len, preProcess = preProcess_clean)
+    use_wrapped_pp <- length(pp_split$assay_all) > 0L
+
+    if (use_wrapped_pp) {
+        orig_info <- if (identical(model_details$internal_id, "catboost.caret")) {
+            if (requireNamespace("catboost", quietly = TRUE)) {
+                utils::getFromNamespace("catboost.caret", "catboost")
+            } else if (exists("catboost.caret", mode = "list")) {
+                base::get("catboost.caret")
+            } else {
+                stop("catboost package is not installed")
+            }
+        } else {
+            mi <- caret::getModelInfo(model_details$internal_id, regex = FALSE)
+            if (is.null(mi) || length(mi) == 0L) stop(paste0("Unknown caret model: ", model_details$internal_id))
+            mi[[1]]
+        }
+        wrapped_spec <- pandoraCaretWrap(orig_info, pp_split)
+        tuneList <- list(method = wrapped_spec, tuneLength = tune_len, preProcess = NULL)
+    } else {
+        caret_pp <- if (length(pp_split$caret_all) > 0L) pp_split$caret_all else NULL
+        if (!is.null(caret_pp) && any(c("scale", "pca", "ica") %in% caret_pp) && !("zv" %in% caret_pp)) {
+            caret_pp <- c("zv", caret_pp)
+        }
+        tuneList <- caretModelSpec(model_details$internal_id, tuneLength = tune_len, preProcess = caret_pp)
+    }
 
     # Add model-specific arguments passed via `...` to the underlying engine
     model_specific_args <- list()
@@ -247,14 +556,20 @@ caretTrainModel <- function(data, model_details, problemType, outcomeColumn, pre
         tuneList <- c(tuneList, model_specific_args)
     }
 
-    # Add shared CV resampling indexes across all models in the same resample.
-    # Extract target directly from data[[outcomeColumn]] instead of stats::model.frame() so NA rows
-    # in predictors are NOT dropped (which previously truncated the tail of outcome-sorted data!).
-    if (!is.null(trControl) && is.null(trControl$index) && problemType == "classification") {
+    # Add shared CV resampling indexes across all models in the same resample (classification AND regression)
+    if (!is.null(trControl) && is.null(trControl$index)) {
         cat(paste0("===> INFO: Adding indexes to trControl \r\n"))
 
-        cachePath <- paste0(dataDir, "/folds/train_control_folds_", trControl$method, "_", trControl$number, "x", trControl$repeats, "_n", nrow(data), ".RData")
-        target <- base::as.factor(base::make.names(as.character(data[[outcomeColumn]])))
+        effective_repeats <- if (trControl$method == "repeatedcv") trControl$repeats else 1L
+        cachePath <- paste0(
+            dataDir, "/folds/train_control_folds_", problemType, "_", trControl$method, "_",
+            trControl$number, "x", effective_repeats, "_n", nrow(data), group_hash_tag, ".RData"
+        )
+        target <- if (identical(problemType, "regression")) {
+            suppressWarnings(as.numeric(as.character(data[[outcomeColumn]])))
+        } else {
+            base::as.factor(base::make.names(as.character(data[[outcomeColumn]])))
+        }
         folds <- checkCachedList(cachePath)
 
         expected_len <- if (trControl$method == "repeatedcv") trControl$number * trControl$repeats else trControl$number
@@ -265,7 +580,11 @@ caretTrainModel <- function(data, model_details, problemType, outcomeColumn, pre
             trControl$index <- folds
             rm(folds)
         } else {
-            trControl$index <- trControlFolds(x = trControl, y = target)$index
+            if (has_groups && trControl$method %in% c("cv", "repeatedcv", "adaptive_cv")) {
+                trControl$index <- pandoraGroupFolds(group = groupVec, y = target, k = trControl$number, repeats = effective_repeats)
+            } else {
+                trControl$index <- trControlFolds(x = trControl, y = target)$index
+            }
             dir.create(dirname(cachePath), recursive = TRUE, showWarnings = FALSE)
             saveCachedList(cachePath, trControl$index)
         }
@@ -273,19 +592,30 @@ caretTrainModel <- function(data, model_details, problemType, outcomeColumn, pre
         trControl <- trControlCheck(x = trControl, y = target)
     }
 
-    ## Use matrix interface for classification problems
+    ## Matrix vs formula target (numeric for regression, factor for classification)
     if(model_details$interface == "matrix"){
         data_x <- data[, !(names(data) %in% outcomeColumn), drop = FALSE]
         data_y <- data[[outcomeColumn]]
-        train_args <- list(x = data_x, y = base::as.factor(base::make.names(as.character(data_y))), trControl = trControl)
+        y_arg <- if (identical(problemType, "regression")) {
+            suppressWarnings(as.numeric(as.character(data_y)))
+        } else {
+            base::as.factor(base::make.names(as.character(data_y)))
+        }
+        train_args <- list(x = data_x, y = y_arg, trControl = trControl)
 
     }else if(model_details$interface == "formula"){
-        train_args <- list(form = stats::as.formula(paste0("`", outcomeColumn, "` ~ .")), data = data, trControl = trControl, na.action = quote(na.pass))
+        data_train <- data
+        if (identical(problemType, "regression")) {
+            data_train[[outcomeColumn]] <- suppressWarnings(as.numeric(as.character(data_train[[outcomeColumn]])))
+        }
+        train_args <- list(form = stats::as.formula(paste0("`", outcomeColumn, "` ~ .")), data = data_train, trControl = trControl, na.action = quote(na.pass))
     }else{
         cat(paste0("===> ERROR: model_details$interface is not defined \r\n"))
         print(model_details)
         stop("model_details$interface is not defined")
     }
+
+    train_args$metric <- if (identical(problemType, "regression")) "RMSE" else "Accuracy"
 
     model_time_start <- Sys.time()
     cat(paste0("===> INFO: Model RAW training start: ",model_time_start," Timeout: ",model_details$process_timeout,"s (elapsed)\r\n"))
@@ -309,6 +639,37 @@ caretTrainModel <- function(data, model_details, problemType, outcomeColumn, pre
 
     options(warn = -1)
     if(!inherits(model.execution, "error") && !inherits(results$data, 'try-error') && !is.null(results$data)){
+        if (use_wrapped_pp) {
+            results$data$method <- model_details$internal_id
+            if (identical(model_details$internal_id, "pls") && !is.null(results$data$bestTune)) {
+                results$data$finalModel$bestIter <- results$data$bestTune
+            } else if (identical(model_details$internal_id, "glmnet") && !is.null(results$data$bestTune$lambda)) {
+                results$data$finalModel$lambdaOpt <- results$data$bestTune$lambda
+            }
+            fold_pp <- attr(results$data$finalModel, "pandora_fold_pp")
+            if (!is.null(fold_pp)) {
+                if (!is.null(fold_pp$fit1) && !is.null(fold_pp$fit3)) {
+                    results$data$pandora_assay_fit <- list(
+                        methods = c(fold_pp$fit1$methods, fold_pp$fit3$methods),
+                        feature_cols = fold_pp$fit1$feature_cols,
+                        lod = fold_pp$fit1$lod,
+                        clr_pseudocount = fold_pp$fit1$clr_pseudocount,
+                        pareto_mean = fold_pp$fit3$pareto_mean,
+                        pareto_scale = fold_pp$fit3$pareto_scale,
+                        version = 1L
+                    )
+                } else if (!is.null(fold_pp$fit1)) {
+                    results$data$pandora_assay_fit <- fold_pp$fit1
+                } else if (!is.null(fold_pp$fit3)) {
+                    results$data$pandora_assay_fit <- fold_pp$fit3
+                }
+            }
+        } else {
+            results$data$pandora_assay_fit <- NULL
+        }
+        results$data$pandora_group_blocked <- has_groups
+        results$data$pandora_imbalance_sampling <- samp_mode
+
         params <- results$data$modelInfo$parameters$parameter
         params <- results$data$results[,params, drop = TRUE]
         if(length(params) > 0){   
@@ -343,6 +704,13 @@ caretTrainModel <- function(data, model_details, problemType, outcomeColumn, pre
 #' @param model_details model_details list
 #' @return list(status, type, predictions, error)
 caretPredict <- function(trainingFit, dataTesting, outcomeColumn, model_details){
+    if (isTRUE(trainingFit$isSurvival) || identical(trainingFit$modelType, "Survival")) {
+        if (exists("predictSurvivalModel", mode = "function")) {
+            return(predictSurvivalModel(trainingFit, dataTesting))
+        }
+        return(list(status = FALSE, type = "risk", predictions = NULL, error = "Survival predictor not loaded"))
+    }
+
     results <- list(status = TRUE, type = NULL, predictions = NULL, error = NULL)
     predictOnData <- NULL
 
@@ -363,6 +731,13 @@ caretPredict <- function(trainingFit, dataTesting, outcomeColumn, model_details)
             predictOnData <- dataTesting
         }else{
             predictOnData <- dataTesting[, !(names(dataTesting) %in% outcomeColumn), drop = FALSE]
+        }
+
+        # Anti-double-transform guard: wrapped models already apply Stage 1-4 inside wrapped$predict/$prob
+        has_wrapped_fold_pp <- !is.null(trainingFit$finalModel) && !is.null(attr(trainingFit$finalModel, "pandora_fold_pp"))
+        assay_fit <- trainingFit$pandora_assay_fit
+        if (!has_wrapped_fold_pp && !is.null(assay_fit) && length(assay_fit$methods) > 0L) {
+            predictOnData <- pandoraAssayTransformApply(predictOnData, assay_fit)
         }
     }
 
@@ -441,8 +816,10 @@ caretPredict <- function(trainingFit, dataTesting, outcomeColumn, model_details)
 #' @param data Data frame with features and outcome (training partition ONLY)
 #' @param model_details Details frame of current model
 #' @param outcomeColumn Name of the outcome column in data
+#' @param preProcessMethods Optional preprocessing methods
+#' @param outcomeMode "classification" or "regression"
 #' @return list(status, modelData, modelPredictors)
-recursiveFeatureElimination <- function(data, model_details, outcomeColumn, preProcessMethods = NULL){
+recursiveFeatureElimination <- function(data, model_details, outcomeColumn, preProcessMethods = NULL, outcomeMode = "classification"){
     set.seed(1337)
     old_warn <- getOption("warn")
     on.exit(options(warn = old_warn), add = TRUE)
@@ -452,7 +829,12 @@ recursiveFeatureElimination <- function(data, model_details, outcomeColumn, preP
 
     # Separate predictor variables and outcome variable (drop = FALSE protects 1-feature datasets)
     data_x <- data[, !(names(data) %in% outcomeColumn), drop = FALSE]
-    data_y <- base::as.factor(base::make.names(as.character(data[[outcomeColumn]])))
+    is_reg <- identical(tolower(trimws(as.character(outcomeMode)[1])), "regression")
+    if (is_reg) {
+        data_y <- suppressWarnings(as.numeric(as.character(data[[outcomeColumn]])))
+    } else {
+        data_y <- base::as.factor(base::make.names(as.character(data[[outcomeColumn]])))
+    }
 
     if (ncol(data_x) < 1) {
         results$modelData <- "No predictor columns available for RFE"
@@ -460,32 +842,47 @@ recursiveFeatureElimination <- function(data, model_details, outcomeColumn, preP
     }
 
     k_folds <- max(2L, min(10L, nrow(data_x)))
-    min_class_n <- min(table(data_y))
-    if (is.finite(min_class_n) && min_class_n >= 2 && min_class_n < k_folds) {
-        k_folds <- as.integer(min_class_n)
+    if (!is_reg) {
+        min_class_n <- min(table(data_y))
+        if (is.finite(min_class_n) && min_class_n >= 2 && min_class_n < k_folds) {
+            k_folds <- as.integer(min_class_n)
+        }
     }
 
-    # Dimension-preserving inner-fold preprocessing (imputation + scaling/transforms fit strictly per RFE fold)
-    dim_preserving_allowed <- c("medianImpute", "bagImpute", "knnImpute", "expoTrans", "YeoJohnson", "BoxCox", "center", "scale", "range", "spatialSign")
-    fold_pp_methods <- intersect(dim_preserving_allowed, as.character(preProcessMethods))
-    if (anyNA(data_x) && !any(c("medianImpute", "bagImpute", "knnImpute") %in% fold_pp_methods)) {
-        fold_pp_methods <- c("medianImpute", fold_pp_methods)
+    # Dimension-preserving inner-fold preprocessing (Stage 1 assay + Stage 2 caret + Stage 3 pareto fit strictly per RFE fold)
+    dim_preserving_allowed <- c(
+        "asinh5", "asinh150", "log2_lod", "clr",
+        "medianImpute", "bagImpute", "knnImpute", "expoTrans", "YeoJohnson", "BoxCox",
+        "center", "scale", "range", "pareto", "spatialSign"
+    )
+    fold_pp_raw <- intersect(dim_preserving_allowed, as.character(preProcessMethods))
+    if (anyNA(data_x) && !any(c("medianImpute", "bagImpute", "knnImpute") %in% fold_pp_raw)) {
+        fold_pp_raw <- c("medianImpute", fold_pp_raw)
+    }
+    fold_pp_split <- if (exists("splitPreProcessMethods", mode = "function")) {
+        splitPreProcessMethods(fold_pp_raw)
+    } else {
+        list(all = fold_pp_raw, assay_all = character(0), assay_stage1 = character(0), caret_stage2 = fold_pp_raw, assay_stage3 = character(0), caret_stage4 = character(0))
     }
 
     rfe_funcs <- caret::rfFuncs
-    if (length(fold_pp_methods) > 0L) {
+    if (length(fold_pp_split$all) > 0L) {
         rfe_funcs$fit <- function(x, y, first, last, ...) {
             x_df <- as.data.frame(x)
-            eff_methods <- fold_pp_methods
+            pp_split_loc <- fold_pp_split
             if (ncol(x_df) < 2L) {
-                eff_methods <- setdiff(eff_methods, c("knnImpute", "bagImpute", "spatialSign"))
+                keep_m <- setdiff(pp_split_loc$all, c("knnImpute", "bagImpute", "spatialSign"))
+                pp_split_loc <- if (exists("splitPreProcessMethods", mode = "function")) splitPreProcessMethods(keep_m) else pp_split_loc
             }
-            pp_obj <- NULL
-            if (length(eff_methods) > 0L) {
-                pp_obj <- tryCatch(caret::preProcess(x_df, method = eff_methods), error = function(e) NULL)
-                if (!is.null(pp_obj)) {
-                    x_df <- tryCatch(stats::predict(pp_obj, x_df), error = function(e) x_df)
-                }
+            fold_pp_res <- if (exists("pandoraFitFoldPP", mode = "function")) {
+                tryCatch(pandoraFitFoldPP(x_df, y = y, pp_split = pp_split_loc), error = function(e) NULL)
+            } else {
+                NULL
+            }
+            fold_pp_obj <- NULL
+            if (!is.null(fold_pp_res)) {
+                x_df <- fold_pp_res$x_proc
+                fold_pp_obj <- fold_pp_res$fold_pp
             }
             # Fallback fold-training median imputation for any remaining NAs (randomForest rejects NA)
             fold_meds <- vapply(x_df, function(col) {
@@ -504,16 +901,16 @@ recursiveFeatureElimination <- function(data, model_details, outcomeColumn, preP
                 }
             }
             fit_obj <- caret::rfFuncs$fit(x_df, y, first, last, ...)
-            attr(fit_obj, "pandora_rfe_pp") <- pp_obj
+            attr(fit_obj, "pandora_rfe_fold_pp") <- fold_pp_obj
             attr(fit_obj, "pandora_rfe_meds") <- fold_meds
             fit_obj
         }
         rfe_funcs$pred <- function(object, x) {
             x_df <- as.data.frame(x)
-            pp_obj <- attr(object, "pandora_rfe_pp")
+            fold_pp_obj <- attr(object, "pandora_rfe_fold_pp")
             fold_meds <- attr(object, "pandora_rfe_meds")
-            if (!is.null(pp_obj)) {
-                x_df <- tryCatch(stats::predict(pp_obj, x_df), error = function(e) x_df)
+            if (!is.null(fold_pp_obj) && exists("pandoraApplyFoldPP", mode = "function")) {
+                x_df <- tryCatch(pandoraApplyFoldPP(x_df, fold_pp_obj), error = function(e) x_df)
             }
             if (anyNA(x_df) && !is.null(fold_meds)) {
                 for (cn in intersect(names(x_df), names(fold_meds))) {

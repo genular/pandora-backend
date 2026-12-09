@@ -262,6 +262,24 @@ pandora$handle$analysis$other$sam$renderPlot <- expression(
             }
         }
 
+        n_up <- if (!is.null(data_up) && is.data.frame(data_up)) nrow(data_up) else 0L
+        n_down <- if (!is.null(data_down) && is.data.frame(data_down)) nrow(data_down) else 0L
+        pandora_log_user(
+            uid = req$uid,
+            channel = "analysis",
+            level = "SUCCESS",
+            scope = if (!is.null(selectedFileID)) pandora_resolve_file_label(selectedFileID) else "SAM",
+            event = "analysis.sam.done",
+            message = sprintf(
+                "Completed SAM differential analysis - %d significant features (%d up-regulated, %d down-regulated)",
+                n_up + n_down,
+                n_up,
+                n_down
+            ),
+            duration_ms = if (!is.null(req$t0_elapsed)) round((proc.time()[["elapsed"]] - req$t0_elapsed) * 1000) else NULL
+        )
+        req$.pandora_logged_custom <- TRUE
+
         return(list(
             status = "success",
             message = list(
