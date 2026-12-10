@@ -39,7 +39,8 @@ RUN mkdir -p /mnt/data /mnt/usrdata \
         /mnt/runtime/locks \
         /mnt/runtime/extract \
     && chown -R genular:www-data /mnt/data /mnt/usrdata /mnt/runtime \
-    && chmod 2770 /mnt/data /mnt/usrdata /mnt/runtime \
+    && chmod 2771 /mnt/usrdata \
+    && chmod 2770 /mnt/data /mnt/runtime \
         /mnt/runtime/downloads \
         /mnt/runtime/plots_cache \
         /mnt/runtime/php_cache \
@@ -159,7 +160,10 @@ RUN su - genular -s /bin/bash -c 'set -e \
     && MISSING_R_PKGS="$(/usr/bin/Rscript --vanilla -e 'req <- c("svglite","filelock","irlba","RSpectra","matrixStats"); cat(req[!vapply(req, requireNamespace, logical(1L), quietly = TRUE)], sep = " ")')" \
     && if [ -n "$MISSING_R_PKGS" ]; then \
         if printf ' %s ' "$MISSING_R_PKGS" | grep -q ' svglite '; then \
-            apt-get update \
+            if grep -q 'VERSION_CODENAME=bookworm' /etc/os-release 2>/dev/null && [ -f /etc/apt/sources.list ]; then \
+                sed -i -E 's/\bstable(-security|-updates)?\b/bookworm\1/g' /etc/apt/sources.list; \
+            fi \
+            && apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 \
             && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libfontconfig1-dev libfreetype-dev libfribidi-dev libharfbuzz-dev libcairo2-dev librsvg2-bin \
             && rm -rf /var/lib/apt/lists/*; \
         fi \

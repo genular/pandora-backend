@@ -272,17 +272,22 @@ function resolveSystemTimezone() {
             return null;
         }
     };
+    const isMountpoint = (targetPath) => {
+        const mounts = readTrimmed("/proc/mounts");
+        if (!mounts) return false;
+        return mounts.split("\n").some((line) => line.split(" ")[1] === targetPath);
+    };
     const fromEnv = normalize(process.env.TZ);
     if (fromEnv) return fromEnv;
     try {
         if (fs.lstatSync("/etc/localtime").isSymbolicLink()) {
             const real = fs.realpathSync("/etc/localtime");
-            const fromLink = normalize(real);
+            const fromLink = !isMountpoint(real) ? normalize(real) : null;
             if (fromLink) return fromLink;
         }
     } catch (_) { /* ignore */ }
     const fromFile = normalize(readTrimmed("/etc/timezone"));
-    if (fromFile) {
+    if (fromFile && !isMountpoint(path.join(zoneinfoRoot, fromFile))) {
         try {
             const ltBuf = fs.readFileSync("/etc/localtime");
             const ziBuf = fs.readFileSync(path.join(zoneinfoRoot, fromFile));

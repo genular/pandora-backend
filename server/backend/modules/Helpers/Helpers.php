@@ -48,9 +48,29 @@ class Helpers {
     }
 
     /**
-     * Match a regular-file /etc/localtime (e.g. non-symlink Docker bind mount) against zoneinfo files by size and SHA-256.
+     * Check whether an absolute path is an active mountpoint (detects Docker bind-mounting /etc/localtime onto a symlink target).
      */
-    private static function matchZoneinfoFileByContent(string $localtimePath, string $zoneinfoDir): ?string {
+    private static function isPathMountpoint(string $target, string $mountsFile = '/proc/mounts'): bool {
+        if ($target === '' || !is_readable($mountsFile)) {
+            return false;
+        }
+        $lines = @file($mountsFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+        if (!is_array($lines)) {
+            return false;
+        }
+        foreach ($lines as $line) {
+            $parts = explode(' ', $line, 3);
+            if (isset($parts[1]) && $parts[1] === $target) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Match a regular-file /etc/localtime (e.g. non-symlink Docker bind mount) against non-mounted zoneinfo files by size and SHA-256.
+     */
+    private static function matchZoneinfoFileByContent(string $localtimePath, string $zoneinfoDir, string $mountsFile = '/proc/mounts'): ?string {
         if (!is_file($localtimePath) || !is_readable($localtimePath) || !is_dir($zoneinfoDir)) {
             return null;
         }
@@ -59,7 +79,7 @@ class Helpers {
         if ($size === false || $size <= 0 || $hash === false) {
             return null;
         }
-        $cacheKey = $zoneinfoDir . '|' . $hash;
+        $cacheKey = $zoneinfoDir . '|' . $mountsFile . '|' . $hash;
         if (array_key_exists($cacheKey, self::$localtimeHashTzCache)) {
             return self::$localtimeHashTzCache[$cacheKey] !== '' ? self::$localtimeHashTzCache[$cacheKey] : null;
         }
@@ -73,10 +93,11 @@ class Helpers {
                 new \RecursiveDirectoryIterator($ziRoot, \FilesystemIterator::SKIP_DOTS)
             );
             foreach ($it as $entry) {
-                if (!$entry->isFile() || $entry->isLink() || $entry->getSize() !== $size) {
+                $entryPath = $entry->getPathname();
+                if (!$entry->isFile() || $entry->isLink() || $entry->getSize() !== $size || self::isPathMountpoint($entryPath, $mountsFile)) {
                     continue;
                 }
-                $rel = substr($entry->getPathname(), $prefixLen);
+                $rel = substr($entryPath, $prefixLen);
                 if (
                     strpos($rel, 'posix/') === 0 ||
                     strpos($rel, 'right/') === 0 ||
@@ -142,12 +163,17 @@ class Helpers {
         }
 
         $ziReal = rtrim(realpath($zoneinfoDir) ?: $zoneinfoDir, '/') . '/';
+        $fallbackMounted = null;
         if (is_link($localtimePath)) {
             $target = @realpath($localtimePath);
             if ($target !== false && strpos($target, $ziReal) === 0) {
                 $valid = self::normalizeValidTimezone(substr($target, strlen($ziReal)), $zoneinfoDir);
                 if ($valid !== null) {
-                    return $valid;
+                    if (self::isPathMountpoint($target)) {
+                        $fallbackMounted = $valid;
+                    } else {
+                        return $valid;
+                    }
                 }
             }
         }
@@ -158,8 +184,12 @@ class Helpers {
             $valid = self::normalizeValidTimezone($fileTz, $zoneinfoDir);
             if ($valid !== null) {
                 $ziCandidate = $ziReal . $valid;
-                if (!$hasLocaltime || (is_file($ziCandidate) && @filesize($ziCandidate) === @filesize($localtimePath) && @file_get_contents($ziCandidate) === @file_get_contents($localtimePath))) {
-                    return $valid;
+                if (!self::isPathMountpoint($ziCandidate)) {
+                    if (!$hasLocaltime || (is_file($ziCandidate) && @filesize($ziCandidate) === @filesize($localtimePath) && @file_get_contents($ziCandidate) === @file_get_contents($localtimePath))) {
+                        return $valid;
+                    }
+                } elseif ($fallbackMounted === null) {
+                    $fallbackMounted = $valid;
                 }
             }
         }
@@ -169,6 +199,10 @@ class Helpers {
             if ($matched !== null) {
                 return $matched;
             }
+        }
+
+        if ($fallbackMounted !== null) {
+            return $fallbackMounted;
         }
 
         if ($tzOverride === null) {

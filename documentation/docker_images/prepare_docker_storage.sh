@@ -139,9 +139,9 @@ if [ "$CUSTOM_MOUNT" == y ] ; then
 		fi
 	fi
 
-	# Ensure mount root and private runtime directory use hardened genular:www-data 2770 permissions (without altering /mnt/usrdata/mysql)
+	# Keep mount root traverseable (2771) so mysql can access /mnt/usrdata/mysql, while users/ and runtime/ stay strictly 2770
 	sudo chown genular:www-data /mnt/usrdata
-	sudo chmod 2770 /mnt/usrdata
+	sudo chmod 2771 /mnt/usrdata
 	if [ -d /mnt/usrdata/users ]; then
 		sudo chown genular:www-data /mnt/usrdata/users
 		sudo chmod 2770 /mnt/usrdata/users

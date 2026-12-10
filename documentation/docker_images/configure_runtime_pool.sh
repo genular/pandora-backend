@@ -185,8 +185,14 @@ normalize_tz_id() {
     return 1
 }
 
+is_mountpoint_entry() {
+    local target="$1"
+    local mounts_file="${PANDORA_MOUNTS_FILE:-/proc/mounts}"
+    [ -n "$target" ] && [ -r "$mounts_file" ] && awk -v t="$target" '$2 == t { found = 1 } END { exit !found }' "$mounts_file"
+}
+
 detect_system_timezone() {
-    local cand target zi_real lt_size f rel fallback_etc=""
+    local cand target zi_real lt_size f rel fallback_etc="" fallback_mounted=""
 
     if [ -n "${TZ:-}" ]; then
         if cand="$(normalize_tz_id "$TZ")"; then
@@ -198,12 +204,18 @@ detect_system_timezone() {
     zi_real="$(readlink -f "$ZONEINFO_DIR" 2>/dev/null || printf '%s' "$ZONEINFO_DIR")"
     zi_real="${zi_real%/}"
 
+    # Resolve symlink target; note Docker mounts `-v /etc/localtime:/etc/localtime:ro` onto the symlink's
+    # target path inside the container, so its filename can reflect the stale image default while its bytes match the host.
     if [ -L "$LOCALTIME_PATH" ]; then
         target="$(readlink -f "$LOCALTIME_PATH" 2>/dev/null || true)"
         if [ -n "$target" ] && [[ "$target" == "${zi_real}/"* ]]; then
             if cand="$(normalize_tz_id "${target#"${zi_real}/"}")"; then
-                printf '%s' "$cand"
-                return 0
+                if is_mountpoint_entry "$target"; then
+                    fallback_mounted="$cand"
+                else
+                    printf '%s' "$cand"
+                    return 0
+                fi
             fi
         fi
     fi
@@ -211,9 +223,14 @@ detect_system_timezone() {
     if [ -r "$TIMEZONE_FILE" ]; then
         cand="$(head -n 1 "$TIMEZONE_FILE" 2>/dev/null || true)"
         if cand="$(normalize_tz_id "$cand")"; then
-            if [ ! -f "$LOCALTIME_PATH" ] || cmp -s "$LOCALTIME_PATH" "${ZONEINFO_DIR}/${cand}" 2>/dev/null; then
-                printf '%s' "$cand"
-                return 0
+            local cand_path="${zi_real}/${cand}"
+            if ! is_mountpoint_entry "$cand_path"; then
+                if [ ! -f "$LOCALTIME_PATH" ] || cmp -s "$LOCALTIME_PATH" "$cand_path" 2>/dev/null; then
+                    printf '%s' "$cand"
+                    return 0
+                fi
+            elif [ -z "$fallback_mounted" ]; then
+                fallback_mounted="$cand"
             fi
         fi
     fi
@@ -222,6 +239,9 @@ detect_system_timezone() {
         lt_size="$(wc -c < "$LOCALTIME_PATH" 2>/dev/null | tr -d '[:space:]' || true)"
         if [[ "$lt_size" =~ ^[0-9]+$ ]] && [ "$lt_size" -gt 0 ]; then
             while IFS= read -r f; do
+                if is_mountpoint_entry "$f"; then
+                    continue
+                fi
                 rel="${f#"${zi_real}/"}"
                 case "$rel" in
                     posix/*|right/*|localtime|posixrules|*.tab|*.zi|*.list|+VERSION)
@@ -230,16 +250,12 @@ detect_system_timezone() {
                 esac
                 if cmp -s "$LOCALTIME_PATH" "$f" 2>/dev/null; then
                     if cand="$(normalize_tz_id "$rel")"; then
-                        case "$cand" in
-                            Etc/*|*[!/]*)
-                                if [[ "$cand" == */* ]] && [[ "$cand" != Etc/* ]]; then
-                                    printf '%s' "$cand"
-                                    return 0
-                                elif [ -z "$fallback_etc" ]; then
-                                    fallback_etc="$cand"
-                                fi
-                                ;;
-                        esac
+                        if [[ "$cand" == */* ]] && [[ "$cand" != Etc/* ]]; then
+                            printf '%s' "$cand"
+                            return 0
+                        elif [ -z "$fallback_etc" ]; then
+                            fallback_etc="$cand"
+                        fi
                     fi
                 fi
             done < <(find "$zi_real" -type f -size "${lt_size}c" 2>/dev/null | LC_ALL=C sort)
@@ -250,12 +266,12 @@ detect_system_timezone() {
         fi
     fi
 
-    printf 'UTC'
-}
+    if [ -n "$fallback_mounted" ]; then
+        printf '%s' "$fallback_mounted"
+        return 0
+    fi
 
-is_mountpoint_entry() {
-    local target="$1"
-    [ -r /proc/mounts ] && awk -v t="$target" '$2 == t { found = 1 } END { exit !found }' /proc/mounts
+    printf 'UTC'
 }
 
 RESOLVED_TZ="$(detect_system_timezone)"
@@ -263,7 +279,8 @@ export TZ="$RESOLVED_TZ"
 
 # Sync container /etc/localtime and /etc/timezone only when NOT bind-mounted from the host (never mutate host mounts)
 if [ -z "$OUT_ROOT" ] && [ "$(id -u)" -eq 0 ] && [ -f "${ZONEINFO_DIR}/${RESOLVED_TZ}" ]; then
-    if ! is_mountpoint_entry "$LOCALTIME_PATH"; then
+    lt_resolved_target="$(readlink -f "$LOCALTIME_PATH" 2>/dev/null || true)"
+    if ! is_mountpoint_entry "$LOCALTIME_PATH" && ! is_mountpoint_entry "$lt_resolved_target"; then
         if [ ! -e "$LOCALTIME_PATH" ] || ! cmp -s "$LOCALTIME_PATH" "${ZONEINFO_DIR}/${RESOLVED_TZ}" 2>/dev/null; then
             ln -sfn "${ZONEINFO_DIR}/${RESOLVED_TZ}" "$LOCALTIME_PATH" 2>/dev/null || true
         fi

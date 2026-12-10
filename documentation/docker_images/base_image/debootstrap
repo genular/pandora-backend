@@ -533,7 +533,8 @@ echo "Installation of advanced dependencies START"
 	    /mnt/runtime/locks \
 	    /mnt/runtime/extract
 	chown -hR genular:www-data /mnt/data /mnt/usrdata /mnt/runtime
-	chmod 2770 /mnt/data /mnt/usrdata /mnt/runtime \
+	chmod 2771 /mnt/usrdata
+	chmod 2770 /mnt/data /mnt/runtime \
 	    /mnt/runtime/downloads \
 	    /mnt/runtime/plots_cache \
 	    /mnt/runtime/php_cache \
