@@ -39,6 +39,18 @@ ini_set('display_startup_errors', '0');
 ini_set('log_errors', '1');
 error_reporting(E_ALL ^ E_DEPRECATED);
 
+// Guard the public readiness probe if config.yml is temporarily absent or mid-write during startup.
+if (PHP_SAPI !== 'cli') {
+	$rawReqPath = (string) parse_url((string) ($_SERVER['REQUEST_URI'] ?? ''), PHP_URL_PATH);
+	$reqMethod = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+	if ($rawReqPath === '/backend/system/ready' && ($reqMethod === 'GET' || $reqMethod === 'HEAD')) {
+		if (\PANDORA\System\SystemReadinessService::loadConfigSafely() === null) {
+			\PANDORA\System\SystemReadinessService::emitPreBootUnavailable();
+			exit;
+		}
+	}
+}
+
 // Instantiate the app
 $settings = require 'source/config/settings.php';
 

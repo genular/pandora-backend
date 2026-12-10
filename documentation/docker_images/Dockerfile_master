@@ -172,6 +172,9 @@ RUN su - genular -s /bin/bash -c 'set -e \
 
 COPY ["./supervisord.conf", "/etc/supervisor/conf.d/supervisord.conf"]
 
+HEALTHCHECK --interval=10s --timeout=5s --start-period=180s --retries=12 \
+    CMD /bin/sh -c 'PORT="$(printf "%s" "${SERVER_BACKEND_URL:-http://localhost:3011}" | sed -nE "s|^https?://[^/:]+:([0-9]+)(/.*)?$|\1|p")"; [ -n "$PORT" ] || PORT=3011; curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/backend/system/ready" >/dev/null'
+
 # Expose the ports!
 ## frontend
 EXPOSE 3010

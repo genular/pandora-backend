@@ -55,6 +55,7 @@ $app->add(function (Request $request, Response $response, callable $next) use ($
 		'/backend/user/captcha',
 		'/backend/user/avatar',
 		'/backend/system/status/*',
+		'/backend/system/ready',
 		'/backend/user/verify/*',
 		'/backend/system/validation/database/*',
 	];

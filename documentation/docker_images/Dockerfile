@@ -170,6 +170,9 @@ RUN if [ -f /var/www/genular/pandora-backend/config.yml ]; then \
         && /usr/bin/Rscript --vanilla -e 'pkgs <- strsplit(commandArgs(TRUE)[1], " +")[[1]]; pkgs <- pkgs[nzchar(pkgs)]; options(Ncpus = max(1L, parallel::detectCores() - 1L)); install.packages(pkgs, repos = "https://cloud.r-project.org"); still <- pkgs[!vapply(pkgs, requireNamespace, logical(1L), quietly = TRUE)]; if (length(still)) stop("Failed to install R packages: ", paste(still, collapse = ", "))' "$MISSING_R_PKGS"; \
     fi
 
+HEALTHCHECK --interval=10s --timeout=5s --start-period=180s --retries=12 \
+    CMD /bin/sh -c 'PORT="$(printf "%s" "${SERVER_BACKEND_URL:-http://localhost:3011}" | sed -nE "s|^https?://[^/:]+:([0-9]+)(/.*)?$|\1|p")"; [ -n "$PORT" ] || PORT=3011; curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/backend/system/ready" >/dev/null'
+
 EXPOSE 3010 3011 3012 3013
 
 ENTRYPOINT ["/entrypoint.sh"]

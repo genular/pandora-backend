@@ -79,7 +79,38 @@ fi
 if mountpoint -q /mnt/usrdata
 then
 	CUSTOM_MOUNT=y
+	INITIAL_RUNTIME_DIR="${PANDORA_RUNTIME_PATH:-/mnt/usrdata/runtime}"
+else
+	INITIAL_RUNTIME_DIR="${PANDORA_RUNTIME_PATH:-/mnt/runtime}"
 fi
+RUNTIME_DIR="$INITIAL_RUNTIME_DIR"
+
+# Atomically publish startup phase milestones for GET /backend/system/ready (0640 genular:www-data)
+write_startup_state() {
+	local stage="$1"
+	local storage_done="$2"
+	local config_done="$3"
+	local migrations_done="$4"
+	local ready="$5"
+	local now_iso target_dir tmp_file base_runtime
+	base_runtime="${RUNTIME_DIR:-$INITIAL_RUNTIME_DIR}"
+	now_iso="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")"
+	for target_dir in "$base_runtime" "/mnt/runtime"; do
+		[ -n "$target_dir" ] || continue
+		[ -d "$target_dir" ] || continue
+		tmp_file="$(sudo mktemp "${target_dir}/.startup_state.XXXXXX" 2>/dev/null)" || continue
+		printf '{"stage":"%s","storage_done":%s,"config_done":%s,"migrations_done":%s,"ready":%s,"updated_at":"%s"}\n' \
+			"$stage" "$storage_done" "$config_done" "$migrations_done" "$ready" "$now_iso" | sudo tee "$tmp_file" >/dev/null
+		sudo chown genular:www-data "$tmp_file" 2>/dev/null || true
+		sudo chmod 0640 "$tmp_file" 2>/dev/null || true
+		sudo mv -f "$tmp_file" "${target_dir}/startup_state.json" 2>/dev/null || sudo rm -f "$tmp_file"
+		if [ "$base_runtime" = "/mnt/runtime" ]; then
+			break
+		fi
+	done
+}
+
+write_startup_state "storage" false false false false
 
 ## If custom mount is detected and its empty initialize database
 if [ "$CUSTOM_MOUNT" == y ] ; then
@@ -148,6 +179,7 @@ if [ "$CUSTOM_MOUNT" == y ] ; then
 	fi
 	RUNTIME_DIR="${PANDORA_RUNTIME_PATH:-/mnt/usrdata/runtime}"
 	ensure_runtime_tree "$RUNTIME_DIR"
+	write_startup_state "config" true false false false
 
 	## Change data and runtime directories in PANDORA backend configuration file when needed
 	if needs_storage_post_install "/mnt/usrdata" "$RUNTIME_DIR"; then
@@ -176,6 +208,7 @@ else
 	fi
 	RUNTIME_DIR="${PANDORA_RUNTIME_PATH:-/mnt/runtime}"
 	ensure_runtime_tree "$RUNTIME_DIR"
+	write_startup_state "config" true false false false
 
 	## Change data and runtime directories in PANDORA backend configuration file when needed
 	if needs_storage_post_install "/mnt/data" "$RUNTIME_DIR"; then
@@ -217,17 +250,26 @@ fi
 #
 ## pm2:pm2_00    
 ## mariadb:mariadb_00
+write_startup_state "database" true true false false
 sudo supervisorctl -c /etc/supervisor/conf.d/supervisord.conf start mariadb:mariadb_00
+
+DB_PING_OK=0
+for i in $(seq 1 90); do
+	if mysqladmin --silent --host=127.0.0.1 ping >/dev/null 2>&1 || sudo mysqladmin --silent ping >/dev/null 2>&1; then
+		DB_PING_OK=1
+		break
+	fi
+	sleep 1
+done
 
 # Apply idempotent SQL migrations (e.g. when mounting an existing /mnt/usrdata/mysql volume)
 MIGRATIONS_DIR="${BACKEND_DIR}/documentation/installation/migrations"
-if [ -d "$MIGRATIONS_DIR" ] && [ -r "$CONFIG_FILE" ] && [ -r "${BACKEND_DIR}/server/backend/vendor/autoload.php" ]; then
-	for i in $(seq 1 30); do
-		if mysqladmin --silent --host=127.0.0.1 ping >/dev/null 2>&1 || sudo mysqladmin --silent ping >/dev/null 2>&1; then
-			break
-		fi
-		sleep 1
-	done
+if [ "$DB_PING_OK" -eq 1 ]; then
+	write_startup_state "migrations" true true false false
+else
+	echo "[prepare_docker_storage] WARNING: MariaDB did not answer ping within 90s; skipping SQL migration hook." >&2
+fi
+if [ "$DB_PING_OK" -eq 1 ] && [ -d "$MIGRATIONS_DIR" ] && [ -r "$CONFIG_FILE" ] && [ -r "${BACKEND_DIR}/server/backend/vendor/autoload.php" ]; then
 	/usr/bin/php8.2 -r '
 		$cfgFile = $argv[1];
 		$autoload = $argv[2];
@@ -279,4 +321,39 @@ if [ -d "$MIGRATIONS_DIR" ] && [ -r "$CONFIG_FILE" ] && [ -r "${BACKEND_DIR}/ser
 	' "$CONFIG_FILE" "${BACKEND_DIR}/server/backend/vendor/autoload.php" "$MIGRATIONS_DIR" || true
 fi
 
+if [ "$DB_PING_OK" -eq 1 ]; then
+	write_startup_state "workers" true true true false
+else
+	write_startup_state "database" true true false false
+fi
+
 sudo supervisorctl -c /etc/supervisor/conf.d/supervisord.conf start pm2:pm2_00
+
+# Wait briefly for at least one analysis and one plots R worker socket before marking startup_state.json ready.
+# Even if this loop hits its cap on a slower machine, migrations_done stays true so /backend/system/ready flips
+# to HTTP 200 live the moment both worker pools begin accepting loopback connections.
+if [ "$DB_PING_OK" -eq 1 ] && [ -x /usr/bin/php8.2 ] && [ -r "${BACKEND_DIR}/server/backend/vendor/autoload.php" ]; then
+	WORKERS_READY=0
+	for i in $(seq 1 45); do
+		if PANDORA_RUNTIME_PATH="$RUNTIME_DIR" /usr/bin/php8.2 -r '
+			require_once $argv[1];
+			$cfg = \PANDORA\System\SystemReadinessService::loadConfigSafely();
+			$probe = \PANDORA\Helpers\Helpers::probeWorkerTargets(\PANDORA\Helpers\Helpers::resolveWorkerPoolTargets($cfg), 0.35);
+			$a = 0; $p = 0;
+			foreach ($probe["nodes"] as $n) {
+				if (!empty($n["online"])) {
+					if (($n["service"] ?? "") === "analysis") { $a++; }
+					if (($n["service"] ?? "") === "plots") { $p++; }
+				}
+			}
+			exit(($a >= 1 && $p >= 1) ? 0 : 1);
+		' "${BACKEND_DIR}/server/backend/vendor/autoload.php" >/dev/null 2>&1; then
+			WORKERS_READY=1
+			break
+		fi
+		sleep 1
+	done
+	if [ "$WORKERS_READY" -eq 1 ]; then
+		write_startup_state "ready" true true true true
+	fi
+fi

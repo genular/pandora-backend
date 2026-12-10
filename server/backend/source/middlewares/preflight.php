@@ -41,6 +41,7 @@ $app->add(function (Request $request, Response $response, $next) use ($container
         strpos($requestPath, '/backend/admin/') === 0 ||
         strpos($requestPath, '/backend/api/') === 0 ||
         strpos($requestPath, '/backend/system/get-log') === 0 ||
+        strpos($requestPath, '/backend/system/ready') === 0 ||
         strpos($requestPath, '/backend/system/filesystem/fetch-download/') === 0 ||
         strpos($requestPath, '/backend/system/validation/') === 0
     ) {

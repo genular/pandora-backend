@@ -1264,6 +1264,188 @@ class Helpers {
 	}
 
 	/**
+	 * Parse a bounded integer worker-pool environment override.
+	 */
+	private static function readWorkerPoolEnvInt(string $name, int $min, int $max): ?int {
+		$raw = getenv($name);
+		if (!is_string($raw) || trim($raw) === '') {
+			$raw = (isset($_SERVER[$name]) && is_string($_SERVER[$name])) ? $_SERVER[$name] : '';
+		}
+		$trimmed = trim($raw);
+		if ($trimmed === '' || !ctype_digit($trimmed)) {
+			return null;
+		}
+		$val = (int) $trimmed;
+		if ($val < $min) {
+			return null;
+		}
+		return min($val, $max);
+	}
+
+	/**
+	 * Resolve configured R Plumber loopback workers in priority order:
+	 * 1. <runtime_path>/worker_pool.json manifest written by PM2 / container entrypoint
+	 * 2. PANDORA_{ANALYSIS,PLOTS_FAST,PLOTS_HEAVY}_WORKERS environment overrides
+	 * 3. Legacy 6-worker topology (8181-8182 analysis, 8184-8187 plots fast)
+	 *
+	 * @return array<int, array{name: string, service: string, tier: string, host: string, port: int, max_cores: ?int}>
+	 */
+	public static function resolveWorkerPoolTargets(?\Noodlehaus\Config $config = null): array {
+		$manifest = self::readWorkerPoolManifest($config);
+		if (count($manifest) > 0) {
+			return $manifest;
+		}
+
+		$envAnalysis = self::readWorkerPoolEnvInt('PANDORA_ANALYSIS_WORKERS', 1, 24);
+		$envPlotsFast = self::readWorkerPoolEnvInt('PANDORA_PLOTS_FAST_WORKERS', 1, 24);
+		$envPlotsHeavy = self::readWorkerPoolEnvInt('PANDORA_PLOTS_HEAVY_WORKERS', 0, 24);
+
+		if ($envAnalysis !== null || $envPlotsFast !== null || $envPlotsHeavy !== null) {
+			$analysisCount = $envAnalysis ?? 2;
+			$plotsFastCount = $envPlotsFast ?? 4;
+			$plotsHeavyCount = $envPlotsHeavy ?? 0;
+			$analysisCores = self::readWorkerPoolEnvInt('PANDORA_ANALYSIS_MAX_CORES', 1, 64);
+			$plotsFastCores = self::readWorkerPoolEnvInt('PANDORA_PLOTS_FAST_MAX_CORES', 1, 64);
+			$plotsHeavyCores = self::readWorkerPoolEnvInt('PANDORA_PLOTS_HEAVY_MAX_CORES', 1, 64);
+
+			$targets = [];
+			foreach (self::buildWorkerPoolPorts([8181, 8182], 8201, $analysisCount) as $idx => $port) {
+				$targets[] = [
+					'name' => 'pandora-analysis-' . ($idx + 1),
+					'service' => 'analysis',
+					'tier' => 'analysis',
+					'host' => '127.0.0.1',
+					'port' => $port,
+					'max_cores' => $analysisCores,
+				];
+			}
+			foreach (self::buildWorkerPoolPorts([8184, 8185, 8186, 8187], 8221, $plotsFastCount) as $idx => $port) {
+				$targets[] = [
+					'name' => 'pandora-plots-' . ($idx + 1),
+					'service' => 'plots',
+					'tier' => 'fast',
+					'host' => '127.0.0.1',
+					'port' => $port,
+					'max_cores' => $plotsFastCores,
+				];
+			}
+			foreach (self::buildWorkerPoolPorts([], 8251, $plotsHeavyCount) as $idx => $port) {
+				$targets[] = [
+					'name' => 'pandora-plots-heavy-' . ($idx + 1),
+					'service' => 'plots',
+					'tier' => 'heavy',
+					'host' => '127.0.0.1',
+					'port' => $port,
+					'max_cores' => $plotsHeavyCores,
+				];
+			}
+			return $targets;
+		}
+
+		return [
+			['name' => 'pandora-analysis-1', 'service' => 'analysis', 'tier' => 'analysis', 'host' => '127.0.0.1', 'port' => 8181, 'max_cores' => null],
+			['name' => 'pandora-analysis-2', 'service' => 'analysis', 'tier' => 'analysis', 'host' => '127.0.0.1', 'port' => 8182, 'max_cores' => null],
+			['name' => 'pandora-plots-1', 'service' => 'plots', 'tier' => 'fast', 'host' => '127.0.0.1', 'port' => 8184, 'max_cores' => null],
+			['name' => 'pandora-plots-2', 'service' => 'plots', 'tier' => 'fast', 'host' => '127.0.0.1', 'port' => 8185, 'max_cores' => null],
+			['name' => 'pandora-plots-3', 'service' => 'plots', 'tier' => 'fast', 'host' => '127.0.0.1', 'port' => 8186, 'max_cores' => null],
+			['name' => 'pandora-plots-4', 'service' => 'plots', 'tier' => 'fast', 'host' => '127.0.0.1', 'port' => 8187, 'max_cores' => null],
+		];
+	}
+
+	/**
+	 * Concurrent non-blocking TCP health check across loopback R Plumber workers,
+	 * bounded at $timeoutSec total wall time.
+	 *
+	 * @param array<int, array{name: string, service: string, tier: string, host?: string, port: int, max_cores?: ?int}> $targets
+	 * @return array{online_count: int, total_count: int, nodes: array<int, array<string, mixed>>}
+	 */
+	public static function probeWorkerTargets(array $targets, float $timeoutSec = 0.35): array {
+		$count = count($targets);
+		$onlineFlags = array_fill(0, $count, false);
+		$latencies = array_fill(0, $count, null);
+		$sockets = [];
+		$startedAt = [];
+
+		foreach ($targets as $idx => $t) {
+			$startedAt[$idx] = microtime(true);
+			$errno = 0;
+			$errstr = '';
+			$sock = @stream_socket_client(
+				'tcp://127.0.0.1:' . (int) $t['port'],
+				$errno,
+				$errstr,
+				$timeoutSec,
+				STREAM_CLIENT_CONNECT | STREAM_CLIENT_ASYNC_CONNECT
+			);
+			if (is_resource($sock)) {
+				stream_set_blocking($sock, false);
+				$sockets[$idx] = $sock;
+			}
+		}
+
+		$deadline = microtime(true) + $timeoutSec;
+		while (!empty($sockets)) {
+			$remaining = $deadline - microtime(true);
+			if ($remaining <= 0) {
+				break;
+			}
+			$read = null;
+			$write = array_values($sockets);
+			$except = array_values($sockets);
+			$sec = (int) floor($remaining);
+			$usec = (int) (($remaining - $sec) * 1000000);
+			$ready = @stream_select($read, $write, $except, $sec, $usec);
+			if ($ready === false || $ready === 0) {
+				break;
+			}
+			$now = microtime(true);
+			$readySet = array_merge($write ?: [], $except ?: []);
+			foreach ($sockets as $idx => $sock) {
+				if (!in_array($sock, $readySet, true)) {
+					continue;
+				}
+				// On Linux, refused non-blocking loopback connects also report writable;
+				// confirm an active peer socket before counting the worker as online.
+				$peer = @stream_socket_get_name($sock, true);
+				if ($peer !== false && $peer !== '') {
+					$onlineFlags[$idx] = true;
+					$latencies[$idx] = max(1, (int) round(($now - $startedAt[$idx]) * 1000));
+				}
+				@fclose($sock);
+				unset($sockets[$idx]);
+			}
+		}
+
+		foreach ($sockets as $sock) {
+			@fclose($sock);
+		}
+
+		$results = [];
+		$onlineCount = 0;
+		foreach ($targets as $idx => $t) {
+			$online = $onlineFlags[$idx];
+			if ($online) {
+				$onlineCount++;
+			}
+			$results[] = [
+				'name' => $t['name'],
+				'service' => $t['service'],
+				'tier' => $t['tier'],
+				'port' => (int) $t['port'],
+				'max_cores' => $t['max_cores'] ?? null,
+				'online' => $online,
+				'latency_ms' => $online ? $latencies[$idx] : null,
+			];
+		}
+
+		return [
+			'online_count' => $onlineCount,
+			'total_count' => $count,
+			'nodes' => $results,
+		];
+	}
+
+	/**
 	 * Deterministic prefixed SHA-256 digest for opaque bearer/recovery/verification tokens at rest.
 	 */
 	public static function hashOpaqueToken(string $token): string {

@@ -13,6 +13,28 @@ $app->get('/', function (Request $request, Response $response, array $args) {
 });
 
 /**
+ * Public unauthenticated readiness probe for Docker HEALTHCHECK and the frontend boot gate.
+ * Exposes only boolean readiness flags, aggregate worker counts, and static stage labels.
+ */
+$app->get('/backend/system/ready', function (Request $request, Response $response) {
+	$appSettings = $this->get('settings');
+	$isDocker = !empty($appSettings['is_docker']);
+	try {
+		$config = $this->get('Noodlehaus\Config');
+	} catch (\Throwable $e) {
+		$config = null;
+	}
+	$result = \PANDORA\System\SystemReadinessService::evaluate($config, $isDocker);
+	$res = $response
+		->withHeader('Cache-Control', 'no-store, no-cache, must-revalidate')
+		->withHeader('Pragma', 'no-cache');
+	if ($result['http_status'] !== 200) {
+		$res = $res->withHeader('Retry-After', '2');
+	}
+	return $res->withJson($result['payload'], $result['http_status']);
+});
+
+/**
  * Retrieves server configuration details based on the application's current settings.
  *
  * This endpoint is designed to provide an overview of the server configurations as defined in the application's settings.
