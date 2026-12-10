@@ -63,8 +63,7 @@ RUN su - genular -s /bin/bash -c 'set -e \
 	&& printf "%s|%s|%s\n" "${SERVER_FRONTEND_URL}" "${SERVER_BACKEND_URL}" "${SERVER_HOMEPAGE_URL}" > /var/www/genular/pandora/compiled/web/.pandora_build_urls \
 	&& cd /var/www/genular/pandora-backend/server/backend/ \
 	&& git checkout . && git pull origin master \
-	&& /usr/bin/php8.2 /usr/local/bin/composer install --no-dev --ignore-platform-reqs \
-	&& /usr/bin/php8.2 /usr/local/bin/composer post-install /tmp/configuration.json' _ \
+	&& /usr/bin/php8.2 /usr/local/bin/composer install --no-dev --ignore-platform-reqs' _ \
 		"${SERVER_FRONTEND_URL}" \
 		"${SERVER_BACKEND_URL}" \
 		"${SERVER_HOMEPAGE_URL}" \
@@ -125,20 +124,46 @@ RUN su - genular -s /bin/bash -c 'set -e \
         && chown genular:www-data /var/www/genular/pandora-backend/ecosystem.config.js \
         && chmod 0644 /var/www/genular/pandora-backend/ecosystem.config.js; \
     fi \
+    && if [ -d /etc/nginx/sites-available ]; then \
+        for vhost in genular.conf default; do \
+            if [ -f "${CFG_ROOT}/etc/nginx/sites-available/${vhost}" ]; then \
+                cp "${CFG_ROOT}/etc/nginx/sites-available/${vhost}" "/etc/nginx/sites-available/${vhost}"; \
+            fi; \
+        done; \
+    fi \
+    && cd /var/www/genular/pandora-backend/server/backend/ \
+    && COMPOSER_ALLOW_SUPERUSER=1 /usr/bin/php8.2 /usr/local/bin/composer post-install /tmp/configuration.json \
+    && cd /tmp \
+    && if [ -f /var/www/genular/pandora-backend/config.yml ]; then \
+        chown genular:www-data /var/www/genular/pandora-backend/config.yml \
+        && chmod 0640 /var/www/genular/pandora-backend/config.yml; \
+    fi \
+    && if [ -d /var/www/genular/pandora-backend/server/backend/source/logs ]; then \
+        chown -R genular:www-data /var/www/genular/pandora-backend/server/backend/source/logs; \
+    fi \
     && for site_conf in /etc/nginx/sites-available/genular.conf /etc/nginx/sites-available/default; do \
         if [ -f "$site_conf" ]; then \
             chown root:www-data "$site_conf" && chmod 0640 "$site_conf"; \
         fi; \
     done \
+    && if [ -d /etc/sudoers.d ]; then \
+        printf '%s\n' 'www-data ALL=(root) NOPASSWD: /usr/local/bin/pm2 *' > /etc/sudoers.d/www-data-pm2 \
+        && printf '%s\n' 'www-data ALL=(root) NOPASSWD: /usr/bin/supervisorctl *' > /etc/sudoers.d/www-data-supervisorctl \
+        && chown root:root /etc/sudoers.d/www-data-pm2 /etc/sudoers.d/www-data-supervisorctl \
+        && chmod 0440 /etc/sudoers.d/www-data-pm2 /etc/sudoers.d/www-data-supervisorctl; \
+    fi \
     && if [ -f /etc/mysql/mariadb.conf.d/50-server.cnf ]; then \
         sed -i 's/^[[:space:]]*skip-bind-address/# skip-bind-address/' /etc/mysql/mariadb.conf.d/50-server.cnf; \
         sed -i -E 's/^[[:space:]]*#?[[:space:]]*bind-address[[:space:]]*=.*/bind-address\t\t= 127.0.0.1/' /etc/mysql/mariadb.conf.d/50-server.cnf; \
     fi \
-    && if ! /usr/bin/Rscript -e 'quit(status = if (requireNamespace("svglite", quietly = TRUE)) 0L else 1L)' >/dev/null 2>&1; then \
-        apt-get update \
-        && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libfontconfig1-dev libfreetype-dev libfribidi-dev libharfbuzz-dev libcairo2-dev librsvg2-bin \
-        && /usr/bin/Rscript -e 'options(Ncpus = max(1L, parallel::detectCores() - 1L)); install.packages("svglite", repos = "https://cloud.r-project.org")' \
-        && rm -rf /var/lib/apt/lists/*; \
+    && MISSING_R_PKGS="$(/usr/bin/Rscript --vanilla -e 'req <- c("svglite","filelock","irlba","RSpectra","matrixStats"); cat(req[!vapply(req, requireNamespace, logical(1L), quietly = TRUE)], sep = " ")')" \
+    && if [ -n "$MISSING_R_PKGS" ]; then \
+        if printf ' %s ' "$MISSING_R_PKGS" | grep -q ' svglite '; then \
+            apt-get update \
+            && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libfontconfig1-dev libfreetype-dev libfribidi-dev libharfbuzz-dev libcairo2-dev librsvg2-bin \
+            && rm -rf /var/lib/apt/lists/*; \
+        fi \
+        && /usr/bin/Rscript --vanilla -e 'pkgs <- strsplit(commandArgs(TRUE)[1], " +")[[1]]; pkgs <- pkgs[nzchar(pkgs)]; options(Ncpus = max(1L, parallel::detectCores() - 1L)); install.packages(pkgs, repos = "https://cloud.r-project.org"); still <- pkgs[!vapply(pkgs, requireNamespace, logical(1L), quietly = TRUE)]; if (length(still)) stop("Failed to install R packages: ", paste(still, collapse = ", "))' "$MISSING_R_PKGS"; \
     fi
 
 COPY ["./supervisord.conf", "/etc/supervisor/conf.d/supervisord.conf"]

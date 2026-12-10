@@ -192,7 +192,9 @@ if [ "$NEEDS_CONFIG_INIT" -eq 1 ] \
     || [ -n "$PANDORA_APP_KEY" ] \
     || [ -n "$PANDORA_TRUSTED_PROXIES" ] \
     || [ -n "$PANDORA_TRUST_CLOUDFLARE_HEADERS" ] \
-    || [ -n "$ENV_RUNTIME_OVERRIDE" ]; then
+    || [ -n "$ENV_RUNTIME_OVERRIDE" ] \
+    || { [ -f /etc/nginx/sites-available/genular.conf ] && ! grep -q '# PANDORA_HARDENED_VHOST_V2' /etc/nginx/sites-available/genular.conf; } \
+    || { [ -f /etc/nginx/sites-available/default ] && ! grep -q '# PANDORA_HARDENED_VHOST_V2' /etc/nginx/sites-available/default; }; then
     SHOULD_RUN_POST_INSTALL=1
 fi
 
