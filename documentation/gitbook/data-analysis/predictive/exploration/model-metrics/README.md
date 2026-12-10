@@ -1,60 +1,109 @@
 ---
+description: Complete metric definitions, ranges, and interpretation guidance for Classification, Continuous Regression, Survival (Cox), and generalization gaps.
 icon: circle-info
 ---
 
 # Model metrics
 
-When PANDORA builds a machine learning model, it provides a set of metrics to help you evaluate its performance. Understanding these metrics is crucial for knowing how well your model is working and whether it's suitable for your research questions in systems vaccinology and immunology.
+PANDORA evaluates every trained learner across both **internal cross-validation (training)** and **held-out testing** partitions — and again on independent datasets inside [External cohort validation](../external-cohort-validation.md). Selecting the right metric for your outcome type, prevalence, and study cost structure is essential for judging whether a signature is genuinely predictive.
 
-The Golden Rule: Train vs. Test Performance
+## The golden rule: training CV vs. holdout performance
 
-You'll notice many metrics have a `Train...` prefix (e.g., `TrainAccuracy`) and a version without it (e.g., `Accuracy`).
+In Stage 3 leaderboards, columns prefixed with `Train...` (such as `TrainAUC`, `TrainAccuracy`, or `TrainMean_Balanced_Accuracy`) summarize resampling performance **inside the training partition**. Columns without the `Train` prefix (or prefixed with `Predict...`, such as `PredictAUC`, `Accuracy`, `RMSE`, or `CIndex`) report performance on the **unseen holdout test split**:
 
-* `Train...` Metrics: Performance on the data the model was _trained_ on.
-* Non-`Train...` Metrics (Test/Validation Metrics): Performance on _new, unseen_ data. These are the most important for judging real-world performance!
-  * Ideal Scenario: High `Train...` scores AND high non-`Train...` scores, with both sets of scores being similar. This means your model has learned well and generalizes to new data.
-  * Overfitting: High `Train...` scores but much lower non-`Train...` scores. The model learned the training data too well (including its noise) and won't perform well on new samples.
-  * Underfitting: Low scores on both `Train...` and non-`Train...` metrics. The model is too simple and hasn't learned the underlying patterns.
-  * `TrainMean_...` Metrics: These are typically averages from cross-validation during training. They give a more robust estimate of training performance than a single train run.
+* **Well-generalized model:** High training CV metrics and similarly high holdout metrics (small positive gap).
+* **Overfitting:** High training CV metrics accompanied by a steep drop on the holdout split — the learner memorized training noise, donor idiosyncrasies, or tuning grid quirks.
+* **Underfitting:** Weak scores on both training CV and holdout — the predictors lack sufficient signal or the model class is overly constrained.
+* **`TrainMean_...` prefix:** Macro-averaged score across all classes and CV resamples in multiclass classification.
 
-### I. Core metrics for classification
+### `train_test_gap` overfitting diagnostic
 
-These metrics often depend on a chosen probability threshold (usually 0.5) to decide the predicted class. They are derived from a "confusion matrix" which counts:
+For higher-is-better metrics (such as AUROC, Accuracy, Balanced Accuracy, R², or C-index), PANDORA computes the generalization gap as:
 
-* True Positives (TP): Correctly predicted positive (e.g., correctly identified as "Responder").
-* True Negatives (TN): Correctly predicted negative (e.g., correctly identified as "Non-Responder").
-* False Positives (FP): Incorrectly predicted positive (e.g., "Non-Responder" mistakenly called "Responder").
-* False Negatives (FN): Incorrectly predicted negative (e.g., "Responder" mistakenly called "Non-Responder").
+`train_test_gap = CV_train_score − Holdout_test_score`
 
-<table data-full-width="true"><thead><tr><th>Metric</th><th>What it Measures (Simpler Terms)</th><th>Range</th><th>Ideal</th><th>Key Question Answered</th><th>Good For/Cautions</th></tr></thead><tbody><tr><td><strong>Accuracy</strong><br>(<code>TrainAccuracy</code>)</td><td>Overall, what proportion of predictions were correct?</td><td>0 to 1</td><td>Higher</td><td>"How often is the model right?"</td><td>Can be misleading if your classes are imbalanced (e.g., 90% Non-Responders, 10% Responders).</td></tr><tr><td><strong>Balanced Accuracy</strong><br>(<code>TrainBalanced_Accuracy</code>, <code>TrainMean_Balanced_Accuracy</code>)</td><td>Average accuracy for each class.</td><td>0 to 1</td><td>Higher</td><td>"How well does the model perform on average for each group?"</td><td><strong>Much better for imbalanced datasets than regular Accuracy.</strong> A score of 0.5 is like random guessing.</td></tr><tr><td><strong>Precision</strong> / <strong>Positive Predictive Value (PPV)</strong><br>(<code>TrainPrecision</code>, <code>TrainMean_Precision</code>, <code>TrainPos_Pred_Value</code>)</td><td>When the model predicts "positive" (e.g., "Responder"), how often is it correct?</td><td>0 to 1</td><td>Higher</td><td>"Of those predicted as 'Responder', how many actually were?"</td><td>Important when the cost of a False Positive is high (e.g., wrongly starting an expensive follow-up).</td></tr><tr><td><strong>Recall</strong> / <strong>Sensitivity</strong> / <strong>True Positive Rate (TPR)</strong><br>(<code>TrainRecall</code>, <code>TrainMean_Recall</code>, <code>TrainMean_Sensitivity</code>)</td><td>Of all the actual "positives", how many did the model correctly identify?</td><td>0 to 1</td><td>Higher</td><td>"Of all actual 'Responders', how many did we find?"</td><td>Crucial when missing a positive is bad (e.g., failing to identify individuals who will benefit from a vaccine).</td></tr><tr><td><strong>F1-Score</strong><br>(<code>TrainF1</code>, <code>TrainMean_F1</code>)</td><td>A balance between Precision and Recall.</td><td>0 to 1</td><td>Higher</td><td>"How good is the model considering both finding positives and being right when it does?"</td><td>Useful when you care about both Precision and Recall, especially with imbalanced classes.</td></tr><tr><td><strong>Specificity</strong> / <strong>True Negative Rate (TNR)</strong><br>(<code>TrainSpecificity</code>, <code>TrainMean_Specificity</code>)</td><td>Of all the actual "negatives" (e.g., "Non-Responders"), how many did the model correctly identify?</td><td>0 to 1</td><td>Higher</td><td>"Of all actual 'Non-Responders', how many did we correctly identify?"</td><td>Important when correctly identifying negatives is key.</td></tr><tr><td><strong>Negative Predictive Value (NPV)</strong><br>(<code>TrainNeg_Pred_Value</code>)</td><td>When the model predicts "negative", how often is it correct?</td><td>0 to 1</td><td>Higher</td><td>"Of those predicted as 'Non-Responder', how many actually were?"</td><td>Complements PPV.</td></tr><tr><td><strong>Detection Rate</strong></td><td>Proportion of the <em>entire dataset</em> that are true positives.</td><td>0 to 1</td><td>Higher</td><td>"What fraction of all samples were correctly identified as positive?"</td><td>Influenced by how common the positive class is.</td></tr></tbody></table>
+*(For lower-is-better error metrics such as RMSE, MAE, or LogLoss, direction is reversed so positive excess error on the holdout split signals overfitting.)* Inside [Training summary](../training-summary.md)'s **`Train CV vs. Holdout Gap`** dumbbell plot and KPI card:
 
-### II. Threshold-independent metrics
+* **Teal (`|gap| ≤ 0.06`):** Tight agreement between internal CV and holdout performance.
+* **Amber (`0.06 < |gap| ≤ 0.12`):** Moderate discrepancy — watch fold IQR width and holdout size `N_test`.
+* **Red (`gap > 0.12` — `Overfit Warning`):** CV exceeds holdout performance by more than `0.12`, indicating likely overfitting or small-sample holdout optimism/instability. Check the **Parallel Permuted-Label Null Control** twin and [Permutation & sample-size forecast](../permutation-and-sample-size.md).
 
-These metrics evaluate the model's ability to discriminate between classes across _all possible_ classification thresholds, rather than just one.
+## Classification metrics
 
-<table data-full-width="true"><thead><tr><th>Metric Name(s)</th><th>What it Measures (Simpler Terms)</th><th>Range</th><th>Ideal</th><th>Key Question Answered</th><th>Good For/Cautions</th></tr></thead><tbody><tr><td><strong>AUC / ROC AUC</strong><br>(<code>PredictAUC</code>, <code>TrainAUC</code>)</td><td><em>Area Under the Receiver Operating Characteristic Curve</em> - The ROC curve plots Recall (Sensitivity) vs. (1 - Specificity) at all thresholds. AUC measures the model's ability to distinguish between classes.</td><td>0.5 to 1</td><td>Higher</td><td>"How well can the model tell the difference between a 'Responder' and a 'Non-Responder' across all possible cutoff points?"</td><td>0.5 = random guessing, 1.0 = perfect separation. A good general measure of discriminative power.</td></tr><tr><td><strong>prAUC / AUPRC</strong><br>(<code>TrainprAUC</code>)</td><td><em>Area Under the Precision-Recall Curve</em> - This curve plots Precision vs. Recall at all thresholds.</td><td>Baseline to 1</td><td>Higher</td><td>"How well can the model achieve high precision (correct positive predictions) and high recall (finding all positives) simultaneously?"</td><td><strong>More informative than ROC AUC for highly imbalanced datasets</strong> where the positive class is rare. Baseline is the proportion of positives in the data.</td></tr></tbody></table>
+For an intuitive clinical walkthrough of 2×2 confusion-matrix trade-offs (`TP`, `TN`, `FP`, `FN`) and how disease prevalence reshapes predictive values, read [Sensitivity, specificity, and predictive values: what do they mean?](sensitivity-specificity-and-predictive-values-what-do-they-mean.md).
 
-### III. Other useful metrics
+### Threshold-independent discrimination metrics
 
-<table data-full-width="true"><thead><tr><th>Metric Name(s)</th><th>What it Measures (Simpler Terms)</th><th>Range</th><th>Ideal</th><th>Key Question Answered</th><th>Good For/Cautions</th></tr></thead><tbody><tr><td><strong>Kappa</strong> (Cohen's Kappa)</td><td>How much better the model's predictions are compared to random chance, accounting for class imbalance.</td><td>Approx -1 to 1</td><td>Higher</td><td>"How much better is the model than just guessing randomly?"</td><td>Good for imbalanced classes. 0 = like random chance, >0.6 is often considered substantial agreement.</td></tr><tr><td><strong>LogLoss</strong><br>(<code>TrainlogLoss</code>)</td><td><strong>Logarithmic Loss.</strong> Measures how far off the model's <em>predicted probabilities</em> are from the actual outcomes. It heavily penalizes confident wrong predictions.</td><td>0 to ∞</td><td>Lower</td><td>"How well do the model's predicted probabilities match the true outcomes?"</td><td>Directly optimized by many models (like logistic regression). Good for evaluating the calibration of probabilities.</td></tr></tbody></table>
+| Metric (Common Table Columns) | What It Measures | Range | Better | Notes & Cautions |
+| :--- | :--- | :--- | :--- | :--- |
+| **AUROC / ROC AUC** (`PredictAUC`, `TrainAUC`, `ROC`) | Area under the Sensitivity vs. `(1 − Specificity)` curve across all probability thresholds | `0.0–1.0` (`0.5` = chance) | Higher | Probability that a randomly chosen positive ranks above a randomly chosen negative. Exact **DeLong 95% CIs** are shown in [Model diagnostics](../roc-curve-analysis.md). Can look overly optimistic under severe class imbalance. |
+| **PR-AUC / AUPRC** (`TrainprAUC`, `prAUC`) | Area under the Precision (PPV) vs. Recall (Sensitivity) curve across all thresholds | `prevalence–1.0` | Higher | **Preferred alongside AUROC when the positive class is rare.** Always compare against the dashed horizontal baseline equal to positive-class prevalence, not `0.5`. |
 
-### How to know if your model is "Good"?
+### Threshold-dependent confusion-matrix metrics
 
-There's no single magic number. Here's how to think about it:
+Evaluated at the default probability threshold (`0.50`) in leaderboard summaries, or tuned interactively across `0.01–0.99` in the **`Cutoff & Samples`** workbench of [Model diagnostics](../roc-curve-analysis.md).
 
-1. Define "Good" for YOUR Research Question:
-   * In vaccinology, is it more critical to find _all_ potential responders, even if you misclassify some non-responders (prioritize Recall/Sensitivity)?
-   * Or is it more important that when you _claim_ someone is a responder, you are very likely correct, even if you miss some (prioritize Precision)?
-   * Are your groups (e.g., responders vs. non-responders) imbalanced in size? If yes, Accuracy is misleading! Focus on `BalancedAccuracy`, `F1-Score`, `prAUC`, `Kappa`, and `Recall`/`Specificity` for each class.
-2. Look at the Test/Validation Metrics (non-`Train...`): These tell you how your model will likely perform on new, unseen individuals.
-3. Compare to a Baseline: How would a very simple model perform (e.g., always predicting the majority class, or random guessing)? Your PANDORA model should be significantly better.
-4. Don't Rely on a Single Metric: Look at a collection of relevant metrics. A model might have high `Accuracy` but terrible `Recall` for a rare but important group.
-5. Consider the Trade-offs: Often, improving `Precision` can lower `Recall`, and vice-versa. The `AUC` metrics help evaluate performance independent of picking a specific threshold, while metrics like `F1-Score` try to balance this trade-off.
-6. Iterate and Refine: Use these metrics to guide further model improvements, feature selection, or even how you define your groups.
+| Metric (Common Table Columns) | Formula / Plain-Language Definition | Range | Better | Notes & Cautions |
+| :--- | :--- | :--- | :--- | :--- |
+| **Accuracy** (`Accuracy`, `TrainAccuracy`) | `(TP + TN) / N` — overall fraction of correct calls | `0.0–1.0` | Higher | Misleading when classes are skewed (a trivial majority classifier hits `0.90` at 90:10 prevalence). Always compare against the No-Information Rate (NIR). |
+| **Balanced Accuracy** (`BalancedAccuracy`, `TrainBalanced_Accuracy`, `TrainMean_Balanced_Accuracy`) | `(Sensitivity + Specificity) / 2` (macro-averaged recall across classes in multiclass) | `0.0–1.0` (`0.5` = chance binary) | Higher | Robust baseline for imbalanced datasets. |
+| **Sensitivity / Recall / TPR** (`Sensitivity`, `Recall`, `Sens`, `TrainMean_Sensitivity`) | `TP / (TP + FN)` — fraction of true positives correctly detected | `0.0–1.0` | Higher | Prioritize when missed positives carry high clinical cost (screening tests). |
+| **Specificity / TNR** (`Specificity`, `Spec`, `TrainMean_Specificity`) | `TN / (TN + FP)` — fraction of true negatives correctly cleared | `0.0–1.0` | Higher | Prioritize when false alarms lead to invasive or costly intervention. |
+| **PPV / Precision** (`Precision`, `Pos_Pred_Value`, `TrainMean_Precision`) | `TP / (TP + FP)` — probability a positive prediction is truly positive | `0.0–1.0` | Higher | Strongly depends on cohort prevalence; verify on external cohorts if base rates shift. |
+| **NPV** (`Neg_Pred_Value`, `TrainNeg_Pred_Value`) | `TN / (TN + FN)` — probability a negative prediction is truly negative | `0.0–1.0` | Higher | Complements PPV for rule-out workflows; prevalence-dependent. |
+| **F1 Score** (`F1`, `F`, `TrainF1`, `TrainMean_F1`) | `2 × (Precision × Recall) / (Precision + Recall)` — harmonic mean of PPV and Recall | `0.0–1.0` | Higher | Balances finding positives with limiting false positives; ignores `TN`. |
+| **Cohen's Kappa** (`Kappa`, `TrainKappa`) | Chance-corrected agreement between predicted and observed classes | `−1.0–1.0` | Higher | `0` = agreement expected solely by chance given class marginals; values `> 0.6` typically indicate substantial agreement. |
+| **Detection Rate** (`Detection_Rate`) | `TP / N` — fraction of the entire cohort that are correctly called true positives | `0.0–prevalence` | Higher | Bounded above by positive-class prevalence. |
+| **Youden's J** *(Cutoff workbench)* | `Sensitivity + Specificity − 1` | `−1.0–1.0` | Higher | Vertical height of the ROC curve above the diagonal chance line; `Max Youden's J` selects the balanced operating cutoff giving equal weight to sensitivity and specificity. |
 
-### References
+### Probability calibration metrics
 
-Beyer, W. H. [CRC Standard Mathematical Tables, 31st ed. ](https://www.amazon.com/exec/obidos/ASIN/1584882913)Boca Raton, FL: CRC Press, pp. 536 and 571, 2002.\
-Dodge, Y. (2008). [The Concise Encyclopedia of Statistics](https://www.amazon.com/Concise-Encyclopedia-Statistics-Springer-Reference/dp/0387317422). Springer.\
-Everitt, B. S.; Skrondal, A. (2010), [The Cambridge Dictionary of Statistics](https://www.amazon.com/Cambridge-Dictionary-Statistics-B-Everitt/dp/0521766990), Cambridge University Press.\
-Kotz, S.; et al., eds. (2006), [Encyclopedia of Statistical Sciences](https://www.amazon.com/Encyclopedia-Statistical-Sciences-Vol-Set/dp/0471055441), Wiley.
+A classifier can achieve high AUROC while outputting poorly scaled probabilities (for example, clustered near `0.5` or pushed rigidly to `0.01` and `0.99`). Inspect these in the **`Calibration (Brier/ECE)`** diagnostic view:
+
+| Metric | What It Measures | Range | Better | Notes & Cautions |
+| :--- | :--- | :--- | :--- | :--- |
+| **LogLoss** (`logLoss`, `LogLoss`, `TrainlogLoss`, `PredictLogLoss`) | Mean negative log-likelihood assigned to the true outcome class | `0.0–∞` | Lower | Strictly proper scoring rule; heavily penalizes confident wrong predictions. |
+| **Brier Score** (`Brier`) | Mean squared error between predicted positive probability and binary `0/1` outcome | `0.0–1.0` | Lower | `0.25` corresponds to predicting constant `0.50` on a balanced dataset. The Calibration view also reports the **Brier Skill Score** (improvement relative to a constant prevalence baseline) and logistic **calibration slope** (`1.0` ideal; `< 1.0` overconfident/extreme probabilities; `> 1.0` underconfident). |
+| **ECE (Expected Calibration Error)** | Sample-weighted mean absolute gap between average predicted probability and observed event fraction across probability bins | `0.0–1.0` | Lower | Summarizes departure from the 45-degree perfect-calibration diagonal; interpret alongside the smooth LOESS reliability curve on small holdout splits where bins contain few observations. |
+
+### Combrisson-Jerbi small-sample chance threshold
+
+With `K` balanced classes, the *asymptotic* random-guessing accuracy is `1 / K` (`50%` for binary tasks), **but only as `N → ∞`**. On small holdout test splits (for instance, `N = 20` or `N = 30`), a coin-flip classifier regularly hits `60–70%` purely by sampling noise. Following **Combrisson & Jerbi (2015)**, PANDORA computes exact upper-tail **binomial distribution** cutoffs for both theoretical chance (`1 / K`) and the observed **Majority-Class No-Information Rate (NIR)** at `p < 0.05` and `p < 0.01`. These exact cutoffs appear automatically inside the Stage 3 Step 2 leaderboard banner and as the 0 ms **`Analytical Null Curve`** inside [Permutation & sample-size forecast](../permutation-and-sample-size.md).
+
+## Continuous Regression metrics
+
+Displayed whenever a queue runs with **Outcome Mode = `Continuous Regression`** (numeric target with ≥ 5 unique values):
+
+| Metric | What It Measures | Range | Better | Notes & Cautions |
+| :--- | :--- | :--- | :--- | :--- |
+| **`RMSE`** (Root Mean Squared Error) | Square root of average squared residual `y − ŷ` (in original response units) | `0.0–∞` | Lower | Penalizes large outlier errors more strongly than MAE; compare against the target column's standard deviation. |
+| **`MAE`** (Mean Absolute Error) | Mean absolute residual `|y − ŷ|` (in original response units) | `0.0–∞` | Lower | More robust to extreme outliers than RMSE; a large `RMSE / MAE` ratio flags heavy-tailed residual errors. |
+| **`R²`** (`Rsquared`, Coefficient of Determination) | Proportion of outcome variance explained by predictions | `≤ 1.0` (0–1 typical in CV correlation form) | Higher | Inspect together with `RMSE` / `MAE` and standardized residuals (`|z| ≥ 1.96`) in [Model diagnostics](../roc-curve-analysis.md) to verify linearity and rule out leverage points. |
+| **Pearson `r`** | Linear correlation between observed (`y`) and predicted (`ŷ`) values | `−1.0–1.0` | Higher (closer to `+1`) | Measures linear association only — invariant to systematic additive shift or scaling bias, so always pair with `RMSE` and the `y = x` identity line. |
+| **Spearman `ρ`** | Rank-order (monotonic) correlation between observed and predicted values | `−1.0–1.0` | Higher (closer to `+1`) | Non-parametric complement to Pearson `r`; confirms preserved patient ordering even with skewed targets or outliers. |
+
+## Survival (Cox) metrics
+
+Displayed for right-censored time-to-event queues using PANDORA's four built-in Cox engines (`coxnet_lasso`, `coxnet_elastic`, `coxnet_ridge`, `coxph`):
+
+| Metric | What It Measures | Range | Better | Notes & Cautions |
+| :--- | :--- | :--- | :--- | :--- |
+| **Harrell's `C-index`** (`CIndex`, Concordance Index) | Fraction of all comparable patient pairs where the individual with the higher predicted risk score experienced the event earlier | `0.0–1.0` (`0.5` = chance) | Higher | Survival analog of AUROC accounting for right-censoring. Primary ranking metric across Step 2, `Concordance Benchmark`, and external validation. |
+| **Log-rank `p`** (`LogRankPValue`) | Non-parametric chi-square test comparing Kaplan-Meier survival curves between **High-risk** and **Low-risk** strata | `0.0–1.0` | Lower | PANDORA stratifies test and external cohorts using the **frozen training-median linear-predictor cutoff** (never tuned on the test set) to avoid optimistic post-hoc cutpoint bias. |
+| **Hazard Ratio (`HR`) + 95% Wald CI** | Relative instantaneous event rate between High-risk vs. Low-risk strata (in KM views) or per-unit / per-1-SD score increase (in `Cox HR Forest` and [Confounder independence audit](../confounder-audit.md)) | `> 0` (`1.0` = no effect) | Farther from `1.0` (`> 1` higher hazard; `< 1` protective) | Displayed on a logarithmic axis so `HR = 0.5` and `HR = 2.0` sit symmetrically around `1.0`. Wide CIs reflect low observed event counts (`nEvents`). |
+| **Proportional-hazards `cox.zph` test** | Schoenfeld-residual test evaluating whether the hazard ratio stays constant across follow-up time | `p` in `0.0–1.0` | Non-significant (`p ≥ 0.05`) | Reported inside [Confounder independence audit](../confounder-audit.md) (`survival::cox.zph`). A significant global `p < 0.05` warns that predictor effects vary over time (e.g., strong early separation that converges late). |
+
+## Practical checklist for judging a model
+
+1. **Match the metric to the biology and cost:** Use `PR-AUC`, `Balanced Accuracy`, `F1`, and `Kappa` alongside `AUROC` when classes are imbalanced; favor `Sensitivity` for screening and `Specificity` / `PPV` for confirmatory selection.
+2. **Prioritize unseen data and gap size:** Trust holdout and external-cohort metrics over training CV scores, and investigate any `train_test_gap > 0.12`.
+3. **Clear the statistical null:** On small test splits, require accuracy above the Combrisson-Jerbi exact cutoff and confirm signal with a Permuted Null Twin or [Permutation & sample-size forecast](../permutation-and-sample-size.md).
+4. **Never rely on a single number:** Combine discrimination (`AUROC` / `R²` / `C-index`), calibration (`Brier` / `ECE` / `RMSE`), clinical net benefit (`DCA`), and multivariable independence ([Confounder independence audit](../confounder-audit.md)).
+
+## References
+
+* Combrisson, E., & Jerbi, K. (2015). Exceeding chance level by chance: The caveat of theoretical chance levels in brain signal classification and statistical assessment of decoding accuracy. *Journal of Neuroscience Methods*, 250, 126–136.
+* Beyer, W. H. (2002). *CRC Standard Mathematical Tables and Formulae* (31st ed.). CRC Press.
+* Dodge, Y. (2008). *The Concise Encyclopedia of Statistics*. Springer.
+* Everitt, B. S., & Skrondal, A. (2010). *The Cambridge Dictionary of Statistics*. Cambridge University Press.
+* Kotz, S., et al., eds. (2006). *Encyclopedia of Statistical Sciences*. Wiley.

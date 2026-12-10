@@ -1,120 +1,79 @@
 ---
-description: >-
-  Allows user to investigate how the variables contribute to the principal
-  component analysis (PCA).
+description: "Interpret PCA/MCA variable correlation circles, cos² representation quality, percent contributions, and dimdesc."
+icon: arrows-up-down-left-right
 ---
 
 # Variables
 
-This sub-tab focuses on the **relationship between your original variables (columns) and the principal components (PCs)** that were calculated. It helps you understand which variables drive the variance captured by each PC and how well the variables are represented in the reduced PCA space.
+The **Variables** sub-tab (`tab_variables`) inside [PCA & MCA analysis](../pca-analysis.md) connects the abstract principal components back to your original biomedical measurements. Use it to see which variables move together, how faithfully each marker is projected onto the chosen 2D plane (`X axis` vs. `Y axis`), which features contribute the largest share of variance to each component, and which correlations with `Dim.1` and `Dim.2` are statistically significant.
 
-<figure><img src="../../../.gitbook/assets/PCA_Variables_annotated_v2.png" alt=""><figcaption></figcaption></figure>
+All graphics in this sub-tab respect the active **X axis** / **Y axis** selectors (`PC1`–`PC10`), use automatic `ggrepel` label placement when available to curb overlapping text, render to vector **SVG** (with **Zoom**, **PNG**, **SVG**, and **+ Pin** viewer actions), and work in both `PCA` (`fviz_pca_var`) and `MCA` (`fviz_mca_var`) modes.
+
+## Reading the geometry at a glance
+
+In a standardized `PCA` correlation circle, each original variable is drawn as an arrow radiating from the origin `(0, 0)` whose coordinates `(x, y)` equal its Pearson correlations with the displayed horizontal and vertical principal components:
+
+* **Arrow length (distance from origin):** Equal to `sqrt(cos²)` on the displayed 2D plane. Arrows reaching close to the outer unit circle (radius `1`, `cos² → 1`) are **well represented** by these two PCs. Short arrows clustered near the origin (`cos² → 0`) carry most of their variance on *other* dimensions not currently plotted — avoid drawing strong conclusions about their relationships from this 2D view alone.
+* **Angle between two long arrows:**
+  * **Small acute angle (near `0°`, same quadrant/direction):** Strong **positive correlation** (`cos(0°) = +1`).
+  * **Right angle (`≈ 90°`, perpendicular / orthogonal):** **Linearly uncorrelated** (`cos(90°) = 0`).
+  * **Opposite directions (`≈ 180°`, across the origin):** Strong **negative correlation** (`cos(180°) = −1`).
+* **Alignment with an axis:** Arrows lying horizontally near `+1` or `−1` drive the X-axis component strongly positively or negatively; vertical arrows drive the Y-axis component.
+
+## Sub-tab visualizations & outputs
+
+The **Variables** view contains three left-side sections (switching to top tabs on compact screens): **Correlation circle(s)**, **Quality of representation**, and **Contributions of variables to PCs** (which also houses **Dimension description**).
 
 {% tabs %}
-{% tab title="1. Correlation circle(s)" %}
-This visualization within the **Variables** sub-tab helps you understand how your original variables relate to the principal components (PCs) and to each other in the reduced PCA space. It's often called a "Correlation Circle" or "Loadings Plot".
+{% tab title="Correlation circle(s)" %}
+Inspect the geometric layout of variables across two views:
 
-PANDORA typically provides two versions of this plot:
+1. **Correlation plot:** Plots variable arrows on the active axes colored continuously by quality of representation (`cos²`) along a teal → gold → orange-red gradient (`#00AFBB` → `#E7B800` → `#FC4E07`). Orange-red arrows near the rim are your highest-fidelity visual anchors; pale teal arrows near the center lie mostly outside the selected plane.
+2. **Correlation plot clustered:** Runs k-means clustering (`kmeans(var$coord, centers = min(3, n_unique_var), nstart = 25)`) on variable coordinates to group features into **up to 3 clusters** colored with your chosen `R Style` ColorBrewer palette — useful for rapidly isolating opposing or orthogonal co-regulated biomarker programs.
 
-1. **Correlation Plot (Colored by Quality):** Variables colored based on how well they are represented in the plot.
-2. **Correlation Plot Clustered:** Variables colored based on cluster analysis performed on their PCA coordinates/loadings.
-
-<div><figure><img src="../../../.gitbook/assets/Correlation Circle_Correlation Plot.png" alt="" width="375"><figcaption><p>Correlation circle colored by Cos2 (Quality)</p></figcaption></figure> <figure><img src="../../../.gitbook/assets/Correlation Circle_Correlation Plot Clustered.png" alt="" width="375"><figcaption><p>Correlation circle colored by Cluster</p></figcaption></figure></div>
-
-#### How to Interpret the Correlation Circle
-
-* **Variables as Arrows:** Each arrow represents one of your original variables. The endpoint of the arrow shows the variable's coordinates on the chosen principal components (typically PC1 on the X-axis and PC2 on the Y-axis).
-* **Correlation with PCs:**
-  * Variables with arrows pointing strongly towards the right have high positive correlations with PC1.
-  * Variables pointing strongly towards the left have high negative correlations with PC1.
-  * Variables pointing strongly upwards have high positive correlations with PC2, and downwards indicate negative correlations with PC2.
-* **Relationship Between Variables:**
-  * **Positively Correlated:** Variables whose arrows point in roughly the **same direction** are positively correlated with each other.
-  * **Negatively Correlated:** Variables whose arrows point in roughly **opposite directions** (across the origin) are negatively correlated with each other.
-  * **Uncorrelated:** Variables whose arrows are roughly **perpendicular (90 degrees)** are likely uncorrelated.
-* **Quality of Representation (Distance from Origin):**
-  * The **further** an arrow extends from the origin (center), the **better** that variable's variance is represented by the two principal components shown in the plot. Variables close to the origin are not well represented in this specific 2D view (their variance might be explained by other PCs not plotted).
-
-#### Specific Plot Types
-
-1. **Correlation Plot (Colored by cos2):**
-   * In this version, the color of each arrow typically indicates its **quality of representation (cos2)** on the factor map (the current plot).
-   * Warmer colors (like red/orange) usually signify higher cos2 values, meaning the variable is well-represented in this plot. Cooler colors (like blue/green) indicate lower cos2 values.
-2. **Correlation Plot Clustered:**
-   * This plot applies a clustering algorithm (like k-means) to the variables based on their coordinates (loadings) on the principal components.
-   * Variables are colored according to the cluster they belong to. This helps visually identify groups of variables that have similar profiles or contributions across the principal components.
-
-#### Download Options
-
-You can usually download these plots as SVG files (recommended for scalability) or right-click to save them as PNG images directly from PANDORA.
+<figure><img src="../../../.gitbook/assets/discovery-pca-variables-circle.png" alt="PCA Variables Correlation Circle colored by cos² quality of representation using teal, gold, and orange-red arrows inside the PCA Analysis Workbench"><figcaption><p>Variables correlation circle (cos²): arrow angles capture pairwise correlations while arrow length and warmer coloring denote stronger representation on the displayed principal components.</p></figcaption></figure>
 {% endtab %}
 
-{% tab title="2. Quality of representation" %}
-This section within the **Variables** sub-tab provides plots that specifically focus on the **quality of representation (cos2)** for each variable in the principal component analysis. This helps you understand how well the variance of each original variable is captured by the principal components you are examining (typically the first few).
+{% tab title="Quality of representation (cos²)" %}
+A variable's **squared cosine (`cos²`)** on dimension `i` is its squared coordinate (squared loading correlation in standardized PCA). Summing a variable's `cos²` across **all** extracted principal components equals **`1.0`**, so `cos²` on `(Dim X, Dim Y)` measures the exact fraction of that variable's variance preserved inside the 2D projection.
 
-#### Plots for Assessing Variable Quality
+Two views are available:
 
-1.  **Variable Representation per Dimension (Dot Plot / Heatmap):**
+1. **Correlation plot (`cos²` matrix):** A diverging `RdBu` `corrplot` dot matrix (`is.corr = FALSE`) showing each variable's `cos²` across individual dimensions side by side. When a dataset contains **more than 50 variables**, PANDORA caps the matrix to the **top 50 rows** scored by summed `cos²` on the first two dimensions (`Top 50 of N`) so labels stay legible.
+2. **Bar plot (`Variables cos² Bar Plot`):** Flipped horizontal bar chart (`factoextra::fviz_cos2`) ranking variables by their summed `cos²` across the two currently selected axes (`X axis` + `Y axis`), automatically capped at the **top 30 variables** when more than 30 exist.
 
-    * **What it shows:** This plot displays how strongly each variable (listed on the Y-axis) contributes to or is represented by each selected principal component/dimension (listed on the X-axis, though sometimes only the first few are shown).
-    * **How to read it:**
-      * The color and/or size of the dot at the intersection of a variable and a dimension indicates the strength of the relationship (often the squared coordinate or contribution).
-      * Darker/larger dots (e.g., dark red in the example) indicate a stronger representation or contribution of that variable to that specific dimension.
-      * Lighter/smaller dots (e.g., dark blue) indicate a weaker representation.
-      * The color bar/legend shows the scale for these values (often related to squared coordinates or contributions).
-    * **Use:** Quickly identify which variables are most strongly associated with each individual principal component.
-
-    <figure><img src="../../../.gitbook/assets/Quality of representation_Correlation plot.png" alt="" width="375"><figcaption></figcaption></figure>
-2.  **Total Quality of Representation (Bar Plot):**
-
-    * **What it shows:** This bar plot displays the overall quality of representation (total `cos2`) for each variable, summed across the selected principal components (usually the ones plotted, e.g., Dim 1 and Dim 2). Variables are typically sorted from highest cos2 to lowest.
-    * **How to read it:**
-      * Variables with **longer bars** (higher `cos2` values) are well-represented by the selected principal components. Their position in the **Variables Plot (Correlation Circle)** is reliable, and they will appear further from the origin.
-      * Variables with **shorter bars** (lower `cos2` values) are poorly represented by the selected PCs. Their position in the Correlation Circle (often close to the origin) might be misleading, as most of their variance lies in other dimensions.
-    * **Use:** Identify which variables are adequately captured by your main PCA dimensions and which ones are not. This helps validate interpretations made from the Correlation Circle.
-
-    <figure><img src="../../../.gitbook/assets/Quality of representation_Bar plot.png" alt="" width="375"><figcaption></figcaption></figure>
+{% hint style="tip" %}
+Use the `cos²` dot matrix whenever an important biomarker looks tiny near the origin of the `PC1` vs. `PC2` circle — scanning rightward quickly reveals whether that marker actually lives cleanly on `PC3`, `PC4`, or `PC5`.
+{% endhint %}
 {% endtab %}
 
-{% tab title="3. Contribution of variables to PCs" %}
-This section within the **Variables** sub-tab focuses on how much each original variable **contributes** to the variance captured by the principal components (PCs). Identifying high-contribution variables is crucial for interpreting what biological or experimental factors each PC represents.
+{% tab title="Contributions to PCs (percent)" %}
+A variable's **contribution (`contrib`)** measures the percentage of a given principal component's variance (`eigenvalue`) accounted for by that variable. Within any single dimension `i`, contributions sum to **`100%`**:
 
-#### Plots for Assessing Variable Contribution
+* `contrib(j, i) = 100 × cos²(j, i) / Σ cos²(·, i)`
+* **Expected average contribution reference line (`100% / p`):** If all `p` active variables contributed uniformly to a component (or set of components), each would contribute exactly **`100% / p`**. For example, with `p = 20` variables, the uniform baseline is **`5.0%`**; with `p = 50` variables, it is **`2.0%`**. On the horizontal bar plot, `factoextra::fviz_contrib` draws a **dashed red reference line** at this expected threshold — variables extending beyond that line carry **above-average influence** on the displayed axes.
 
-1.  **Contribution per Dimension (Dot Plot / Heatmap):**
+Three graphical views are provided:
 
-    * **What it shows:** Similar to the quality plot, this displays the contribution of each variable (Y-axis) to each specific principal component/dimension (X-axis).
-    * **How to read it:**
-      * The color and/or size of the dot represents the **percentage contribution** of that variable to the variance of that specific dimension.
-      * Darker/larger dots (e.g., dark red) indicate a higher contribution. Variables with high contributions heavily influence the direction and variance of that PC.
-      * Lighter/smaller dots (e.g., dark blue) indicate a lower contribution.
-      * The legend/color bar shows the contribution percentage scale.
-    * **Use:** Identify the key variables driving the variance for each individual PC.
+1. **Correlation plot (`Variable Contributions Matrix (%)`):** Dot matrix displaying percentage contribution per variable across each dimension (capped at the **top 50 variables** when `p > 50`).
+2. **Bar plot (`Top Variable Contributions Bar Plot`):** Flipped horizontal bar chart displaying the **top 10 contributing variables** combined across the selected `X axis` and `Y axis`, overlaid with the dashed red `100% / p` expected average cutoff line.
+3. **Correlation Circle (by Contribution):** Draws the standard correlation circle with arrows colored continuously from teal (`#00AFBB`, lower contribution) through gold (`#E7B800`) to orange-red (`#FC4E07`, highest contribution) so direction, correlation structure, and axis weight read together.
 
-    <figure><img src="../../../.gitbook/assets/Contribution of variables to PCs_Correlation plot.png" alt="" width="375"><figcaption><p>Dot plot showing variable contribution per dimension</p></figcaption></figure>
-2.  **Top Contributing Variables (Bar Plot):**
+<figure><img src="../../../.gitbook/assets/discovery-pca-variables-contrib.png" alt="Horizontal bar plot of top 10 contributing variables to the selected PCA dimensions with percentage contributions and dashed red reference line indicating the uniform expected threshold"><figcaption><p>Top Variable Contributions bar plot ranking the 10 strongest drivers across the active PC pair against the dashed red 100% / p expected average contribution reference line.</p></figcaption></figure>
+{% endtab %}
 
-    * **What it shows:** This bar plot highlights the variables with the highest contribution, typically summed across the selected principal components (e.g., Dim 1 and 2). Often, only the top N (e.g., top 10) contributing variables are shown, sorted from highest contribution to lowest.
-    * **How to read it:**
-      * Variables with **longer bars** contribute more to the variance captured by the selected dimensions. These are the most influential variables for the overall structure seen in the PCA plot (like the Individuals plot).
-      * The **dashed red line** often indicates the expected average contribution level if all variables contributed equally. Variables extending beyond this line contribute more than average.
-    * **Use:** Quickly identify the most important variables driving the separation or patterns observed in your main PCA plots (e.g., PC1 vs PC2).
+{% tab title="Dimension description (dimdesc)" %}
+Located as the fourth panel inside **Contributions of variables to PCs**, **Dimension description** runs `FactoMineR::dimdesc()` (significance threshold `proba = 0.05`) to test formally which original variables correlate significantly with the principal axes.
 
-    <figure><img src="../../../.gitbook/assets/Contribution of variables to PCs_Bar plot.png" alt="" width="375"><figcaption><p>Bar plot showing top contributing variables to selected dimensions</p></figcaption></figure>
-3.  **Correlation Circle (Colored by Contribution):**
-
-    * **What it shows:** This is the same Variables Plot (Correlation Circle) as described before, but here the arrows representing variables are colored based on their **contribution** level (summed across the displayed PCs).
-    * **How to read it:**
-      * Warmer colors (like red/orange) typically indicate higher contributing variables.
-      * Cooler colors (like blue/green) indicate lower contributing variables.
-      * Interpret the direction and length of arrows as described previously (correlation with PCs, relationship between variables, quality of representation). The color adds information specifically about influence.
-    * **Use:** Visualize the relationships _and_ the importance (contribution) of variables simultaneously.
-
-    <figure><img src="../../../.gitbook/assets/Contribution of variables to PCs_Correlation circle.png" alt="" width="375"><figcaption><p>Correlation circle colored by contribution</p></figcaption></figure>
-
-#### 4. Dimension Description (Terminal Output)
-
-* **What it shows:** Provides a text-based output, often focusing on **Principal Component 1 (Dim.1)**. For quantitative variables, it typically lists the correlation coefficient between each variable and PC1, along with the associated p-value for that correlation.
-* **Use:** Get precise numerical values and statistical significance for the relationship between each variable and the primary axis of variation (PC1). This can supplement the visual interpretations from the plots.
+* **What it shows:** Monospace statistical tables for **Dimension 1 (`Dim.1`)** and **Dimension 2 (`Dim.2`)**, listing each significantly associated variable sorted by correlation p-value (rounded to 4 digits):
+  * For quantitative variables (`PCA`), prints the Pearson correlation (`correlation`) with the component score and its exact two-sided `p.value` (showing both strong positive drivers at the top and strong negative drivers at the bottom).
+  * For categorical variables (`MCA`), summarizes overall `R²` variance tests (`quali`) and per-category coordinates (`category`) significantly shifted from zero.
+* **Accessing additional dimensions (`Dim.3`–`Dim.10`):** When you pick higher axes in **PCA Settings**, `dimdesc()` also computes descriptions for those selected axes. Click the red **Download** button in the side panel to save the `.Rdata` archive and inspect the `res.desc` list entries (`Dim.1`, `Dim.2`, and your selected axes) directly in R.
 {% endtab %}
 {% endtabs %}
+
+## Next steps
+
+* Combine variable direction with sample positions on the **Biplot** and lasso cohorts in [Individuals](individuals.md) (and see [Interactive scatter, lasso & Express AutoML](../interactive-scatter-and-lasso.md)).
+* Check whether top-contributing variables on `PC1` or `PC2` track a technical batch/plate rather than biology in [Batch & variance audit (PVCA & ComBat)](batch-variance-audit.md).
+* Save clean vector panels straight into your manuscript zip via the **+ Pin** button and [Publication Figure Pack](../../../general/figure-pack.md).

@@ -1,122 +1,88 @@
 ---
-description: >-
-  Allows user to investigate how the individuals contribute to the principal
-  component analysis (PCA).
+icon: users
+description: Explore individual sample scores, interactive biplots, lasso cohort selection, cos² representation quality, and individual contributions in PCA and MCA.
 ---
 
 # Individuals
 
-This sub-tab focuses on the **results for the individual samples (observations, rows) in your dataset** within the principal component analysis. It helps you visualize how your samples are positioned in the reduced PCA space and understand their relationships based on the principal components.
+The **Individuals** sub-tab displays principal component results for individual samples (observations / rows) across both **PCA** (`FactoMineR::PCA` for continuous numeric features) and **MCA** (`FactoMineR::MCA` for categorical features). PANDORA supports PCA and MCA only (Factor Analysis of Mixed Data, FAMD, is not included).
 
-<figure><img src="../../../.gitbook/assets/PCA_Individuals_annotated_v2.png" alt=""><figcaption></figcaption></figure>
+Use this view to locate sample subgroups, inspect potential outliers, overlay variable loading vectors onto sample coordinates, evaluate how reliably each sample is projected onto the chosen axes (`cos²`), and send lasso-selected cohorts directly into differential testing or Express AutoML.
+
+## Workbench View Modes & Styling
+
+The **PCA Analysis Workbench** header opens in **`Interactive`** mode by default and provides three display states across the scatter views (`All individuals`, `Grouped`, `Biplot`, and `Contribution map`):
+
+| Control | Purpose |
+| :--- | :--- |
+| **`Interactive`** *(default)* | Renders the live ECharts scatter plot with hover tooltips, pan/zoom, instant **`Color by`** switching, optional loading vectors, and lasso cohort selection. |
+| **`Publication`** | Displays the static, server-rendered R (`factoextra` / `ggplot2`) figure with optional confidence/concentration ellipses and shaded feature arrows. |
+| **`Split`** | Places `Interactive` and `Publication` panes side by side (automatically hidden on viewports narrower than 960 px). |
+| **`R Style`** | Opens the right-hand slide-over drawer to adjust publication **Theme**, **Color** palette, **Font size**, **Point size**, **Label size**, **Ellipse alpha**, **Ratio**, **Plot size**, and the **Show confidence ellipses** toggle. Click **`Apply & Re-render`** inside the drawer to update server-rendered outputs. |
+| **`Batch & PVCA`** | Shortcut button that jumps straight to the [Batch & Variance Audit (PVCA)](batch-variance-audit.md) sub-tab. |
+| **`Re-render`** | Forces a fresh server computation, bypassing the local plot cache. |
+
+Inside every interactive scatter pane, the toolbar lets you:
+
+- Change coloring instantly with the **`Color by`** selector (for example `cos2`, `contrib`, or any selected metadata grouping variable) without re-running R.
+- Toggle **`Show Loadings`** to overlay normalized variable loading vectors onto the live sample scatter plot.
+- Switch pointer modes between **`Pan / Hover`**, **`Box Lasso`**, and **`Polygon Lasso`**, or restore the viewport with **`Reset Zoom`**. Dragging a lasso launches the cohort inspector (single-cohort **Cohort A vs. Rest** or dual-lasso **Cohort A vs. Cohort B** enrichment tests, effect-size / volcano chart, metadata enrichment, and 1-click **Express AutoML**) — see [Interactive scatter, lasso & Express AutoML](../interactive-scatter-and-lasso.md).
+- Export or collect graphics using **`Export PNG`**, **`SVG`**, or **`+ Pin`** to save the panel into the [Publication Figure Pack](../../../general/figure-pack.md).
+
+<figure><img src="../../../.gitbook/assets/discovery-pca-individuals-interactive.png" alt="PCA Individuals factor map in default Interactive mode showing 223 samples colored by cos² with the Show Loadings toggle, Pan/Hover, Box Lasso, Polygon Lasso, and export toolbar"><figcaption><p><strong>Individuals factor map — All individuals</strong> in default <code>Interactive</code> mode (223 samples from the Yale IMPACT COVID-19 dataset, colored by <code>cos²</code> on Dim 1 vs. Dim 2). The toolbar provides the <code>Show Loadings</code> switch, lasso selection tools, PNG/SVG export, and <code>+ Pin</code> for Figure Pack.</p></figcaption></figure>
+
+## Individuals Sub-Tabs
+
+The left-hand vertical navigation rail inside **Individuals** organizes sample-level plots into three sections: **Individuals factor map**, **Quality of representation**, and **Contributions of individuals to PCs**.
 
 {% tabs %}
-{% tab title="1. Correlation circle(s)" %}
-This section within the **Individuals** sub-tab provides scatter plots visualizing your individual samples (rows) in the reduced principal component space. These plots help identify sample clusters, outliers, and relationships based on the principal components.
+{% tab title="Individuals factor map" %}
+The factor map positions every sample row according to its principal component coordinates on the X and Y axes chosen under **PCA Settings** in the [side panel](../side-panel.md) (PC1 vs. PC2 by default; selectable across retained components up to PC10). Samples lying close together share similar overall profiles across the plotted axes, while samples far from the origin exhibit stronger variation along those dimensions.
 
-_(Note: While sometimes referred to generally, the term "correlation circle" specifically applies to the plot of variables. The plots below show individuals positioned by their PC scores.)_
+Three top-level sub-tabs are available:
 
-#### Available Plots
+1. **All individuals** *(default)* — Colors every sample by its summed **quality of representation (`cos²`)** across the two displayed components (`Color by: cos2`). High-`cos²` samples (brighter yellow in the default viridis scale) are accurately represented in this 2D plane; low-`cos²` samples (dark purple) vary mostly along higher dimensions.
+2. **Grouped** — Enabled when one or more categorical **Grouping variables** are chosen in the side panel, generating a right-hand tab for each grouping column. Points are colored by group membership to reveal whether experimental conditions, phenotypes, or batch labels separate cleanly.
+   - In **`Publication`** and **`Split`** modes, enabling **Show confidence ellipses** inside the **`R Style`** drawer overlays group ellipses (adjusted via **Ellipse alpha**).
+   - **Concentration ellipses** illustrate the general dispersion of individual points within a group (assuming approximate multivariate normality), whereas **confidence ellipses** summarize uncertainty around the group *mean* — well-separated confidence ellipses suggest distinct group centroids along the plotted components.
+3. **Biplot** — Also generates a right-hand tab for each selected **Grouping variable**, pairing grouped individual coordinates with variable loadings so you can evaluate *why* sample groups separate:
+   - In **`Interactive`** mode, the scatter initializes with points colored by the active grouping factor (`sex` in the example below). Turn on the **`Show Loadings`** switch above the toolbar to project normalized feature loading vectors directly onto the interactive canvas while retaining full hover and lasso inspection.
+   - In **`Publication`** and **`Split`** modes, PANDORA draws the grouped `factoextra` biplot overlaying variable arrows shaded by contribution (alongside optional group ellipses).
+   - **Combined reading:** Sample clusters positioned in the same direction as a long variable arrow tend to have elevated values for that variable; clusters positioned opposite the arrow tend to have lower values. Compare closely with the [Variables](variables.md) correlation circle to verify individual feature correlations (`cos²`).
 
-1.  **Individuals Plot (Colored by Quality/cos2):**
-
-    * **What it shows:** A scatter plot where each point represents an individual sample. The X-axis is typically PC1, and the Y-axis is PC2 (though you can change this in the setup). Points are positioned based on their scores on these PCs.
-    * **How to read it:**
-      * **Position:** Samples close to each other in the plot have similar profiles across the selected principal components.
-      * **Color (cos2):** The color of each point indicates its **quality of representation (cos2)** on the plotted dimensions. Warmer colors (e.g., red/orange) usually mean higher quality (the sample's variance is well captured by these PCs), while cooler colors (e.g., blue/green) mean lower quality. Points with high cos2 are reliably positioned; points with low cos2 might be better represented in other dimensions.
-      * **Distance from Origin:** Similar to variables, individuals further from the origin generally have a stronger signal or variance captured by the plotted PCs (often correlated with higher cos2).
-
-    <figure><img src="../../../.gitbook/assets/Individuals_Correlation circles_Circle.png" alt="" width="375"><figcaption><p>Individuals scatter plot colored by cos2</p></figcaption></figure>
-2.  **Grouped Individuals Plot:**
-
-    * **What it shows:** The same scatter plot as above, but points are colored and/or shaped based on the **Grouping Variable** you selected during the PCA setup (e.g., treatment group, cell type).
-    * **How to read it:**
-      * **Groups:** Visually assess if samples belonging to the same group cluster together. Clear separation between groups suggests the principal components capture variance related to that grouping factor.
-      * **Ellipses:** Often, concentration or confidence ellipses are drawn around each group.
-        * **Concentration Ellipses:** Show the general spread of points within a group (e.g., covering \~95% of the points assuming multivariate normality).
-        * **Confidence Ellipses:** Represent the confidence interval for the _mean_ of each group. Non-overlapping confidence ellipses suggest a statistically significant difference between the group means along the plotted dimensions. (You can toggle ellipses on/off in the setup).
-
-    <figure><img src="../../../.gitbook/assets/Individuals_Correlation circles_Grouped.png" alt="" width="375"><figcaption><p>Individuals scatter plot colored by grouping variable with ellipses</p></figcaption></figure>
-3.  **Biplot:**
-
-    * **What it shows:** This powerful plot **overlays** the **Variables Plot (arrows)** onto the **Individuals Plot (points, usually grouped)**. It allows you to visualize the relationship between samples, variables, and principal components simultaneously.
-    * **How to read it:**
-      * **Points (Individuals):** Interpret as in the Grouped Individuals Plot (position based on PC scores, color/shape by group).
-      * **Arrows (Variables):** Interpret as in the Variables Plot (direction shows correlation with PCs and other variables, length relates to quality/contribution). Arrow colors often indicate contribution or quality.
-      * **Combined Interpretation:** You can infer _why_ individuals or groups are positioned where they are. For example, if a group of samples is located in the top-right quadrant, look for variable arrows also pointing strongly in that direction – those variables likely have high values in that sample group. Similarly, samples positioned opposite to a variable arrow likely have low values for that variable.
-      * **Ellipses:** Show group distributions for the individuals, as in the Grouped plot.
-
-    <figure><img src="../../../.gitbook/assets/Individuals_Correlation circles_Biplot.png" alt="" width="375"><figcaption><p>PCA Biplot showing individuals (points) and variables (arrows)</p></figcaption></figure>
+<figure><img src="../../../.gitbook/assets/discovery-pca-individuals-biplot.png" alt="PCA Individuals Biplot sub-tab grouped by sex in Interactive mode showing 223 colored points and the Show Loadings switch for overlaying feature vectors"><figcaption><p><strong>Individuals factor map — Biplot</strong> sub-tab for the <code>sex</code> grouping variable (223 samples). Toggle <strong>Show Loadings</strong> on to overlay feature vectors directly inside <code>Interactive</code> mode, or switch to <code>Publication</code> / <code>Split</code> to inspect the static contribution-shaded R biplot with optional ellipses.</p></figcaption></figure>
 {% endtab %}
 
-{% tab title="2. Quality of representation" %}
-This section within the **Individuals** sub-tab provides plots focusing on the **quality of representation (cos2)** for each individual sample in the principal component analysis. This helps you understand how well the position of each sample is captured by the principal components you are examining (typically the first few, like PC1 and PC2).
+{% tab title="Quality of representation (cos²)" %}
+The squared cosine (`cos²`) quantifies how faithfully each individual sample is represented by a given component (or pair of components). For any single sample, `cos²` equals the squared coordinate divided by the squared Euclidean distance from the origin, and the values across **all** components sum to `1`.
 
-#### Plots for Assessing Individual Quality
+Two `PlotViewer` views are provided (each with zoom, PNG/SVG download, and `+ Pin`):
 
-1.  **Individual Representation per Dimension (Dot Plot / Heatmap):**
-
-    * **What it shows:** This plot displays how well each individual sample (listed on the Y-axis) is represented by each selected principal component/dimension (listed on the X-axis).
-    * **How to read it:**
-      * The color and/or size of the dot at the intersection of an individual and a dimension indicates the quality (`cos2`) of that individual's representation on that _single_ dimension.
-      * Darker/larger dots (e.g., dark red) indicate a higher `cos2` value, meaning that dimension captures a significant portion of that individual's variance.
-      * Lighter/smaller dots (e.g., dark blue) indicate a lower `cos2` value for that dimension.
-      * The color bar/legend shows the `cos2` value scale.
-    * **Use:** See which specific dimensions are most important for representing particular individuals.
-
-    <figure><img src="../../../.gitbook/assets/Individuals_Quality of representation_Correlation plotpng.png" alt="" width="375"><figcaption><p>Dot plot showing individual representation (cos2) per dimension</p></figcaption></figure>
-
-
-2.  **Total Quality of Representation (Bar Plot):**
-
-    * **What it shows:** This bar plot displays the overall quality of representation (total `cos2`) for each individual sample, summed across the selected principal components (usually the ones plotted, e.g., Dim 1 and Dim 2). Individuals are typically sorted from highest `cos2` to lowest.
-    * **How to read it:**
-      * Individuals with **longer bars** (higher total `cos2`) are well-represented by the selected principal components. Their position in the **Individuals Plot** scatter plot is reliable. These individuals often appear further from the origin in the scatter plot.
-      * Individuals with **shorter bars** (lower total `cos2`) are poorly represented by the selected PCs. Their position in the scatter plot (often closer to the origin) might be less informative, as most of their variance lies in other dimensions.
-    * **Use:** Identify which individuals' positions in the main PCA scatter plot are most reliable and which ones might be better explained by other principal components.
-
-    <figure><img src="../../../.gitbook/assets/Individuals_Quality of representation_Bar plot.png" alt="" width="375"><figcaption><p>Bar plot showing total quality of representation (cos2) per individual</p></figcaption></figure>
+1. **Correlation plot** (*Individuals Quality of Representation (cos² matrix)*) — A dot-matrix plot listing individual samples along one axis and principal components along the other. Larger, more intensely shaded circles mark the specific dimensions that capture most of each sample's variance.
+2. **Bar plot** (*Individuals cos² Bar Plot*) — Displays each individual's cumulative `cos²` summed across the displayed components (for example Dim 1 + Dim 2), ordered from highest to lowest.
+   - **Tall bars (high total `cos²`):** Sample positions on the 2D factor map are reliable; these samples usually sit farther from the origin.
+   - **Short bars (low total `cos²`):** Most of the sample's variance resides in later components (such as PC3 or PC4). Switch the displayed PC X/Y axes in **PCA Settings** before drawing conclusions about closely spaced origin-adjacent points.
 {% endtab %}
 
-{% tab title="3. Contributions of variables to PCs" %}
-### PCA Analysis: Individuals - Contribution to Principal Components
+{% tab title="Contributions of individuals to PCs" %}
+Contribution scores measure the **percentage of variance** on each principal component explained by each individual sample (summing to 100% per component across all *n* samples). Reviewing contributions distinguishes broad biological gradients driven by whole cohorts from axes tilted by a handful of extreme outliers.
 
-This section within the **Individuals** sub-tab focuses on how much each individual sample **contributes** to the variance captured by the principal components (PCs). Identifying high-contribution individuals can help spot outliers or understand which samples most strongly influence the direction of the principal axes.
+Three inner sub-tabs are provided:
 
-#### Plots for Assessing Individual Contribution
-
-1.  **Contribution per Dimension (Dot Plot / Heatmap):**
-
-    * **What it shows:** This plot displays the contribution of each individual sample (listed on the Y-axis) to each specific principal component/dimension (listed on the X-axis).
-    * **How to read it:**
-      * The color and/or size of the dot represents the **percentage contribution** of that individual to the variance of that specific dimension.
-      * Darker/larger dots (e.g., dark red) indicate a higher contribution. Individuals with high contributions have a strong influence on that PC's orientation.
-      * Lighter/smaller dots (e.g., dark blue) indicate a lower contribution.
-      * The legend/color bar shows the contribution percentage scale.
-    * **Use:** Identify which specific individuals are most influential for each individual principal component.
-
-    <figure><img src="../../../.gitbook/assets/Individuals_Contribution of variables to PCs_Correlation plot.png" alt="" width="375"><figcaption><p>Dot plot showing individual contribution per dimension</p></figcaption></figure>
-2.  **Top Contributing Individuals (Bar Plot):**
-
-    * **What it shows:** This bar plot highlights the individuals with the highest contribution, typically summed across the selected principal components (e.g., Dim 1 and 2). Often, only the top N (e.g., top 10) contributing individuals are shown, sorted from highest contribution to lowest.
-    * **How to read it:**
-      * Individuals with **longer bars** contribute more to the variance captured by the selected dimensions. These might be outliers or represent extreme points within the data distribution along these axes.
-      * The **dashed red line** often indicates the expected average contribution level if all individuals contributed equally. Individuals extending beyond this line contribute more than average.
-    * **Use:** Quickly identify the most influential samples (potential outliers or key representatives) for the patterns observed in the main PCA plots.
-
-    <figure><img src="../../../.gitbook/assets/Individuals_Contribution of variables to PCs_Bar plot.png" alt="" width="375"><figcaption><p>Bar plot showing top contributing individuals to selected dimensions</p></figcaption></figure>
-3.  **Individuals Plot (Colored by Contribution):**
-
-    * **What it shows:** This is the standard **Individuals Plot** (scatter plot of samples based on PC scores), but the points representing individuals are colored based on their **contribution** level (summed across the displayed PCs).
-    * **How to read it:**
-      * Warmer colors (like red/orange) typically indicate higher contributing individuals.
-      * Cooler colors (like blue/green) indicate lower contributing individuals.
-      * Interpret the position of points as usual (based on PC scores, revealing clusters or spread). The color adds information specifically about which individuals most strongly influence the PCs shown. Individuals far from the origin _and_ brightly colored (high contribution) are particularly influential.
-    * **Use:** Visualize sample positions and their influence simultaneously. Helps confirm if visually distant points (potential outliers) are indeed high contributors.
-
-    <figure><img src="../../../.gitbook/assets/Individuals_Contribution of variables to PCs_Other.png" alt="" width="375"><figcaption><p>Individuals scatter plot colored by contribution</p></figcaption></figure>
+1. **Correlation plot** (*Individual Contributions Matrix (%)*) — Dot matrix displaying each sample's percentage contribution to every retained dimension separately, pinpointing which rows pull individual axes such as PC1 versus PC2.
+2. **Bar plot** (*Top Individual Contributions Bar Plot*) — Highlights the **top 10 individuals** contributing the most to the currently displayed pair of dimensions. A dashed reference line marks the uniform expected contribution (`100 / n`%) that would occur if every sample influenced the axes equally; bars substantially above that line warrant outlier or data-quality review.
+3. **Contribution map** (*Individuals Factor Map (by Contribution)*) — Displays the sample scatter plot with **`Color by: contrib`** active by default, supporting **`Interactive`**, **`Publication`**, and **`Split`** modes. Samples that are both far from the origin *and* brightly colored exert the strongest leverage on axis orientation. Use **`Box Lasso`** or **`Polygon Lasso`** to inspect which features separate high-leverage samples from the rest of the cohort.
 {% endtab %}
 {% endtabs %}
 
+{% hint style="tip" %}
+If a single technical artifact or suspected batch separates samples dramatically on PC1–PC2, switch to [Batch & Variance Audit (PVCA)](batch-variance-audit.md) to quantify variance explained by plate, batch, or metadata factors before filtering samples or modeling.
+{% endhint %}
 
+## Related Pages
 
+- [PCA analysis overview](../pca-analysis.md) — Selecting PCA vs. MCA, PC axes, preprocessing, and column filters.
+- [Bartlett's sphericity](bartletts-sphericity.md) & [Eigenvalues / Variances](eigenvalues-variances.md) — Suitability diagnostics and scree cutoff selection.
+- [Variables](variables.md) — Correlation circles, variable `cos²`, and top loadings per dimension.
+- [PCA Output](pca-output.md) — Console summary tables, row-index alignment, and `.Rdata` / `CSV` exports.
+- [Interactive scatter, lasso & Express AutoML](../interactive-scatter-and-lasso.md) — Full guide to lasso enrichment testing and launching quick models from selected points.

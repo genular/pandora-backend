@@ -1,107 +1,107 @@
 ---
-description: Enables users to analyze correlations between variables within a dataset.
+description: "Quantify and visualize pairwise Pearson, Spearman, and Kendall correlations with significance and clustering."
 icon: chart-bullet
 ---
 
 # Correlation
 
-Use the **Correlation** tab to explore relationships between variables in your dataset. PANDORA creates correlograms (correlation plots) that help you visualize these connections.
+Use the **Correlation** tab (`correlationTab`) to measure pairwise associations across numeric features, uncover co-regulated biomarker blocks, check statistical significance with Benjamini-Hochberg (BH) false discovery rate adjustment, and flag redundant collinear predictors before training machine learning models.
 
-You can easily see the strength and direction (positive or negative) of correlations between variables. Additionally, you can check the statistical significance (p-values) of these relationships to understand how reliable they are.
+## Correlation Matrix Workbench & KPI strip
 
-<figure><img src="../../.gitbook/assets/Correlation_main_page.png" alt=""><figcaption></figcaption></figure>
+Four responsive KPI cards summarize the active correlation run across the top of the stage:
+
+1. **Features Analyzed** — Number of numeric columns included (noting either `Manually selected` or the active `First (n) numeric cutoff`).
+2. **Method** — Active coefficient (`Pearson`, `Spearman`, or `Kendall`) with the selected matrix order (`Order: original | AOE | FPC | hclust | alphabet`).
+3. **Top |r| Pair** — Highest-magnitude off-diagonal correlation coefficient (color-coded rose for `|r| ≥ 0.7`, amber for `0.4 ≤ |r| < 0.7`, green for `< 0.4`) with both variable names underneath.
+4. **Missing Handling** — Active R `cor(use = ...)` strategy alongside whether imputation is enabled or how many selected columns contain `NA` values.
+
+Switch between **Interactive** (default), **Publication**, and **Split** views from the stage bar, and click **R Style** to customize publication `corrplot` aesthetics (see [Interactive view vs. Publication `corrplot`](#interactive-view-vs-publication-corrplot)).
+
+## Side-panel setup
+
+The left accordion groups controls into four sections (**Column Selection**, **Preprocessing**, **Correlation Settings**, and **Significance**):
+
+### Column Selection & Preprocessing
+
+* **Columns:** Pick numeric variables explicitly (non-numeric and zero-variance columns are disabled). Leave empty to auto-select up to **First (n) columns** (`2–10,000`, step `10`, default `100`). An inline warning banner appears whenever selected columns contain `NA` values and no imputation step is active.
+* **Correlation Method:**
+  * **Pearson** (`pearson`, default) — Measures **linear** association; most efficient for roughly symmetric continuous measurements without extreme outliers.
+  * **Spearman** (`spearman`) — Rank-based monotonic association; recommended for right-skewed assays, antibody titers, or data with outliers.
+  * **Kendall** (`kendall`) — Rank-concordance measure (`tau`); conservative and well-suited to small samples or many tied ranks.
+* **Preprocessing:** Full conflict-guarded `PreprocessControls` multi-select with all 5 one-click Assay Presets. See [Side panel & preprocessing](side-panel.md).
+
+### Missing-value handling (`NA Action`)
+
+**NA Action** maps directly to the `use` argument of R's `stats::cor()`. PANDORA defaults to **`pairwise.complete.obs`** in the Correlation tab (while Smart Guide's suggested correlation shortcut also applies `pairwise.complete.obs`). Choose carefully when columns contain missing entries and no imputation step is selected:
+
+| `NA Action` option | Exact R `cor()` behavior | When to use |
+| :--- | :--- | :--- |
+| `pairwise.complete.obs` *(default)* | Computes each variable pair `(i, j)` using **all rows where both `i` and `j` are non-missing**. Rows missing unrelated column `k` are preserved for `(i, j)`. | Best general default for biomedical cohorts with scattered missing entries. Note that the resulting matrix is not guaranteed to be strictly positive semi-definite. |
+| `everything` | Uses every row without dropping missing values; **propagates `NA` into every output cell** whenever either variable `i` or `j` contains even a single `NA`. | Use when your matrix is complete (or imputed) and you want any stray `NA` to stay visibly flagged rather than silently omitted. |
+| `all.obs` | Requires **zero `NA` values across the entire selected matrix**; aborts with an error if any missing entry is present. | Strict completeness check for pre-imputed or curated assay panels. |
+| `complete.obs` | Performs **listwise (casewise) deletion** — drops every row containing an `NA` in *any* selected variable before computing all pairs; errors if zero complete rows remain. | Ensures every correlation cell is estimated on the exact same sample subset `n` (comparable across cells and positive semi-definite). |
+| `na.or.complete` | Same **listwise deletion** as `complete.obs`, except it returns a matrix filled with `NA` instead of raising an error when no complete rows remain. | Automated exploration across sparse subsets where empty complete-case overlaps should fail gracefully. |
+
+{% hint style="warning" %}
+Do **not** confuse `everything` with `pairwise.complete.obs`. In R, `everything` does **not** perform pairwise deletion — a single missing observation in a feature blanks out its entire row and column in the correlation matrix with `NA`. Select `pairwise.complete.obs` (or add `medianImpute` under **Preprocessing**) whenever incomplete columns are included.
+{% endhint %}
+
+### Matrix ordering (`Reorder Correlation`)
+
+* **Original** (`original`, default) — Preserves the column order from the dataset / selection.
+* **Hierarchical clustering** (`hclust`) — Groups similarly correlated features into coherent diagonal blocks. Reveals two extra controls:
+  * **Method** (9 `corrplot` linkage values): `complete` (default), `ward`, `ward.D`, `ward.D2`, `single`, `average`, `mcquitty`, `median`, and `centroid`.
+  * **Number of Rectangles:** Draws cluster-boundary boxes (`min: 1`, default `3`) over the publication `corrplot` heatmap.
+* **Angular order of the eigenvectors** (`AOE`) — Orders features smoothly by the angular orientation of the first two eigenvectors of the correlation matrix.
+* **First principal component** (`FPC`) — Orders features along the first principal component axis.
+* **Alphabetical** (`alphabet`) — Sorts feature labels alphabetically.
+
+### Significance testing
+
+Expand **Significance** to compute pairwise hypothesis tests alongside the correlation matrix:
+
+* **Significance Test:** Enables p-value computation for each feature pair.
+* **Significance Level:** Alpha threshold `α` (`0–1`, step `0.05`, default `0.05`). Pairs with `p > α` (or BH-adjusted `q > α`) are treated as non-significant.
+* **Insignificant Action:** Controls how non-significant cells appear on the publication `corrplot`:
+  * `pch` *(default)* — Overlays a cross (`×`) glyph over non-significant cells.
+  * `p-value` — Prints the numeric p-value inside non-significant cells.
+  * `blank` — Hides non-significant cells, leaving white space.
+  * `n` — Displays all cells with no masking (no action).
+* **p-value comparisons (BH):** Applies Benjamini-Hochberg false discovery rate adjustment across tested pairs. Always enable BH adjustment before interpreting individual hits in matrices with many features (for example, 20 variables yield 190 unique pairwise tests).
+
+## Interactive view vs. Publication `corrplot`
 
 {% tabs %}
-{% tab title="1. Setup and Settings" %}
-This section details the specific settings available in the **Correlation** tab. For general setup steps like column selection and standard preprocessing, refer to the main documentation sections on Side Panel Options and Preprocessing.
+{% tab title="Interactive matrix" %}
+The default **Interactive** view (`DiscoveryInteractiveCharts`) draws a crisp ECharts correlation heatmap capped at **120 features** for smooth browser responsiveness. (Above 120 features, PANDORA displays a limit notice, automatically reveals the `Top Pairs` table, and switches the canvas gracefully to the publication `corrplot` view — or reduce **First (n) columns** to stay interactive.)
 
-#### 1. Correlation Method
+Key interactive controls:
 
-* In the **Column Selection** area (or a dedicated "Method" section), choose the statistical method used to calculate correlations:
-  * **Pearson:** Standard correlation coefficient, measures linear relationships. Assumes data is normally distributed.
-  * **Kendall:** Rank-based correlation, measures ordinal association. Less sensitive to outliers than Pearson.
-  * **Spearman:** Rank-based correlation, measures monotonic relationships (how well the relationship can be described using a monotonic function). Also robust to outliers.
+* **Right vertical `visualMap` colorbar:** Maps correlations continuously from strong negative (`-1`, cool blue) through `0` (neutral) to strong positive (`+1`, warm red).
+* **`Show r values` toggle:** Overlays rounded correlation coefficients directly inside heatmap cells (best for compact matrices of roughly `≤ 20` features).
+* **Hover tooltip & clicked-pair inspector:** Hover any cell for an immediate readout; **click any cell** to pin its exact comparison strip beneath the canvas (`Feature A vs Feature B · r = … · p = … · q = …`, with **Clear**).
+* **`Top Pairs (N)` explorer:** Click the button in the chart toolbar to toggle a compact ranked table of the strongest off-diagonal correlations ordered by `|r|` (`#`, `Feature A`, `Feature B`, signed `r`, plus `p-value` and `q-value` columns when significance testing is enabled). Clicking any row selects that pair in the readout strip.
+* **SVG** and **+ Pin:** Export the interactive heatmap as a vector `.svg` or add it to the [Publication Figure Pack](../../general/figure-pack.md).
 
-#### 2. Correlation Settings
-
-* **NA Action:** Select how to handle missing values (NAs) during correlation calculation.
-  * The default (`everything`) typically attempts to compute correlations whenever possible pairs of observations exist.
-  * Other options (like `pairwise.complete.obs` or `complete.obs`) might be available, allowing you to use only complete pairs or only rows with no NAs across all selected variables. Refer to standard R `cor()` function documentation for detailed behavior of these options if needed.
-* **Plot Method:** Choose how the correlation values are visualized within the plot matrix:
-  * Options often include `circle`, `square`, `ellipse`, `number`, `shade`, `color`, `pie`. These determine the shape or shading used to represent the correlation strength and direction.
-* **Plot Type:** Select which part of the correlation matrix to display:
-  * `full`: Show the entire square matrix.
-  * `upper`: Show only the upper triangle (excluding the diagonal).
-  * `lower`: Show only the lower triangle (excluding the diagonal).
-* **Reorder Correlation:** Choose how variables are ordered along the axes:
-  * Options might include alphabetical order, or ordering based on clustering results (like Angular Order of Eigenvectors, `AOE`, or First Principal Component, `FPC`), or hierarchical clustering.
-* **Hierarchical Clustering:** If you choose a reordering method based on hierarchical clustering (or enable a specific clustering option):
-  * **Clustering Method:** Select the linkage algorithm (e.g., `ward`, `complete`, `average`) used to build the hierarchy.
-  * **Number of Rectangles (Clusters):** If desired, specify the number of clusters (`k`) to highlight with rectangles drawn on the heatmap, based on cutting the dendrogram.
-
-<figure><img src="../../.gitbook/assets/Correlation_hierarchical_clustering_settings.png" alt=""><figcaption></figcaption></figure>
-
-#### 3. Text Size
-
-* **Axis Text Size:** Adjust the font size for the variable names displayed on the plot axes using `+`/`-` buttons or by entering a numeric value.
+<figure><img src="../../.gitbook/assets/discovery-correlation-interactive.png" alt="Interactive ECharts correlation matrix heatmap with right vertical visualMap colorbar, Show r values toggle, Top Pairs button, SVG and Pin buttons, and clicked-pair statistics hint"><figcaption><p>Interactive correlation heatmap featuring a vertical visualMap scale, inline coefficient overlay toggle, Top Pairs ranking explorer, and click-to-inspect statistics.</p></figcaption></figure>
 {% endtab %}
 
-{% tab title="2. Correlogram" %}
-Interpreting the Correlogram
+{% tab title="Publication corrplot" %}
+The **Publication** view renders R's `corrplot` output as a vector **SVG** suitable for manuscripts. Open the slide-over **`R Style`** drawer (`Corrplot Publication R Style`) to customize layout and uncertainty overlays, then click **Apply & Re-render**:
 
-The main output of the **Correlation** tab is a correlogram, which visually represents the correlation matrix calculated based on your settings.
+* **Plot method** *(when Confidence Interval is OFF)*: `circle` (default), `square`, `ellipse`, `number`, `shade`, `color`, `pie`, or **`mixed`**. Choosing `mixed` reveals independent **Lower Method** and **Upper Method** dropdowns (for example, ellipses in the upper triangle paired with printed coefficients in the lower triangle).
+* **Plot type** *(when Plot method is not `mixed`)*: `full` (complete square matrix, default), `upper` (upper triangle), or `lower` (lower triangle).
+* **Text size:** Scales axis feature labels (`0.2–3.0`, step `0.2`, default `0.4`).
+* **Confidence Interval:** Enables interval visualization around each correlation estimate:
+  * **Confidence Level:** Interval coverage (`0–1`, step `0.05`, default `0.95` for 95% CIs).
+  * **Plotting Method:** `square` (default), `circle`, or `rect`, encoding both lower and upper confidence bounds graphically within each matrix cell.
+* **Significance & `hclust` overlays:** Reflects the **Significance** accordion (`pch` cross-hatching, printed `p-value`, `blank`, or `n`) and draws rectangular cluster borders when `Reorder Correlation` is set to `hclust`.
 
-#### How to Read the Plot
-
-* **Circles:** Each circle represents the correlation between two variables (one on the x-axis, one on the y-axis).
-* **Size:** The **size** of the circle indicates the **strength (magnitude)** of the correlation. Larger circles mean stronger correlations (closer to 1 or -1), while smaller circles mean weaker correlations (closer to 0).
-* **Color:**
-  * **Reddish colors** indicate a **positive correlation** (as one variable increases, the other tends to increase).
-  * **Bluish colors** indicate a **negative correlation** (as one variable increases, the other tends to decrease).
-  * The **intensity** of the color also reflects the strength of the correlation, corresponding to the values shown on the color legend/bar on the right. Darker shades mean stronger correlations.
-
-**Example 1: Few Variables**
-
-<figure><img src="../../.gitbook/assets/Correlation_corr_matrix_correlogram.png" alt=""><figcaption><p>This plot shows correlations between a small number of variables. You can easily see strong positive correlations (large dark red circles) between max_hai_responder and max_iga_responder, and weaker negative correlations (small light blue circles) like between max_hai_responder and h3_v0_seropositive.</p></figcaption></figure>
-
-**Example 2: Many Variables**
-
-<figure><img src="../../.gitbook/assets/Correlation_corr_matrix_largedataset.png" alt=""><figcaption><p>Correlogram handles datasets with many variables effectively. For instance, this example shows how it can reveal distinct blocks of highly correlated variables, which appear as clusters of dark red circles. Such patterns might suggest related genes or biomarkers. You'll also notice areas with minimal correlation, indicated by very small, pale circles.</p></figcaption></figure>
-{% endtab %}
-
-{% tab title="3. Significance" %}
-Beyond just showing the correlation strength, PANDORA allows you to assess the statistical reliability of these correlations.
-
-#### Assessing Significance
-
-You can perform statistical tests to see if the observed correlations are likely real or could have occurred by chance.
-
-* **Enable Significance Test:** Check this option to calculate p-values for each correlation.
-* **Significance Level (alpha):** Set the threshold (e.g., 0.05) to determine statistical significance. Correlations with a p-value _above_ this threshold are considered "insignificant".
-* **Insignificant Action:** Choose how to visually mark correlations that are _not_ statistically significant on the plot:
-  * `pch`: Places a cross (X) over insignificant correlations (see example below).
-  * `p-value`: Displays the p-value number directly on the plot for insignificant correlations.
-  * `blank`: Hides insignificant correlations entirely, leaving blank spaces.
-  * `label_sig`: Adds significance stars (e.g. \*, \*\*, \*\*\*) based on p-value thresholds.
-* **P-value Adjustment (BH):** Select this option to apply the Benjamini-Hochberg correction to the p-values. This is recommended when testing many correlations simultaneously (common in high-dimensional data) to control the false discovery rate.
-
-#### 4. Visualizing Confidence Intervals
-
-You can also visualize the uncertainty around the calculated correlation values.
-
-* **Enable Confidence Interval:** Check this option to calculate and display confidence intervals (CIs) for the correlations.
-* **Confidence Level:** Set the desired confidence level (e.g., 0.95 for a 95% CI). This determines the width of the interval.
-* **CI Plotting Method:** Choose how the confidence interval is represented visually on the plot (often integrated with the main correlation shape). Options might include drawing lines or using different shapes.
-
-#### Example: Significance and CI Visualization
-
-The images below show correlograms where significance testing and confidence intervals are applied.
-
-<figure><img src="../../.gitbook/assets/Correlation_Significant_test_with_hashing_pch.png" alt=""><figcaption><p>In this plot, correlations deemed not statistically significant (at the chosen alpha level, potentially after BH adjustment) are marked with a cross (X). This uses the pch setting for Insignificant Action.</p></figcaption></figure>
-
-**Example with Confidence Intervals Plotted (Square Method):**
-
-<figure><img src="../../.gitbook/assets/Correlation_CI_correlogram.png" alt=""><figcaption><p>This plot visualizes both the correlation (color/size) and its confidence interval. Here, the CI Plotting Method might be set to square or a similar option, where the shape or additional elements represent the calculated interval around the correlation estimate. The specific appearance depends on the chosen method.</p></figcaption></figure>
+<figure><img src="../../.gitbook/assets/discovery-correlation-publication.png" alt="Publication R corrplot matrix with circle glyphs encoding correlation magnitude and direction, right-side color scale, and clustered variable ordering inside the Publication viewer"><figcaption><p>Publication corrplot view rendered to vector SVG from R, configurable via the R Style drawer for glyph encoding, mixed upper/lower triangles, confidence intervals, and p-value masking.</p></figcaption></figure>
 {% endtab %}
 {% endtabs %}
 
+{% hint style="tip" %}
+Pairs with `|r| > 0.85` signal strong collinearity. While regularized models (such as `glmnet`) handle correlated markers gracefully, collinear groups split permutation variable importance and inflate variance in unregularized linear models. Consider adding `corr` (cutoff `0.9`) under [Preprocessing](side-panel.md#active-transforms-16) or auditing collinearity during Stage 3 interpretation.
+{% endhint %}

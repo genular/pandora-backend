@@ -1,47 +1,79 @@
 ---
-description: >-
-  Allows users to perform a variety of analyses to interpret features and their
-  contributions to the model's performance.
+description: Model-agnostic explainable AI powered by iml — 1D PDP/ICE/ALE, Friedman H interactions and 2D surfaces, permutation loss, decision-tree surrogates, and Shapley/LIME waterfalls.
 icon: diagram-project
 ---
 
-# Model interpretation - xAI
+# Model interpretation (xAI)
 
-<figure><img src="../../../.gitbook/assets/Prediction_Model Interpretation_Main_annotated_v2.png" alt=""><figcaption></figcaption></figure>
+The **Model Interpretation** sub-tab provides a modern, model-agnostic explainable AI (**xAI**) workbench built on the R **`iml`** framework. Because every method treats the trained pipeline as a black box taking inputs to predictions, you can inspect linear models, kernel SVMs, random forests, gradient boosters, neural nets, and Cox survival engines on a single unified scale.
+
+## Ranked model bar, toolbar, and KPI strip
+
+* **Ranked model selector bar:** Lists your selected Step 2 learners ordered by performance, marking the top non-flat model with a **trophy** badge and flagging degenerate constant-prediction learners with an amber **`Flat`** guardrail pill. Toggle **`Compare All (N)`** to overlay multiple non-flat models on the same 1D effect plot.
+* **`Target Class` selector *(Classification)*:** Choose which predicted class probability to explain.
+* **Render switcher (`Interactive | Publication | Split`):** Explore responsive interactive ECharts graphics (with `SVG` download and `+ Pin` to the [Publication Figure Pack](../../../general/figure-pack.md)), server-rendered R publication outputs, or both side by side.
+* **`Publication Figure Styling & Advanced Parameters` drawer:** Collapsible RTL drawer exposing ggplot2 theme, color palette, typography, aspect ratio, grid resolution, and sampling settings without cluttering the analysis canvas (see [Side panel & preprocessing](../../discovery/side-panel.md)).
+* **KPI summary strip:** Adapts automatically to the active mode (for example, highlighting cross-model directional consensus, peak interaction strength, 80% global attribution footprint, surrogate fidelity `R²`, or exact additive Shapley closure).
+* **Stale-plot banner:** Whenever you alter model selection, target class, or parameters after computing a chart, a non-blocking banner prompts you to refresh so displayed plots never silently fall out of sync with active controls.
+
+{% hint style="tip" %}
+Computing global H-statistics, 2D surfaces, or Shapley values across dozens of complex models can be expensive. Select a focused group of 2–5 top non-flat learners in Step 2 (and start with consensus-ranked top biomarkers) for snappy turnaround.
+{% endhint %}
+
+## Four stepped interpretation modes
 
 {% tabs %}
-{% tab title="1. Setup analyses" %}
-Users can perform multiple analyses with select features to investigate their contributions to the model. Aside from display settings, which are explained on the[ side panel options](../../discovery/side-panel.md) page, users have two main settings for running these analyses:
+{% tab title="Feature Effects" %}
+Visualizes how varying a single biomarker shifts the model's predicted outcome across its observed range:
 
-* **Vars:** Selects the features to use in the analysis (if applicable).
-* **Analysis:** Choose the analyses to perform on the selected features and generate plots for each.
+* **Effect estimators:**
+  * **`PDP + ICE`** — combines the bold cohort-average **Partial Dependence Plot (PDP)** with thin per-patient **Individual Conditional Expectation (ICE)** trajectories. Parallel ICE lines signal an additive main effect; fanning or crossing lines reveal heterogeneous responses or hidden interactions.
+  * **`Centered c-ICE`** — anchors every subject's ICE curve at the left edge (`0` change from baseline value) so slope heterogeneity and crossover patterns stand out clearly.
+  * **`1D ALE (Unbiased)`** — **Accumulated Local Effects**, preferred when predictors are strongly correlated (common in cytokine panels and gene-coexpression modules) because it avoids evaluating the model on unrealistic extrapolated feature combinations.
+* **Instant client-side layer toggles:** Independently toggle the **mean curve**, individual **ICE lines**, shaded **`25–75% IQR`** band *(available on PDP/c-ICE)*, smooth **`LOESS Trend`** macro overlay, and bottom **`Rug`** distribution ticks indicating true sample density.
+* **Biomarker selection & multi-feature presets:** Click consensus-ranked feature chips directly, use **`Top 3`** or **`Top 5`** quick buttons for small-multiple comparisons, or click **`Screen 2D Interactions →`** whenever heterogeneous ICE slopes hint at an interaction.
+* **Cross-model directional consensus card:** When multiple models are selected, summarizes whether independent algorithm families agree on effect direction (for example, **`5/5 Increase ↑`**).
 
-#### Types of Analysis:
-
-1. **Scatter Plot:** Visualize the relationship between two variables by displaying them as points distributed across a Cartesian plane. They help illustrate how changes in feature values could affect the model's output.
-   * Select two **variables** to compare in this analysis
-2. **Heatmap:** Depicts the interactions between two features by coloring cells according to the model’s output for combinations of feature values, showing how joint variations influence the prediction.
-   * Select **two variables** for this analysis
-3. **ICE Plot** (Individual Conditional Expectation): Visualize the change in the prediction outcome as a feature varies while all other features are held constant, highlighting the marginal effect of each feature
-   1. Select one **variable** to vary in this analysis
-4. **LIME Plot** (Local Interpretable Model-agnostic Explanations): Explain individual predictions by showing which features were most influential, helping to demystify the model’s behavior on a case-by-case basis.
-   * Plots the most influential variables that best explain the individual predictions
-   * &#x20;Green bars indicate that a variable causes an increase in the probability (supports) the model. Red bars indicate that a variable causes a decrease in the probability (contradicts) the model.
-   * Explanation Fit: Measure of how well the linear LIME model matches the region
-5. **Feature Importance:** Illustrates the importance of each feature in the predictive model, showing which features have the most significant impact on the model's predictions.
-6. **Interactive Effects:** Shows the interaction effects between features, highlighting how the combination of different features affects the model's output.
-7. **ALE Plot** (Accumulated Local Effects): Visualize how features impact the prediction on average, focusing on how the model’s output changes when a feature varies over its distribution
-8. **PDP**  (Partial Dependence Plots) **& ICE** (Individual Conditional Expectation) Plot: Show both average and individual feature effects on the model's prediction
-   1. Select variables to compare.
-
-<figure><img src="../../../.gitbook/assets/Model Interpretation_PDP and ICE.png" alt="" width="375"><figcaption></figcaption></figure>
+<figure><img src="../../../.gitbook/assets/exploration-xai-feature-effects.png" alt="Model Interpretation Feature Effects mode showing ranked model pills, PDP plus ICE curve with 25-75 percent IQR shading, LOESS trend, rug ticks, cross-model directional consensus card, and Screen 2D Interactions shortcut"><figcaption><p>Feature Effects mode displaying a 1D PDP + ICE curve with instant IQR, LOESS, and rug overlays alongside the cross-model directional consensus summary.</p></figcaption></figure>
 {% endtab %}
 
-{% tab title="2. Display options" %}
-When a user runs analyses, they will be run for all the currently selected models and all the selected analyses. This is computationally expensive, so select only a few models and analyses at a time for best results. Once results are generated, the user can toggle which results to view.
+{% tab title="Interactions" %}
+Quantifies and maps **non-additive two-way biomarker synergies** (cases where the joint effect of features `X` and `Y` differs from the sum of their individual effects):
 
-* **Select Model:** At the top of the plot, select the model for which to view the analysis results.
-* **Select Analysis:** On the right side-bar, select the analysis for which to view the resulting plot.
+* **Friedman H-statistic ranking:** Switch between **`Overall H`** (share of prediction variance driven by a feature's interactions with *all* other variables) and **`Pairwise H`** (interaction strength between the focal biomarker and each candidate partner). **Click any bar** to load its 2D response surface immediately.
+* **2D response surfaces:** Compare **`2D ALE (Second-Order)`** (pure interaction term unbiased by correlation between `X` and `Y`) against **`2D Joint PDP`** (combined marginal prediction surface). Pick any pair via the **`X × Y`** dropdowns and flip axes with **`Swap`**.
+* **Support overlays:** Enable **`Convex Hull`** to outline the empirical joint data boundary and **`Samples`** to scatter actual holdout observations across the surface — avoid over-interpreting extreme corner colors lying outside the observed convex hull.
+
+<figure><img src="../../../.gitbook/assets/exploration-xai-interactions-2d.png" alt="Model Interpretation Interactions mode combining Friedman H-statistic bar rankings with a 2D response surface overlaid with the empirical Convex Hull and observed holdout samples"><figcaption><p>Interactions mode pairing Friedman H-statistic interaction bars with a clickable 2D ALE / Joint PDP surface overlaid with Convex Hull and holdout sample markers.</p></figcaption></figure>
+{% endtab %}
+
+{% tab title="Global & Surrogate" %}
+Distills complex black-box ensembles into holdout-grounded global attribution rankings and interpretable decision rules across three sub-modes (`Permutation Loss`, `Decision-Tree Surrogate`, or `Combined`):
+
+* **Holdout `Permutation Loss`:** Shuffles one predictor at a time on the holdout set and measures the resulting increase in prediction error (for example, **Brier Score Loss Increase (MSE)** for probabilistic classification). Because it is computed on unseen data, noise features memorized during training stay near `0`. The companion KPI reports the **80% attribution footprint** — how many top features account for 80% of total loss increase. **Click any bar** to open that feature's 1D effect curve in `Feature Effects`.
+* **`Decision-Tree Surrogate`:** Fits a shallow, human-readable regression/classification tree of configurable depth (**`2`**, **`3`**, or **`4`**) directly to the black-box model's predictions, displaying the resulting **fidelity `R²`** (how faithfully the tree mirrors the black box), tree diagram, and leaf-level rule summary table (sample count, cohort share, and black-box mean `[IQR]`).
+* **`Top 3 in Feature Effects`:** One-click shortcut plotting the top three permutation-loss drivers in `Feature Effects`.
+
+<figure><img src="../../../.gitbook/assets/exploration-xai-global-surrogate.png" alt="Model Interpretation Global and Surrogate mode displaying holdout Permutation Loss Increase bars alongside a depth-limited Decision-Tree Surrogate with fidelity R-squared and leaf rule breakdown"><figcaption><p>Global &amp; Surrogate Combined view pairing holdout Permutation Loss Increase with a depth-controlled Decision-Tree Surrogate and fidelity R² metric.</p></figcaption></figure>
+{% endtab %}
+
+{% tab title="Sample Explanations" %}
+Decomposes predictions for **individual patients / holdout samples**, ideal for clinical case review and diagnosing false positives, false negatives, or regression outliers:
+
+* **`Shapley` additive waterfall:** Game-theoretic feature attributions (`φ`) stepping cumulatively from the cohort baseline expectation **`E[f(X)]`** to the individual subject's exact prediction **`f(x)`**. Verifies **`Exact Σφ Closure`** and annotates each bar with the patient's raw measured feature value and cohort percentile.
+* **`LIME` local surrogate:** Fits a sparse weighted linear model in the local neighborhood of the selected patient, contrasting features supporting (`+`) versus contradicting (`−`) the prediction alongside local **Explanation Fit** (`R²`).
+* **`SamplePickerBar`:** Filter holdout observations by cohort chips (e.g., class or error state), search by sample identifier, and activate **side-by-side auto-contrast comparison** to compare the focal sample directly against a contrasting second patient (such as a true responder next to a misclassified non-responder).
+
+<figure><img src="../../../.gitbook/assets/exploration-xai-shapley-waterfall.png" alt="Model Interpretation Sample Explanations mode featuring SamplePickerBar and a Shapley additive waterfall decomposing an individual holdout prediction from baseline E[f(X)] to f(x) with exact closure, feature values, and cohort percentiles"><figcaption><p>Sample Explanations mode displaying an additive Shapley waterfall with Exact Σφ Closure from cohort baseline E[f(X)] to the selected sample's f(x).</p></figcaption></figure>
 {% endtab %}
 {% endtabs %}
 
+## Incoming cross-tab handoffs
+
+`Model Interpretation` automatically activates the right mode, model, feature(s), or sample when triggered from elsewhere in PANDORA:
+
+* [Variable importance & BTM modules](variable-importance.md) → row **`PDP`**, **`Model Heatmap`** cell click, **`Plot PDP / ICE →`**, or **`Explain top 3 in PDP`** → opens **`Feature Effects`**.
+* [SAM differential analysis](sam-analysis.md) → **`Explain Top Hits in PDP →`** or KPI card **`Inspect 1D PDP →`** → opens **`Feature Effects`**.
+* [Model diagnostics (ROC, PR, calibration, DCA & cutoffs)](roc-curve-analysis.md) → `Cutoff & Samples` **`Explain in Shapley →`** or `Residuals & Outliers` point click → opens **`Sample Explanations`** (`Shapley`); `Cox HR Forest` feature click → opens **`Feature Effects`**.
+* [Permutation & sample-size forecast](permutation-and-sample-size.md) → `PLS-DA VIP` / `PLS-R VIP` feature handoff → opens **`Feature Effects`**.
+* [External cohort validation](external-cohort-validation.md) → **`Explain Top Drivers (PDP) →`** → opens **`Feature Effects`**.

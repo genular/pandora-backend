@@ -1,52 +1,54 @@
 ---
-description: >-
-  Allows users to view and investigate the eigenvalues used in the principal
-  component analysis (PCA).
+description: "Inspect the PCA scree plot, eigenvalues, explained variance, and Kaiser criterion to retain key components."
+icon: chart-column
 ---
 
-# Eigenvalues/Variances
+# Eigenvalues & variances
 
-This sub-tab shows the importance of each principal component (PC) calculated during the PCA. It helps you decide how many components are needed to capture most of the information (variance) in your original dataset.
+The **Eigenvalues / Variances** sub-tab (`tab_eigenvalues`) inside [PCA & MCA analysis](../pca-analysis.md) quantifies how much total dataset variance (inertia) each ordered dimension captures. Use it right after rendering PCA to decide how many principal components carry meaningful biological or technical signal versus random noise.
 
-<figure><img src="../../../.gitbook/assets/PCA_Eigenvalues_annotated_v2.png" alt=""><figcaption></figcaption></figure>
+An **eigenvalue (`λ`)** measures the variance projected onto its corresponding principal component. Components are always ranked in strictly descending order (`λ₁ ≥ λ₂ ≥ … ≥ λₖ`), and for standardized `PCA` (`scale.unit = TRUE` across `p` non-constant numeric variables), the eigenvalues sum to `p`.
 
-**Eigenvalue:** A measure of the amount of variance explained by each principal component. Higher eigenvalues correspond to components that capture more variance. By definition, PCs are ordered from highest eigenvalue to lowest.
+<figure><img src="../../../.gitbook/assets/discovery-pca-scree.png" alt="PCA Scree Plot sub-tab rendered inside PCA Analysis Workbench displaying bars of percentage of explained variances connected by a descending line with numeric percentage labels, plus sibling Eigenvalues tab and Zoom, PNG, SVG, and Pin buttons"><figcaption><p>The Scree Plot charts decreasing percentage of explained variances per dimension with data labels, helping locate the elbow while the companion Eigenvalues tab reports running cumulative totals.</p></figcaption></figure>
+
+## Sub-views
 
 {% tabs %}
-{% tab title="1. Scree Plot" %}
-The Scree Plot is a key visualization associated with the **Eigenvalues / Variances** results. It helps you decide how many principal components (PCs) are meaningful and should be retained for further analysis.
+{% tab title="Scree Plot" %}
+Rendered on the server as a vector **SVG** via `factoextra::fviz_eig(analysis_results, addlabels = TRUE)`, styled using your active `R Style` theme, leading palette color, font size, aspect ratio, and plot size:
 
-<figure><img src="../../../.gitbook/assets/Eigenvalues_ScreePlot.png" alt="" width="563"><figcaption><p>Example Scree Plot showing percentage of explained variance per dimension</p></figcaption></figure>
-
-#### What it Shows
-
-* The plot displays the **eigenvalues** or, more commonly, the **percentage of variance explained** (Y-axis) for each principal component (X-axis, labeled as Dimensions).
-* Components are always ordered from left to right by decreasing order of variance explained (PC1 explains the most, PC2 the second most, and so on).
-
-#### How to Interpret It: The Scree Test (Elbow Method)
-
-* **Purpose:** The main goal is to find the point where adding more principal components doesn't significantly increase the explained variance.
-* **Look for the "Elbow":** Examine the plot for a point where the curve bends sharply (like an elbow) and then flattens out.
-  * The components **before** this elbow are generally considered the most important ones to retain, as they capture the majority of the meaningful variance in the data.
-  * Components **after** the elbow often represent noise or smaller amounts of variance and might be discarded for dimensionality reduction.
-* **Example Interpretation:** In the plot above, PC1 explains 11.2% of the variance, PC2 explains 5.8%, and PC3 explains 4.5%. The drop between PC1 and PC2 is significant. After PC3 or PC4, the amount of variance explained by each subsequent component decreases more slowly, and the line starts to flatten. Depending on the analysis goals, one might decide to keep the first 3 or 4 components based on this "elbow".
-
-**Alternative Criteria:** While the elbow method is common, you can also decide how many PCs to keep based on the **Cumulative Variance Percent** shown in the Eigenvalues/Variances table (e.g., keep enough PCs to explain 80% or 90% of the total variance).
+* **X-axis (`Dimensions`):** Ordered principal components (`1, 2, 3, …`, up to the top 10 returned dimensions).
+* **Y-axis (`Percentage of explained variances`):** Share of total inertia captured by each individual dimension (`100 × λᵢ / Σλ`), annotated directly above each bar.
+* **Descent curve:** The connected line across bar peaks emphasizes the rate of drop-off between adjacent dimensions so abrupt bends ("elbows") stand out immediately.
+* **Viewer actions:** Use **Zoom** to inspect closely, download **PNG** or vector **SVG**, or click **+ Pin** to add the scree panel to the [Publication Figure Pack](../../../general/figure-pack.md).
 {% endtab %}
 
-{% tab title="2. Eigenvalues" %}
-This sub-tab provides the numerical data behind the Scree Plot, usually presented in a table format, showing the importance of each principal component (Dimension).
+{% tab title="Eigenvalues" %}
+Displays the exact numerical table returned by `factoextra::get_eigenvalue(analysis_results)` across every extracted dimension (up to `max(2, min(10, p, n − 1))` computed axes, or full inertia breakdown):
 
-<figure><img src="../../../.gitbook/assets/Eigenvalues_Example.png" alt=""><figcaption><p>Example table output showing eigenvalues and variance percentages</p></figcaption></figure>
+| Column | Definition | Formula (for dimension `i`) |
+| :--- | :--- | :--- |
+| `eigenvalue` | Raw variance (inertia) captured by dimension `i` | `λᵢ` (in standardized PCA, `Σλᵢ = p`) |
+| `variance.percent` | Percentage of total variance explained by dimension `i` alone | `100 × λᵢ / Σλ` |
+| `cumulative.variance.percent` | Running cumulative variance explained by dimensions `1` through `i` (traces the cumulative variance curve numerically) | `100 × (λ₁ + … + λᵢ) / Σλ` |
 
-#### Understanding the Columns
-
-* **eigenvalue:** This value represents the amount of variance captured by the specific principal component (Dimension) listed in that row. Larger eigenvalues indicate that the component explains more of the dataset's variability. Components are listed in descending order of their eigenvalues.
-* **variance.percent:** This shows what percentage of the total variance in the dataset is explained by that single principal component.
-* **cumulative.variance.percent:** This column shows the running total of the variance explained. For example, the value next to Dim.3 indicates the total percentage of variance captured by Dim.1, Dim.2, and Dim.3 combined.
-
-#### How to Use This Table
-
-This table gives you the precise numbers corresponding to the Scree Plot. You can use the cumulative.variance.percent column to decide exactly how many principal components to retain to meet a specific threshold (e.g., keeping enough components to explain 80% of the total variance).
+**Quick glance in the header KPI cards:** You do not have to switch tabs to read the headline numbers — the workbench KPI strip continuously summarizes **`PC1 + PC2 Variance`** (with each axis listed separately) and **`Kaiser PCs (λ > 1)`** (displaying `+` if the 15th summarized row is still strictly greater than `1`).
 {% endtab %}
 {% endtabs %}
+
+## Criteria for deciding how many PCs to retain
+
+No single rule fits every biomedical modality; combine all three criteria below when choosing how many components to examine (using **X axis** and **Y axis** under **PCA Settings**, `PC1`–`PC10`):
+
+| Criterion | Rule | Strengths | Caveats |
+| :--- | :--- | :--- | :--- |
+| **Scree test (elbow inspection)** | Locate where the steep downward slope bends sharply into a flat trailing "scree" shelf and retain components **to the left of the elbow**. | Visually intuitive and invariant to whether variables are scaled. | High-dimensional omics tables sometimes decay smoothly with no single sharp elbow, or show two elbows (major batch/tissue axes followed by subtler immune axes). |
+| **Kaiser (Guttman-Kaiser) criterion (`λ > 1`)** | In **standardized `PCA`** (correlation matrix where each original variable has variance `1.0`), retain components with **`λ > 1`**, meaning each retained PC explains more variance than a single raw feature. | Objective, automatic, and summarized straight in the `Kaiser PCs (λ > 1)` KPI card. | Applies **only** to standardized unit-variance PCA (do **not** apply `λ > 1` literally when `scale.unit = FALSE` after `pareto` or `range` scaling, or to raw `MCA` inertia). With large `p` (e.g., `p > 40`), Kaiser tends to over-retain noisy tail components. |
+| **Cumulative variance target** | Read `cumulative.variance.percent` in the **Eigenvalues** tab and keep the smallest `k` reaching your target threshold (commonly **70–80%** for exploratory visualization, or **80–90%** for low-loss compression). | Directly states how much signal stays represented and how much is discarded (`100% − cumulative %`). | Wide noisy assay tables may require many dimensions to reach 80%; a 2D `PC1` vs. `PC2` plot explaining 35–45% can still expose a genuine dominant cohort driver — just verify lower axes too. |
+
+## Practical tips
+
+* **Check `PC1 + PC2` before trusting a 2D scatter plot:** If `PC1 + PC2` captures `60%+` of variance, the default [Individuals](individuals.md) factor map summarizes most of the global geometry. If `PC1 + PC2` captures `< 30%`, inspect higher pairs (`PC1` vs. `PC3`, `PC2` vs. `PC3`, `PC3` vs. `PC4`) via **X axis** / **Y axis** in **PCA Settings**, and pair PCA with [UMAP](../umap.md) or [t-SNE](../t-sne-analysis/README.md).
+* **Watch for a single runaway `PC1` (`> 70–80%`):** An unusually dominant first eigenvalue often reflects unscaled mixed-unit variables, an extreme outlier sample, or a strong technical batch/plate offset. Confirm scaling under [Preprocessing](../side-panel.md), check the [Individuals](individuals.md) contribution tab for outliers, and run [Batch & variance audit (PVCA & ComBat)](batch-variance-audit.md).
+* **Interpret `MCA` percentages cautiously:** In Multiple Correspondence Analysis, indicator-matrix encoding inflates the dimensionality and makes raw `variance.percent` values appear systematically lower than in numeric `PCA`. Focus on relative eigenvalue drops between adjacent dimensions rather than expecting `PC1 + PC2` to exceed 70%.
+* **Ask the AI Assistant:** When reviewing wide tables, the [AI Assistant](../../../general/ai-assistant-and-console.md) tool `compute_dataset_pca` automatically reports eigenvalues, variance shares, Kaiser count, and the exact number of PCs needed to reach 80% and 90% cumulative variance.

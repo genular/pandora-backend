@@ -1,18 +1,19 @@
 ---
 icon: info
+description: Plain-English guide to Sensitivity (TPR), Specificity (TNR), Positive Predictive Value (PPV), Negative Predictive Value (NPV), and how prevalence shapes predictive accuracy.
 ---
 
 # Sensitivity, specificity, and predictive values: what do they mean?
 
 So, you've built a predictive model in PANDORA, and you're looking at a bunch of metrics. Terms like Sensitivity, Specificity, PPV, and NPV can sound a bit intense, but they're actually super useful for understanding how well your model is performing, especially for classification tasks. Let's break them down in plain English.
 
-<figure><img src="../../../../.gitbook/assets/positive-predictive-value.jpg" alt=""><figcaption></figcaption></figure>
+<figure><img src="../../../../.gitbook/assets/positive-predictive-value.jpg" alt="Conceptual diagram illustrating sensitivity, specificity, positive predictive value (PPV), and negative predictive value (NPV) from a 2x2 confusion table"><figcaption><p>Visual relationship between true/false positives, true/false negatives, sensitivity, specificity, PPV, and NPV</p></figcaption></figure>
 
 #### What's Sensitivity (aka True Positive Rate)?
 
 Alright, let's talk Sensitivity, often called the True Positive Rate (TPR). Imagine your PANDORA model is trying to predict if someone is a 'responder' to a vaccine (the 'positive' class).
 
-**Sensitivity tells you: Of all the people who&#x20;**_**truly are**_**&#x20;responders, what proportion did your model correctly flag as responders?**
+**Sensitivity tells you: Of all the people who **_**truly are**_** responders, what proportion did your model correctly flag as responders?**
 
 A super sensitive model is a champ at finding the actual positives. If a model were 100% sensitive (which is pretty rare!), it would catch every single true responder. A model with 90% sensitivity? It correctly identifies 90% of the true responders but, whoops, misses the other 10%.
 
@@ -24,7 +25,7 @@ There's a handy acronym: **SnNout** (High **S**e**n**sitivity, **N**egative resu
 
 Next up is Specificity, or the True Negative Rate (TNR). This is like the flip side of sensitivity.
 
-**Specificity asks: Of all the people who truly&#x20;**_**are not**_**&#x20;responders (the true negatives), what proportion did your model correctly label as non-responders?**
+**Specificity asks: Of all the people who truly **_**are not**_** responders (the true negatives), what proportion did your model correctly label as non-responders?**
 
 A highly specific model is fantastic at correctly identifying those who _don't_ have the condition or aren't in the positive class. If your model boasts 100% specificity, it perfectly identifies every single true negative. With 90% specificity, it correctly spots 90% of the true negatives.
 
@@ -36,12 +37,14 @@ Another cool acronym for this one: **SPin** (High **Sp**ecificity, **P**ositive 
 
 It's often a balancing act between sensitivity and specificity. What's considered "high" for these metrics can really depend on the context of your PANDORA model and the specific problem you're tackling.
 
-**Example: High Sensitivity, Lower Specificity (like a Mammogram)**\
+**Example: High Sensitivity, Lower Specificity (like a Mammogram)**
+
 Think about mammograms. They're designed to be highly sensitive (often around 70-80%, though it varies) to catch as many potential cases of breast cancer as possible. That's great for not missing cases!
 
 But, this often means they have lower specificity. They might flag things that aren't actually cancer, leading to false positives. In fact, Cancer.gov mentions that many women getting regular mammograms will experience a false positive at some point. So, while great for catching potential issues (high sensitivity), they might also raise a few unnecessary alarms (lower specificity).
 
-**Example: Lower Sensitivity, High Specificity (like some quick diagnostic tests)**\
+**Example: Lower Sensitivity, High Specificity (like some quick diagnostic tests)**
+
 On the flip side, some tests might have lower sensitivity but high specificity. For instance, a quick nitrate dipstick test for UTIs in hospitals might be around 27% sensitive (meaning it misses a lot of actual UTIs) but 94% specific (meaning if it _does_ say UTI, it's pretty likely correct).
 
 When you're looking at your PANDORA models, think about this trade-off. Do you need to catch every possible positive, even if it means more false alarms? Or is it more critical to be absolutely sure when you call something positive, even if you miss a few?
@@ -50,7 +53,7 @@ When you're looking at your PANDORA models, think about this trade-off. Do you n
 
 Okay, so your PANDORA model flags a sample as "positive." What now? That's where Positive Predictive Value (PPV) steps in.
 
-**PPV tells you: If your model predicts a sample is positive, what's the probability that it&#x20;**_**actually is**_**&#x20;positive?**
+**PPV tells you: If your model predicts a sample is positive, what's the probability that it **_**actually is**_** positive?**
 
 This is super important. Just because a model says "positive" doesn't automatically mean it's 100% true. For example, if a cancer test has a PPV of 15.2%, a positive result means there's a 15.2% chance of actually having cancer. So, a positive result is a flag, but PPV gives you the odds it's a _correct_ flag.
 
@@ -65,11 +68,15 @@ One big thing to remember about PPV: **it's heavily influenced by how common the
 
 You've got a couple of common ways to crunch the numbers for PPV:
 
-**Formula 1 (using counts):**`PPV = True Positives / (True Positives + False Positives)`
+**Formula 1 (using counts):**
+
+`PPV = True Positives / (True Positives + False Positives)`
 
 Basically, out of all the times your model shouted "Positive!", how many times was it right?
 
-**Formula 2 (using sensitivity, specificity, and prevalence):**`PPV = (Sensitivity * Prevalence) / [(Sensitivity * Prevalence) + ((1 - Specificity) * (1 - Prevalence))]`
+**Formula 2 (using sensitivity, specificity, and prevalence):**
+
+`PPV = (Sensitivity * Prevalence) / [(Sensitivity * Prevalence) + ((1 - Specificity) * (1 - Prevalence))]`
 
 (Remember, Prevalence is how common the positive class is in your data.)
 
@@ -93,7 +100,8 @@ Let's say:
 * True Positives (a) = 99
 * False Positives (b) = 901
 
-Then, `PPV = 99 / (99 + 901) = 99 / 1000 = 0.099`.\
+Then, `PPV = 99 / (99 + 901) = 99 / 1000 = 0.099`.
+
 This means if this model predicts positive, there's a 9.9% chance it's actually positive. (Or, you could say 9.9 out of 100 such positive predictions would be correct).
 
 A good model aims to have low numbers for false positives (b) and false negatives (c). Perfect models are rare, though! And remember, prevalence plays a big role in PPV.
@@ -111,7 +119,7 @@ Think of it this way: Sensitivity helps you pick a good "net" for fishing (how g
 
 Last but not least, let's look at the Negative Predictive Value (NPV). This is the counterpart to PPV.
 
-**NPV asks: If your model predicts a sample is negative, what's the probability that it&#x20;**_**actually is**_**&#x20;negative?**
+**NPV asks: If your model predicts a sample is negative, what's the probability that it **_**actually is**_** negative?**
 
 So, it's about how much you can trust a "negative" prediction from your model.
 
@@ -126,15 +134,21 @@ Using our trusty 2x2 contingency table again:
 | **Predicted Negative** |         c         |         d         |
 |                        |  (False Negative) |  (True Negative)  |
 
-The formula is:`NPV = True Negatives / (True Negatives + False Negatives)`\
-Or, using the table cells:`NPV = d / (c + d)`
+The formula is:
+
+`NPV = True Negatives / (True Negatives + False Negatives)`
+
+Or, using the table cells:
+
+`NPV = d / (c + d)`
 
 Let's say from a dataset:
 
 * False Negatives (c) = 32
 * True Negatives (d) = 43123
 
-Then, `NPV = 43123 / (32 + 43123) = 43123 / 43155 = 0.9992...` (which is about 99.9%).\
+Then, `NPV = 43123 / (32 + 43123) = 43123 / 43155 = 0.9992...` (which is about 99.9%).
+
 This would mean if this particular model predicts negative, there's a 99.9% chance the sample truly is negative. That's pretty reassuring for a negative result!
 
 Just like PPV, NPV is also influenced by the prevalence of the condition in your data. With very rare conditions, NPV tends to be high (because most negative predictions will indeed be true negatives).

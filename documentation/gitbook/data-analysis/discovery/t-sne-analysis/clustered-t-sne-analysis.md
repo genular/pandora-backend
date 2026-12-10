@@ -1,74 +1,66 @@
 ---
-description: >-
-  Enables improved visualization of t-SNE plot trends through algorithmic
-  clustering
+icon: object-group
+description: Inspect algorithmically discovered t-SNE clusters, quality metrics (space, silhouette, modularity), feature means, fold changes, and SIMON handoff.
 ---
 
 # Clustered t-SNE analysis
 
-This tab displays the t-SNE plot after applying a clustering algorithm (selected in the setup, e.g., Louvain) to the 2D t-SNE coordinates. This helps to automatically identify and label distinct groups within the visualization.
+The **`Clustered t-SNE analysis`** tab displays algorithmic community detection or clustering applied according to your **Clustering Settings** in the [t-SNE side panel](README.md) (`Louvain` [default], `Hierarchical`, `Mclust`, or `Density` / DBSCAN), evaluated in either **`2D Embedding`** space *(default for t-SNE)* or **`High-dim Features`** space.
 
-<figure><img src="../../../.gitbook/assets/tSNE_Clustered tSNE_annotated_v2.png" alt=""><figcaption><p>Screenshot of the Clustered t-SNE Analysis tab showing colored clusters</p></figcaption></figure>
+<figure><img src="../../../.gitbook/assets/discovery-tsne-clustered.png" alt="Clustered t-SNE analysis tab on the Yale IMPACT COVID-19 dataset showing Louvain clustering in 2D Embedding space with 3 clusters, average silhouette 0.51, modularity 0.9444, Analyze Clusters in SIMON and Download Clustered CSV buttons, and Clusters, Features, and FoldChange tabs"><figcaption><p><strong>Clustered t-SNE analysis</strong> tab using <strong>Louvain</strong> clustering on the Yale IMPACT COVID-19 flow cytometry dataset (223 samples). The summary strip displays <code>Space: 2D Embedding</code>, <code>Clusters: 3</code>, <code>Avg. silhouette: 0.51</code>, and <code>Modularity: 0.9444</code> alongside direct buttons to send clusters to SIMON or download the labeled CSV.</p></figcaption></figure>
 
-#### What it Shows
+## Quality Metrics Strip & Quick Actions
 
-* **Clustered t-SNE Plot:** The main visualization is the standard t-SNE scatter plot, but now the points (samples) are colored according to the cluster they were assigned to by the chosen algorithm.
-* **Cluster Labels:** Each distinct cluster is typically labeled directly on the plot (e.g., "1 - 54" indicates Cluster 1 containing 54 points).
-* **Legend:** A legend maps the colors back to the cluster IDs.
-* **Algorithm Information:** Text above the plot often specifies the clustering method used (e.g., Louvain) and may mention specific details, such as how outliers are handled (e.g., designated cluster "100").
-* **Silhouette Score:** An average silhouette score might be displayed, providing a metric for how well-separated the clusters are (values range from -1 to +1, higher values indicate better clustering).
+Directly beneath the top tab bar, PANDORA summarizes the active clustering solution with compact status tags and two export actions:
 
-#### How to Interpret
+| Badge / Button | Meaning & Interpretation |
+| :--- | :--- |
+| **Algorithm summary** | Reports the active clustering method (for example, *Clustered t-SNE plot using **Louvain** clustering.*). |
+| **`Space:` badge** | Displays **`2D Embedding`** or **`High-dim Features`**, matching the `Clustering Space` option used to assign clusters (note that embeddings always render in 2D regardless of where clustering was computed). |
+| **`Clusters:` badge** | Total number of discovered clusters (excluding none unless `Exclude outliers` dropped sparse rows; when DBSCAN-flagged noise points are retained, they receive cluster ID `100` / **`Outlier (100)`**). |
+| **`Avg. silhouette:` badge** | Mean silhouette width across clustered samples (`−1` to `+1`). Values closer to **`+1`** indicate compact, well-separated clusters; values near **`0`** indicate boundary overlap; negative values suggest samples sit closer to a neighboring cluster than their assigned cluster. Note that silhouette widths computed on `2D Embedding` coordinates are typically numerically higher than those computed in `High-dim Features` space. |
+| **`Modularity:` badge** | Graph community modularity shown when using `Louvain` (for example `0.9444` above). Higher modularity indicates substantially denser intra-cluster neighbor connections than expected in a comparable randomized graph. |
+| **`Analyze Clusters in SIMON`** | Saves the dataset with the appended `pandora_cluster` assignment column to your workspace and launches [Start analysis (SIMON AutoML)](../../predictive/simon/README.md) with `pandora_cluster` pre-targeted so you can train supervised signatures distinguishing the discovered clusters. |
+| **`Download Clustered CSV`** | Downloads the full dataset with the assigned `pandora_cluster` column straight to your computer for offline statistical analysis or plotting. |
 
-* **Identify Groups:** Use the colors and labels to clearly see the distinct groups identified by the clustering algorithm within the t-SNE map.
-* **Evaluate Clustering:** Compare the automatically identified clusters to any visual patterns you observed in the standard t-SNE plot or based on known grouping variables. The silhouette score gives a quantitative measure of cluster separation.
-* **Foundation for Further Analysis:** These cluster assignments form the basis for the analyses performed in the **Dataset Analysis** tab, which examine the characteristics of these groups using the original high-dimensional data.
+{% hint style="info" %}
+**Interpreting models trained on discovered clusters:** When you click **`Analyze Clusters in SIMON`**, cross-validated accuracy measures how predictably your features reconstruct the unsupervised `pandora_cluster` partition — useful for ranking concise multi-marker signatures and comparing models, *not* as an independent hypothesis test against a held-out clinical outcome.
+{% endhint %}
+
+## Vertical Sub-Tabs
+
+Use the three right-hand vertical tabs to move from the spatial map to cluster-level feature summaries:
 
 {% tabs %}
-{% tab title="1. Clusters" %}
-This view displays the t-SNE plot where samples are colored based on the clusters identified by the algorithm you selected in the setup (e.g., Louvain, Hierarchical).
+{% tab title="Clusters" %}
+Shows the 2D t-SNE embedding colored by assigned cluster label (`Color by: Cluster` by default).
 
-* **Visualization:** Each point represents a sample, colored according to its assigned cluster ID. This helps you clearly visualize the groups found by the clustering method within the t-SNE map.
-* **Silhouette Score:** A description above or near the plot usually includes the **average silhouette score** for the clustering result.
-  * This score measures how similar each sample is to its own cluster compared to other clusters.
-  * Values range from -1 to +1.
-  * A high value (closer to +1) indicates that samples are well-matched to their own cluster and poorly matched to neighboring clusters, suggesting well-defined, distinct clusters.
-  * Values near 0 indicate overlapping clusters.
-  * Negative values generally indicate that samples might have been assigned to the wrong cluster.
-* **Download:** You can download this plot as an SVG file or right-click to save it as a PNG directly from PANDORA.
-
-<figure><img src="../../../.gitbook/assets/Clustered_tSNE.png" alt="" width="375"><figcaption></figcaption></figure>
+- **`Interactive` mode *(default)*:** Supports hover tooltips, pan/zoom, instant recoloring via **`Color by`** (for example toggling between `Cluster` and a clinical label such as `sex` to inspect alignment), **`Box Lasso`** and **`Polygon Lasso`** subgroup inspection (see [Interactive scatter, lasso & Express AutoML](../interactive-scatter-and-lasso.md)), plus **`Export PNG`**, **`SVG`**, and **`+ Pin`**.
+- **`Publication` & `Split` modes:** Renders the server-generated ggplot2 plot (`Clustered t-SNE (<method>)`) styled by the **`R Style`** drawer, including cluster labels (with per-cluster counts where rendered) and optional vector SVG export.
+- Compare the **`Clusters`** map visually against known metadata tabs in [t-SNE plot(s)](t-sne-plot-s.md) and test whether switching `Clustering Space` to **`High-dim Features`** recovers consistent communities.
 {% endtab %}
 
-{% tab title="2. Features" %}
-This view helps you understand the characteristics of the clusters identified in the **Clustered t-SNE Analysis** by examining the original data features (variables).
+{% tab title="Features" %}
+Renders **`Cluster Feature Means`** — a grouped summary bar chart comparing the average value of analyzed numeric features inside each discovered cluster (computed on the active dataset scale, reflecting any preprocessing or scaling enabled in **Preprocessing & Heatmap**).
 
-* **Visualization:** Displays a plot (often a grouped bar plot) titled "Mean Values of Features by Cluster".
-  * The **X-axis** represents the different clusters identified by the clustering algorithm.
-  * The **Y-axis** represents the mean value of each feature within a specific cluster (often after scaling/centering if applied during preprocessing).
-  * Within each cluster on the X-axis, there are multiple bars, each representing a different original feature, colored according to the legend.
-* **Interpretation:** Compare the heights of the bars for the _same feature_ (same color) across different clusters.
-  * Features with significantly higher or lower mean values in one cluster compared to others are potential biomarkers or distinguishing characteristics of that cluster.
-  * For example, if the pink bar (representing `nasal_foldchange_go.0070498`) is much higher in Cluster 1 than in Clusters 2 and 3, it suggests this feature has a high average value specifically in the samples belonging to Cluster 1.
-
-<figure><img src="../../../.gitbook/assets/tSNE_CLustered t-SNE_ FeaturesPlot.png" alt="" width="375"><figcaption></figcaption></figure>
+- **X-axis:** Discovered cluster IDs (`1`, `2`, `3`, …).
+- **Y-axis:** Mean value of each feature within that cluster; matching colors trace the same feature across clusters.
+- **How to read it:** Scan across clusters for features whose bar height rises sharply in one group and drops in the others — those candidate markers help distinguish subpopulations before formal significance ranking in [Cluster markers](cluster-markers.md).
+- Use the `PlotViewer` toolbar to zoom, download **PNG** / **SVG**, or click **`+ Pin`** for the [Publication Figure Pack](../../../general/figure-pack.md).
 {% endtab %}
 
-{% tab title="3. FoldChange" %}
-This view allows you to compare the relative levels of original features across the different clusters identified in the **Clustered t-SNE Analysis**, typically represented as fold changes.
+{% tab title="FoldChange" %}
+Renders **`Cluster Feature Fold Change (Separated)`** — a horizontal view highlighting each feature's relative enrichment or depletion across the discovered clusters.
 
-* **Visualization:** Displays a plot, often titled "Fold Change of Features Across Clusters".
-  * The **Y-axis** lists the identified clusters.
-  * The **X-axis** represents the fold change value (often on a log scale).
-  * For each cluster, a bar is shown composed of colored segments. Each segment corresponds to an original feature, with its color defined by the legend.
-* **Interpretation:**
-  * The position of a colored segment along the **X-axis** for a given cluster indicates the fold change of that feature in that cluster compared to a baseline (e.g., compared to the average across all other clusters).
-  * Segments extending to the **right (positive fold change)** indicate features that have higher average values in that specific cluster compared to the baseline.
-  * Segments extending to the **left (negative fold change)** indicate features that have lower average values in that specific cluster.
-  * The magnitude of the fold change is represented by how far the segment extends along the X-axis.
-
-<figure><img src="../../../.gitbook/assets/tSNE_CLustered t-SNE_ FoldChangePlot.png" alt="" width="375"><figcaption><p>Plot showing fold change of features across clusters</p></figcaption></figure>
-
-* **Use:** Identify features that are significantly enriched (up-regulated) or depleted (down-regulated) within each specific cluster, providing insights into the biological characteristics that define each group.
+- **Y-axis:** Identified cluster labels.
+- **X-axis:** Relative fold-change / shift magnitude (positive values extending **right** mark features elevated in that cluster relative to baseline; negative values extending **left** mark features depleted in that cluster).
+- **How to read it:** Longer excursions from zero flag the strongest candidate up- and down-regulated markers defining each cluster's biological identity.
+- Export as **PNG** / **SVG** or pin directly to the [Publication Figure Pack](../../../general/figure-pack.md).
 {% endtab %}
 {% endtabs %}
+
+## Next Steps
+
+- Quantify per-cluster statistical significance (`Wilcoxon p`, `BH FDR`, and `Kruskal FDR`) in [Cluster markers](cluster-markers.md).
+- Inspect row-scaled cluster signatures on the main matrix in [Dataset analysis](dataset-analysis.md).
+- Compare cluster stability against auto-tuned [UMAP](../umap.md) (`Clustered UMAP`, which defaults Louvain to **`High-dim Features`** space).

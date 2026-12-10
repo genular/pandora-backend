@@ -1,69 +1,45 @@
 ---
-description: Helping users assess differences between clusters in their t-SNE analysis
+icon: table-cells
+description: Visualize row-scaled cluster-average feature signatures in the t-SNE Dataset Analysis heatmap and export or route clustered CSVs to SIMON AutoML.
 ---
 
 # Dataset analysis
 
-This tab helps you understand the biological meaning behind the clusters identified in the **Clustered t-SNE Analysis** tab. It relates the cluster assignments back to the original high-dimensional feature data (e.g., gene expression levels, protein abundances).
+The **`Dataset Analysis`** tab maps cluster IDs discovered in [Clustered t-SNE analysis](clustered-t-sne-analysis.md) (`pandora_cluster`) back onto the original numeric feature matrix, displaying **`Heatmap of Clustered t-SNE on Main Data`**. By default, feature intensities are averaged per cluster and **row-scaled** (diverging blue–yellow–red scale centered near `0`) so distinct biomarker blocks pop out across `pandora_cluster` columns even when raw features span different units.
 
-<figure><img src="../../../.gitbook/assets/tSNE_Dataset Analysis_annotated_v2.png" alt=""><figcaption><p>Dataset Analysis tab showing a heatmap of features per cluster</p></figcaption></figure>
+<figure><img src="../../../.gitbook/assets/discovery-tsne-heatmap.png" alt="Dataset Analysis tab showing Heatmap of Clustered t-SNE on Main Data scaled across pandora_cluster columns 1, 2, and 3 with the Dataset Actions dropdown, Zoom, PNG, SVG, and + Pin buttons"><figcaption><p><strong>Heatmap of Clustered t-SNE on Main Data</strong> on the Yale IMPACT COVID-19 dataset, contrasting row-scaled mean immune and clinical features across discovered <code>pandora_cluster</code> groups <code>1</code>, <code>2</code>, and <code>3</code>. Warm red blocks highlight features enriched relative to the cross-cluster average; cool blue blocks indicate depletion.</p></figcaption></figure>
 
-{% tabs %}
-{% tab title="1. Analysis Graph" %}
-Based on the **Dataset Analysis Type** chosen in the setup, this area displays a visualization comparing the original feature values across the clusters identified by the t-SNE clustering.
+## Toolbar & Dataset Actions
 
-#### 1. Heatmap View
+Every `PlotViewer` control sits along the top-right edge of the heatmap card:
 
-If you selected "Heatmap" as the **Dataset Analysis Type**, this view will show a heatmap comparing the average feature values for each cluster.
+| Control | Action |
+| :--- | :--- |
+| **`Dataset Actions`** → **`Analyze Clusters in SIMON`** | Saves the clustered dataset (with the appended `pandora_cluster` column) to your workspace and opens [Start analysis (SIMON AutoML)](../../predictive/simon/README.md) with `pandora_cluster` ready as the prediction target. |
+| **`Dataset Actions`** → **`Start ML analysis (Quick)`** | Opens the **`Select columns for machine learning`** dialog showing the columns of the exported clustered dataset so you can explicitly include or exclude predictors (leaving `pandora_cluster` untouched as the automatic outcome) before proceeding to SIMON. |
+| **`Dataset Actions`** → **`Download CSV`** | Exports the dataset with assigned `pandora_cluster` labels locally (`<dataset>_tsne_export.csv`). |
+| **`Dataset Actions`** → **`Save to workspace`** | Persists the labeled clustered table (`<dataset>_tsne_clustered`) directly in your PANDORA Workspace for reuse across Discovery tabs or future modeling runs without re-running t-SNE. |
+| **`Zoom`** | Opens an interactive fullscreen lightbox view — helpful for inspecting dense row labels on wide cytokine, proteomics, or gene panels. |
+| **`PNG`** | Downloads the rendered raster heatmap image. |
+| **`SVG`** | Downloads the scalable vector heatmap for figure layout and editing (shown whenever SVG output is produced). |
+| **`+ Pin`** | Pins the heatmap into the [Publication Figure Pack](../../../general/figure-pack.md) alongside auto-generated reproducibility metadata. |
 
-<figure><img src="../../../.gitbook/assets/tSNE_Data analysis_Heatmap.png" alt="" width="375"><figcaption><p>Heatmap showing mean feature values per cluster</p></figcaption></figure>
+## Side-Panel Heatmap Options
 
-* **Structure:**
-  * **Rows:** Represent the original features (variables) included in the analysis. Rows might be reordered based on similarity (hierarchical clustering).
-  * **Columns:** Represent the clusters identified in the **Clustered t-SNE Analysis** tab (e.g., labeled "pandora\_cluster" 1, 2, 3). Columns might also be reordered based on similarity, often indicated by a dendrogram above them.
-* **Cell Colors:** The color of each cell reflects the average value of that specific feature (row) within that specific cluster (column).
-  * Values are typically **normalized or scaled** (e.g., Z-score transformed) across each feature (row) to make values comparable across features with different units or ranges.
-  * **Warm colors (e.g., red):** Indicate the feature has a higher average value in that cluster compared to its average across all clusters.
-  * **Cool colors (e.g., blue):** Indicate the feature has a lower average value in that cluster.
-  * **Neutral colors (e.g., white/yellow):** Indicate the feature value is close to the overall average for that feature.
-* **Color Legend:** A legend shows the mapping between colors and the scaled/normalized values. Another legend typically maps cluster IDs to the columns.
-* **Interpretation:** Look for patterns within columns (clusters) or rows (features). Blocks of similar colors highlight features that are consistently up- or down-regulated within a specific cluster, revealing the unique "signature" of that group.
+Customize how the heatmap is aggregated and ordered inside the **Preprocessing & Heatmap** accordion of the left [side panel](README.md), then click **`Plot image`**:
 
-#### 2. Hierarchical Clustering Analysis View
+- **`Dataset analysis type`:**
+  - **`Heatmap`** *(default)* — Renders the ordered cluster matrix sorted by **`Sort column`** (default **`pandora_cluster`**).
+  - **`Clustered Hierarchical Analysis`** — Adds **row and column dendrograms** to cluster co-regulated features and group the t-SNE clusters with the most similar overall profiles. Exposes **`Cluster linkage`** (`ward.D2` default, plus `single`, `complete`, `average`, `mcquitty`, `median`, `centroid`, `ward.D`) and **`Cluster ordering`** (canonical dendrogram leaf orderings `1–6`).
+- **`Grouped display`** *(default **On**)* — Plots one aggregated, row-scaled column per cluster (showing mean feature levels across `pandora_cluster`). Disable to inspect ungrouped individual sample rows/columns instead.
+- **`Remove outliers downstream`** *(default **On**; shown for `Hierarchical`, `Mclust`, and `Density`)* — Excludes DBSCAN-flagged sparse outlier rows (cluster `100`) from both the heatmap rendering and exported ML datasets.
 
-If you selected "Hierarchical Clustering Analysis" as the **Dataset Analysis Type**, this view displays a heatmap similar to the one described above, but with added dendrograms to explicitly show hierarchical relationships.
+## Reading Cluster Signatures
 
-<figure><img src="../../../.gitbook/assets/tSNE_Data analysis_Hierarchical clustering.png" alt="" width="375"><figcaption></figcaption></figure>
+1. **Scan vertically by cluster column:** Consecutive red rows inside a single column identify that cluster's core positive signature (for example, in the screenshot above, `pandora_cluster` `1` is enriched for `B_cells_of_Live_cells`, `T_cells_of_Live_cells`, `T_cell_number`, `NK_cells_of_Live_cells`, and `HLA_neg_DR_pos` subsets while depleted in `clinical_score` and neutrophil populations).
+2. **Compare horizontally across columns:** Contrasting color gradients across `1`, `2`, and `3` reveal whether a marker uniquely separates one subgroup or follows a gradual progression across states.
+3. **Confirm quantitatively:** Pair visual inspection of scaled means here with p-values, medians, and full CSV rankings inside [Cluster markers](cluster-markers.md).
 
-* **Visualization:** The core is still a heatmap where:
-  * **Rows** are features.
-  * **Columns** are the t-SNE clusters.
-  * **Cell Colors** represent the average, scaled feature value within each cluster (Red = high, Blue = low).
-* **Hierarchical Clustering Emphasis:**
-  * **Row Dendrogram (Left):** A tree structure showing how features are grouped based on the similarity of their average value patterns across the clusters. Features close together on the dendrogram have similar profiles across the identified t-SNE groups.
-  * **Column Dendrogram (Top):** A tree structure showing how the t-SNE clusters themselves are grouped based on the similarity of their overall feature profiles (average values across all features). Clusters that merge early in the dendrogram have more similar feature signatures.
-* **Interpretation:** This view not only shows the feature signatures of each cluster (like the basic heatmap) but also highlights higher-order relationships:
-  * Identify groups of co-regulated or similarly behaving features across the conditions defined by the t-SNE clusters.
-  * Identify which t-SNE clusters are most similar to each other based on their overall feature profiles.
-{% endtab %}
-
-{% tab title="2. Actions" %}
-The "Actions" button (often located on the right side of the **Dataset Analysis** tab) provides options to utilize the cluster assignments generated from the t-SNE analysis for further steps.
-
-* **Start ML Analysis:**
-  * **Purpose:** Sends the data, including the newly assigned cluster labels, to the SIMON predictive modeling platform.
-  * **Use:** Allows you to train and evaluate machine learning models (e.g., classifiers) that predict the t-SNE cluster membership based on the original features. You can then explore the model performance and feature importance.
-* **Download:**
-  * **Purpose:** Exports the dataset with the cluster assignments included.
-  * **Use:** Download your original data with an additional column indicating the cluster membership (e.g., Cluster 1, Cluster 2, etc.) assigned to each sample during the **Clustered t-SNE Analysis**. This file can be used for offline analysis or with other tools.
-* **Save to Workspace:**
-  * **Purpose:** Saves the dataset (including the cluster assignments) as a new item within your PANDORA workspace.
-  * **Use:** Allows you to easily access and reuse this clustered dataset for subsequent analyses within PANDORA without needing to rerun the t-SNE clustering step.
-{% endtab %}
-{% endtabs %}
-
-#### Interpretation
-
-* **Identify Cluster Signatures:** Look for blocks of color within the heatmap. For example, a column (cluster) with a block of bright red indicates that the corresponding features have high average values specifically in that cluster. These features form the "signature" of that cluster.
-* **Compare Clusters:** Compare the color patterns across columns to see which features differentiate the clusters.
-* **Relate to Biology:** Use the identified feature signatures to infer the potential biological identity or state represented by each cluster (e.g., a cluster high in specific cell markers might represent a particular cell type).
+{% hint style="tip" %}
+**Using UMAP instead?** The [UMAP](../umap.md) workbench includes the exact equivalent **`Dataset Analysis`** tab (`Heatmap of Clustered UMAP on Main Data`) with `Dataset Actions` (`Analyze Clusters in SIMON`, `Download Clustered CSV`, and `Save Clustered CSV to Workspace`), `Zoom`, `PNG`, `SVG`, and `+ Pin`.
+{% endhint %}
