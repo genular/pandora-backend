@@ -130,31 +130,46 @@ pandora$handle$plots$exploration$confounderAudit <- expression(
         )
         rds_path <- file.path(cache_dir, paste0("conf_audit_v1_", cache_key, ".rds"))
 
-        if (identical(action_mode, "audit") && !force_refresh && file.exists(rds_path)) {
-            cached <- tryCatch(readRDS(rds_path), error = function(e) NULL)
-            if (is.list(cached)) {
-                csv_ok <- TRUE
-                csv_p <- ""
-                if (is.character(cached$saveCsvHash) && length(cached$saveCsvHash) == 1L && nzchar(cached$saveCsvHash)) {
-                    csv_p <- file.path(cache_dir, paste0(cached$saveCsvHash, ".csv"))
-                    csv_ok <- file.exists(csv_p)
-                }
-                svg_ok <- TRUE
-                svg_p <- ""
-                if (is.character(cached$plotSvgHash) && length(cached$plotSvgHash) == 1L && nzchar(cached$plotSvgHash)) {
-                    svg_p <- file.path(cache_dir, paste0(cached$plotSvgHash, ".svg"))
-                    svg_ok <- file.exists(svg_p)
-                }
-                if (isTRUE(csv_ok) && isTRUE(svg_ok)) {
-                    if (nzchar(csv_p)) {
-                        try(pandora_register_temp_artifact(req_uid, csv_p, "text/csv; charset=utf-8", cached$saveCsvHash), silent = TRUE)
-                    }
-                    if (nzchar(svg_p)) {
-                        try(pandora_register_temp_artifact(req_uid, svg_p, "image/svg+xml", cached$plotSvgHash), silent = TRUE)
-                    }
-                    return(list(success = TRUE, message = cached))
-                }
+        try_read_cached <- function() {
+            if (!identical(action_mode, "audit") || isTRUE(force_refresh) || !file.exists(rds_path)) {
+                return(NULL)
             }
+            cached <- tryCatch(readRDS(rds_path), error = function(e) NULL)
+            if (!is.list(cached)) {
+                return(NULL)
+            }
+            csv_ok <- TRUE
+            csv_p <- ""
+            if (is.character(cached$saveCsvHash) && length(cached$saveCsvHash) == 1L && nzchar(cached$saveCsvHash)) {
+                csv_p <- file.path(cache_dir, paste0(cached$saveCsvHash, ".csv"))
+                csv_ok <- file.exists(csv_p)
+            }
+            svg_ok <- TRUE
+            svg_p <- ""
+            if (is.character(cached$plotSvgHash) && length(cached$plotSvgHash) == 1L && nzchar(cached$plotSvgHash)) {
+                svg_p <- file.path(cache_dir, paste0(cached$plotSvgHash, ".svg"))
+                svg_ok <- file.exists(svg_p)
+            }
+            if (isTRUE(csv_ok) && isTRUE(svg_ok)) {
+                if (nzchar(csv_p)) {
+                    try(pandora_register_temp_artifact(req_uid, csv_p, "text/csv; charset=utf-8", cached$saveCsvHash), silent = TRUE)
+                }
+                if (nzchar(svg_p)) {
+                    try(pandora_register_temp_artifact(req_uid, svg_p, "image/svg+xml", cached$plotSvgHash), silent = TRUE)
+                }
+                return(list(success = TRUE, message = cached))
+            }
+            NULL
+        }
+        cached_resp <- try_read_cached()
+        if (!is.null(cached_resp)) {
+            return(cached_resp)
+        }
+
+        pandora_with_cache_lock(paste0("conf_audit:", rds_path), {
+        cached_resp <- try_read_cached()
+        if (!is.null(cached_resp)) {
+            return(cached_resp)
         }
         if (force_refresh && file.exists(rds_path)) {
             try(unlink(rds_path), silent = TRUE)
@@ -293,5 +308,6 @@ pandora$handle$plots$exploration$confounderAudit <- expression(
         }
 
         list(success = TRUE, message = out)
+        })
     }
 )

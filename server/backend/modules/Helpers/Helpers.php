@@ -86,38 +86,52 @@ class Helpers {
 		return $input;
 	}
 
+    /**
+     * Check whether outbound connectivity is reachable, caching sentinel strings
+     * ('online' / 'offline') for 120 seconds so offline status does not collide
+     * with Cache::get() returning false on a miss.
+     *
+     * @return bool
+     */
     public function isConnected() {
         // 1) Check cache first
         $cachedResult = $this->cache->get('pandora.is_connected');
-        if ($cachedResult !== false) {
-            // We have a cached value that hasn't expired yet
-            return $cachedResult;
+        if ($cachedResult === 'online' || $cachedResult === true) {
+            return true;
+        }
+        if ($cachedResult === 'offline') {
+            return false;
         }
 
         // 2) Not cached or expired -> call the real check
-        $connected = $this->checkInternet();
+        $connected = (bool) $this->checkInternet();
 
-        // 3) Store result in cache with a 60s TTL
-        $this->cache->set('pandora.is_connected', $connected, 60);
+        // 3) Store string sentinel in cache with a 120s TTL
+        $this->cache->set('pandora.is_connected', $connected ? 'online' : 'offline', 120);
 
         return $connected;
     }
 
+	/**
+	 * Probe outbound ICMP reachability with a 1-second timeout, returning immediately
+	 * when the first endpoint responds.
+	 *
+	 * @return bool
+	 */
 	public function checkInternet() {
-		$status = false;
-	    // First try 8.8.8.8 with a 1-second timeout
+	    // First try 8.8.4.4 with a 1-second timeout
 	    $output = shell_exec("ping -c 1 -W 1 8.8.4.4 2>&1");
 	    if (!empty($output) && stripos($output, '1 received') !== false) {
-	        $status = true;
+	        return true;
 	    }
 
-	    // Then fallback to 1.1.1.1
+	    // Fallback to 1.1.1.1 only if the primary check failed
 	    $output = shell_exec("ping -c 1 -W 1 1.1.1.1 2>&1");
 	    if (!empty($output) && stripos($output, '1 received') !== false) {
-	        $status = true;
+	        return true;
 	    }
 
-	    return $status;
+	    return false;
 	}
 
 
@@ -949,6 +963,100 @@ class Helpers {
 			@chmod($full, 02770);
 		}
 		return $full;
+	}
+
+	/**
+	 * Build deterministic loopback worker port assignments using legacy primary ports first,
+	 * then sequential overflow ports starting at $overflowBase. Matches ecosystem.config(.example).js
+	 * and configure_runtime_pool.sh.
+	 *
+	 * @param int[] $legacyPorts
+	 * @param int   $overflowBase
+	 * @param int   $count
+	 * @return int[]
+	 */
+	public static function buildWorkerPoolPorts(array $legacyPorts, int $overflowBase, int $count): array {
+		$ports = [];
+		$legacyCount = count($legacyPorts);
+		for ($i = 0; $i < $count; $i++) {
+			$ports[] = ($i < $legacyCount)
+				? (int) $legacyPorts[$i]
+				: ($overflowBase + ($i - $legacyCount));
+		}
+		return $ports;
+	}
+
+	/**
+	 * Read and validate loopback R Plumber worker declarations from <runtime_path>/worker_pool.json.
+	 * Returns an empty list if the manifest does not exist, is unreadable, or has no valid entries.
+	 *
+	 * @return array<int, array{name: string, service: string, tier: string, host: string, port: int, max_cores: ?int}>
+	 */
+	public static function readWorkerPoolManifest(?\Noodlehaus\Config $config = null): array {
+		$manifestPath = self::resolveRuntimePath($config) . '/worker_pool.json';
+		if (is_link($manifestPath) || !is_file($manifestPath) || !is_readable($manifestPath)) {
+			return [];
+		}
+		$raw = @file_get_contents($manifestPath);
+		if (!is_string($raw) || trim($raw) === '') {
+			return [];
+		}
+		$decoded = json_decode($raw, true);
+		if (!is_array($decoded) || !isset($decoded['workers']) || !is_array($decoded['workers'])) {
+			return [];
+		}
+		$workers = [];
+		$seenPorts = [];
+		foreach ($decoded['workers'] as $entry) {
+			if (!is_array($entry)) {
+				continue;
+			}
+			$host = isset($entry['host']) && is_string($entry['host']) ? trim($entry['host']) : '';
+			if ($host !== '127.0.0.1') {
+				continue;
+			}
+			$rawPort = $entry['port'] ?? null;
+			if (is_int($rawPort)) {
+				$port = $rawPort;
+			} elseif (is_string($rawPort) && ctype_digit($rawPort)) {
+				$port = (int) $rawPort;
+			} else {
+				continue;
+			}
+			if ($port < 1024 || $port > 65535 || isset($seenPorts[$port])) {
+				continue;
+			}
+			$service = isset($entry['service']) && is_string($entry['service']) ? trim($entry['service']) : '';
+			if ($service !== 'analysis' && $service !== 'plots') {
+				continue;
+			}
+			$rawTier = isset($entry['tier']) && is_string($entry['tier']) ? trim($entry['tier']) : '';
+			if ($service === 'analysis') {
+				$tier = 'analysis';
+			} elseif ($rawTier === 'heavy' || $rawTier === 'fast') {
+				$tier = $rawTier;
+			} else {
+				$tier = 'fast';
+			}
+			$name = isset($entry['name']) && is_string($entry['name']) ? trim($entry['name']) : '';
+			if ($name === '') {
+				$name = 'pandora-' . $service . '-' . $port;
+			}
+			$maxCores = null;
+			if (isset($entry['max_cores']) && is_numeric($entry['max_cores']) && (int) $entry['max_cores'] > 0) {
+				$maxCores = (int) $entry['max_cores'];
+			}
+			$seenPorts[$port] = true;
+			$workers[] = [
+				'name' => $name,
+				'service' => $service,
+				'tier' => $tier,
+				'host' => '127.0.0.1',
+				'port' => $port,
+				'max_cores' => $maxCores,
+			];
+		}
+		return $workers;
 	}
 
 	/**

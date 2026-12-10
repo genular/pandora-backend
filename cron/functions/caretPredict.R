@@ -590,11 +590,30 @@ caretTrainModel <- function(data, model_details, problemType, outcomeColumn, pre
     model_specific_args <- list()
     if(!is.null(model_details[["model_specific_args"]])){
         model_specific_args <- model_details$model_specific_args
+        if (!is.list(model_specific_args)) {
+            model_specific_args <- as.list(model_specific_args)
+        }
     }
     # ranger requires importance="impurity" via `...` (NOT trControl$importance) for caret::varImp()
     if (is.character(model_details$internal_id) && length(model_details$internal_id) == 1 && model_details$internal_id == "ranger") {
         if (is.null(model_specific_args$importance)) {
             model_specific_args$importance <- "impurity"
+        }
+    }
+    # Avoid nested multi-core thread pools when parallel CV folds are active
+    active_cores <- if (exists("CORES", inherits = TRUE)) suppressWarnings(as.integer(base::get("CORES", inherits = TRUE))[1L]) else NA_integer_
+    if (is.na(active_cores) || active_cores < 1L) {
+        active_cores <- if (requireNamespace("foreach", quietly = TRUE)) suppressWarnings(as.integer(foreach::getDoParWorkers())[1L]) else 1L
+    }
+    if (isTRUE(tc_parallel) && !is.na(active_cores) && active_cores > 1L &&
+        is.character(model_details$internal_id) && length(model_details$internal_id) == 1L) {
+        if (identical(model_details$internal_id, "ranger") &&
+            is.null(model_specific_args[["num.threads"]]) && !("num.threads" %in% names(tuneList))) {
+            model_specific_args[["num.threads"]] <- 1L
+        } else if (model_details$internal_id %in% c("xgbTree", "xgbLinear", "xgbDART") &&
+            is.null(model_specific_args[["nthread"]]) && !("nthread" %in% names(tuneList)) &&
+            (!is.list(model_specific_args[["params"]]) || is.null(model_specific_args[["params"]][["nthread"]]))) {
+            model_specific_args[["nthread"]] <- 1L
         }
     }
 

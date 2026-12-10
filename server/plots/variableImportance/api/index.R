@@ -183,7 +183,7 @@ pandora$handle$plots$variableImportance$renderPlot <- expression(
         eff_font <- min(28, max(10, round(base_font * (svg_width / 9.5)^0.3, 1)))
 
         tmp_path <- tempfile(pattern = plotUniqueHash, tmpdir = get_plots_cache_dir(), fileext = ".svg")
-        svg(tmp_path, height = svg_height, width = svg_width, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+        pandora_open_svg(tmp_path, height = svg_height, width = svg_width, pointsize = 12, family = "Arial", bg = "white")
         on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
 
         theme_set(safe_ggplot_theme(settings$theme))

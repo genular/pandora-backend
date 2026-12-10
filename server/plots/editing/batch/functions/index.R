@@ -393,15 +393,36 @@ if (!exists("pandoraBatchAdjustFit", mode = "function")) {
 }
 
 .bv_run_pca_and_pvca <- function(X_mat, safe_meta_cc, cc_idx, active_aliases, alias_to_orig, factor_meta_map) {
-    vars <- apply(X_mat, 2L, function(v) stats::var(v))
+    if (!is.matrix(X_mat)) X_mat <- as.matrix(X_mat)
+    if (!is.double(X_mat)) storage.mode(X_mat) <- "double"
+    vars <- matrixStats::colVars(X_mat)
     keep_c <- is.finite(vars) & (vars >= 1e-12)
     if (sum(keep_c) < 2L) {
         stop(.bv_validation_error("Fewer than 2 non-constant numeric features remain for PCA."))
     }
     X_use <- X_mat[, keep_c, drop = FALSE]
     max_rank <- min(nrow(X_use), ncol(X_use), 25L)
-    pca <- stats::prcomp(X_use, center = TRUE, scale. = TRUE, rank. = max_rank)
-    total_var <- sum((pca$sdev)^2)
+    pca <- NULL
+    total_var <- NA_real_
+    if (requireNamespace("irlba", quietly = TRUE) && min(nrow(X_use), ncol(X_use)) >= max(3L * max_rank, 80L)) {
+        pca <- tryCatch(local({
+            has_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+            old_seed <- if (has_seed) base::get(".Random.seed", envir = .GlobalEnv, inherits = FALSE) else NULL
+            on.exit({
+                if (has_seed) assign(".Random.seed", old_seed, envir = .GlobalEnv)
+                else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) rm(".Random.seed", envir = .GlobalEnv)
+            }, add = TRUE)
+            set.seed(1337L)
+            irlba::prcomp_irlba(X_use, n = max_rank, center = TRUE, scale. = TRUE)
+        }), error = function(e) NULL)
+        if (!is.null(pca)) {
+            total_var <- as.numeric(ncol(X_use))
+        }
+    }
+    if (is.null(pca)) {
+        pca <- stats::prcomp(X_use, center = TRUE, scale. = TRUE, rank. = max_rank)
+        total_var <- sum((pca$sdev)^2)
+    }
     if (!is.finite(total_var) || total_var <= 0) {
         stop(.bv_validation_error("Total numeric feature variance is zero; cannot compute PCA."))
     }

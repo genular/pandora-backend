@@ -152,7 +152,7 @@ pandora$handle$plots$assistant$analyze <- function(req, res) {
         dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0770")
         tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1L, 1e5, 9e5)))
         on.exit(if (file.exists(tmp_f)) invisible(unlink(tmp_f)), add = TRUE)
-        saveRDS(obj, tmp_f)
+        saveRDS(obj, tmp_f, compress = FALSE)
         tryCatch(suppressWarnings(Sys.chmod(tmp_f, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
         if (!isTRUE(file.rename(tmp_f, path))) {
             file.copy(tmp_f, path, overwrite = TRUE)

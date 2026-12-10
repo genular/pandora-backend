@@ -80,7 +80,7 @@ ms_atomic_save_rds <- function(obj, path) {
     dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
     tmp <- paste0(path, ".tmp.", Sys.getpid(), ".", sample.int(1e6, 1L))
     on.exit(if (file.exists(tmp)) unlink(tmp), add = TRUE)
-    saveRDS(obj, file = tmp)
+    saveRDS(obj, file = tmp, compress = FALSE)
     file.rename(tmp, path)
 }
 

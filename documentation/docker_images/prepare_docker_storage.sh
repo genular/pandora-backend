@@ -31,6 +31,41 @@ ensure_runtime_tree() {
 		"${base_dir}/extract"
 }
 
+needs_storage_post_install() {
+	local target_data="${1%/}"
+	local target_runtime="${2%/}"
+	local site_conf
+
+	for site_conf in /etc/nginx/sites-available/genular.conf /etc/nginx/sites-available/default; do
+		if [ -f "$site_conf" ] && ! grep -q '# PANDORA_HARDENED_VHOST_V2' "$site_conf"; then
+			return 0
+		fi
+	done
+
+	if [ ! -r "$CONFIG_FILE" ] || [ ! -r "${BACKEND_DIR}/server/backend/vendor/autoload.php" ]; then
+		return 0
+	fi
+
+	if /usr/bin/php8.2 -r '
+		$cfgFile = $argv[1];
+		$autoload = $argv[2];
+		$wantData = rtrim($argv[3], "/");
+		$wantRuntime = rtrim($argv[4], "/");
+		require_once $autoload;
+		try {
+			$y = \Symfony\Component\Yaml\Yaml::parseFile($cfgFile);
+		} catch (\Throwable $e) {
+			exit(1);
+		}
+		$gotData = rtrim(trim((string)($y["default"]["storage"]["local"]["data_path"] ?? "")), "/");
+		$gotRuntime = rtrim(trim((string)($y["default"]["storage"]["runtime_path"] ?? "")), "/");
+		exit(($gotData === $wantData && $gotRuntime === $wantRuntime) ? 0 : 1);
+	' "$CONFIG_FILE" "${BACKEND_DIR}/server/backend/vendor/autoload.php" "$target_data" "$target_runtime" >/dev/null 2>&1; then
+		return 1
+	fi
+	return 0
+}
+
 # Keep MariaDB bound strictly to loopback
 if [ -f /etc/mysql/mariadb.conf.d/50-server.cnf ]; then
 	sudo sed -i 's/^[[:space:]]*skip-bind-address/# skip-bind-address/' /etc/mysql/mariadb.conf.d/50-server.cnf
@@ -94,8 +129,8 @@ if [ "$CUSTOM_MOUNT" == y ] ; then
 			if [ ! -z "$(ls -A /mnt/data/users)" ]; then
 
 				echo "Copying old files /mnt/data/users /mnt/usrdata/users"
-				# Copy all files from old to new one
-				sudo cp -R -p /mnt/data/users /mnt/usrdata/users
+				# Copy contents of old user directory into new one without nesting users/users
+				sudo cp -a /mnt/data/users/. /mnt/usrdata/users/
 			fi
 
 			# Set hardened group-shared ownership and permissions on user data directory
@@ -114,8 +149,12 @@ if [ "$CUSTOM_MOUNT" == y ] ; then
 	RUNTIME_DIR="${PANDORA_RUNTIME_PATH:-/mnt/usrdata/runtime}"
 	ensure_runtime_tree "$RUNTIME_DIR"
 
-	## Change data and runtime directories in PANDORA backend configuration file
-	cd "${BACKEND_DIR}/server/backend/" && COMPOSER_ALLOW_SUPERUSER=1 PANDORA_RUNTIME_PATH="$RUNTIME_DIR" composer post-install '{"default":{"storage":{"local":{"data_path":"/mnt/usrdata"}}}}'
+	## Change data and runtime directories in PANDORA backend configuration file when needed
+	if needs_storage_post_install "/mnt/usrdata" "$RUNTIME_DIR"; then
+		cd "${BACKEND_DIR}/server/backend/" && COMPOSER_ALLOW_SUPERUSER=1 PANDORA_RUNTIME_PATH="$RUNTIME_DIR" composer post-install '{"default":{"storage":{"local":{"data_path":"/mnt/usrdata"}}}}'
+	else
+		echo "config.yml paths and V2 Nginx vhosts already match /mnt/usrdata; skipping redundant composer post-install."
+	fi
 else
 	echo "Custom mount-point not requested, reseting configuration to default"
 	## Just in case change mysql configuration but this should be already changed!
@@ -138,8 +177,12 @@ else
 	RUNTIME_DIR="${PANDORA_RUNTIME_PATH:-/mnt/runtime}"
 	ensure_runtime_tree "$RUNTIME_DIR"
 
-	## Change data and runtime directories in PANDORA backend configuration file
-	cd "${BACKEND_DIR}/server/backend/" && COMPOSER_ALLOW_SUPERUSER=1 PANDORA_RUNTIME_PATH="$RUNTIME_DIR" composer post-install '{"default":{"storage":{"local":{"data_path":"/mnt/data"}}}}'
+	## Change data and runtime directories in PANDORA backend configuration file when needed
+	if needs_storage_post_install "/mnt/data" "$RUNTIME_DIR"; then
+		cd "${BACKEND_DIR}/server/backend/" && COMPOSER_ALLOW_SUPERUSER=1 PANDORA_RUNTIME_PATH="$RUNTIME_DIR" composer post-install '{"default":{"storage":{"local":{"data_path":"/mnt/data"}}}}'
+	else
+		echo "config.yml paths and V2 Nginx vhosts already match /mnt/data; skipping redundant composer post-install."
+	fi
 fi
 
 # Enforce non-world-readable config.yml permissions and clean any stray public archives
@@ -148,6 +191,23 @@ if [ -f "$CONFIG_FILE" ]; then
 	sudo chmod 0640 "$CONFIG_FILE"
 fi
 sudo rm -f "${BACKEND_DIR}/server/backend/public/downloads/"*.tar.gz
+
+# Refresh dynamic runtime pool outputs when /mnt/usrdata shifts RUNTIME_DIR (or pool env is missing/stale)
+CURRENT_POOL_RUNTIME=""
+if [ -f /etc/pandora-pool.env ]; then
+	CURRENT_POOL_RUNTIME="$(sed -n "s/^export PANDORA_RUNTIME_PATH='\(.*\)'$/\1/p" /etc/pandora-pool.env | head -n 1)"
+fi
+POOL_SCRIPT="/usr/local/bin/configure_runtime_pool.sh"
+if [ ! -x "$POOL_SCRIPT" ] && [ -f "${BACKEND_DIR}/documentation/docker_images/configure_runtime_pool.sh" ]; then
+	POOL_SCRIPT="${BACKEND_DIR}/documentation/docker_images/configure_runtime_pool.sh"
+fi
+if [ -f "$POOL_SCRIPT" ] && { [ "$CURRENT_POOL_RUNTIME" != "$RUNTIME_DIR" ] || [ ! -f "${RUNTIME_DIR}/worker_pool.json" ]; }; then
+	if [ "$(id -u)" -eq 0 ]; then
+		PANDORA_RUNTIME_PATH="$RUNTIME_DIR" /bin/bash "$POOL_SCRIPT"
+	else
+		sudo -E PANDORA_RUNTIME_PATH="$RUNTIME_DIR" /bin/bash "$POOL_SCRIPT"
+	fi
+fi
 
 ## Restart dependent services with new configuration
 ## cron:cron_00      

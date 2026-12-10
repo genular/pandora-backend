@@ -174,9 +174,39 @@ calculate_tsne <- function(dataset, settings, fileHeader, removeGroups = TRUE){
     # Only skip scaling inside PCA/Rtsne when user actually scaled, range-normalized, or pareto-scaled columns
     pca.scale <- !(is.character(settings$preProcessDataset) && any(c("scale", "range", "pareto") %in% settings$preProcessDataset))
 
-    # Perform PCA to determine initial_dims
-    pca_result <- stats::prcomp(tsne_data, center = TRUE, scale. = pca.scale)
-    explained_variance <- cumsum(pca_result$sdev^2) / sum(pca_result$sdev^2)
+    # Perform PCA to determine initial_dims (use truncated irlba SVD on wide/tall matrices with exact total variance)
+    pca_result <- NULL
+    total_var <- NA_real_
+    if (requireNamespace("irlba", quietly = TRUE) && min(num_samples, num_features) >= 180L) {
+        k_cap <- min(100L, num_samples - 1L, num_features - 1L)
+        pca_result <- tryCatch(local({
+            has_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+            old_seed <- if (has_seed) base::get(".Random.seed", envir = .GlobalEnv, inherits = FALSE) else NULL
+            on.exit({
+                if (has_seed) assign(".Random.seed", old_seed, envir = .GlobalEnv)
+                else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) rm(".Random.seed", envir = .GlobalEnv)
+            }, add = TRUE)
+            set.seed(1337L)
+            irlba::prcomp_irlba(tsne_data, n = k_cap, center = TRUE, scale. = pca.scale)
+        }), error = function(e) NULL)
+        if (!is.null(pca_result)) {
+            total_var <- if (isTRUE(pca.scale)) {
+                as.numeric(num_features)
+            } else {
+                ts_mat <- as.matrix(tsne_data)
+                if (!is.double(ts_mat)) storage.mode(ts_mat) <- "double"
+                sum(matrixStats::colVars(ts_mat, na.rm = TRUE))
+            }
+            if (!is.finite(total_var) || total_var <= 0) {
+                total_var <- sum(pca_result$sdev^2)
+            }
+        }
+    }
+    if (is.null(pca_result)) {
+        pca_result <- stats::prcomp(tsne_data, center = TRUE, scale. = pca.scale)
+        total_var <- sum(pca_result$sdev^2)
+    }
+    explained_variance <- cumsum(pca_result$sdev^2) / total_var
 
     if(any(explained_variance <= 0.9)){
         initial_dims <- max(which(explained_variance <= 0.9))
@@ -368,7 +398,7 @@ plot_tsne <- function(info.norm, groupingVariable = NULL, settings, tmp_hash){
         )
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
@@ -407,7 +437,7 @@ plot_tsne_color_by <- function(info.norm, groupingVariable = NULL, colorVariable
         theme(text = element_text(size = settings$fontSize), legend.position = settings$legendPosition)
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
@@ -840,7 +870,7 @@ plot_clustered_tsne <- function(info.norm, cluster_data, settings, tmp_hash){
                            show.legend = FALSE)
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
@@ -966,7 +996,7 @@ plot_cluster_features_means <- function(data, settings, tmp_hash, fileHeader = N
     }
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     suppressWarnings(print(plotData))
     grDevices::dev.off()
@@ -1044,7 +1074,7 @@ plot_cluster_features_means_separated <- function(data, settings, tmp_hash, file
     }
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     suppressWarnings(print(plotData))
     grDevices::dev.off()
@@ -1215,7 +1245,7 @@ cluster_heatmap <-function(cluster_data, settings, tmp_hash, fileHeader = NULL){
 
     if (isTRUE(clustering_out_status)) {
         tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-        svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+        if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
         on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
         grid::grid.newpage()
         grid::grid.draw(clustering_out$gtable)

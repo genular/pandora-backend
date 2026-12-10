@@ -80,29 +80,54 @@ if [ -f /etc/mysql/mariadb.conf.d/50-server.cnf ]; then
     fi
 fi
 
-# Sync hardened global Nginx config if inherited base image still lacks server_tokens off
+# Sync hardened & tuned global Nginx config if inherited base image lacks PANDORA_NGINX_TUNED_V2
 HARDENED_NGINX_CONF="${BACKEND_DIR}/documentation/docker_images/base_image/configs/etc/nginx/nginx.conf"
-if [ -f "$HARDENED_NGINX_CONF" ] && [ -f /etc/nginx/nginx.conf ] && ! grep -qE '^[[:space:]]*server_tokens[[:space:]]+off;' /etc/nginx/nginx.conf; then
+if [ -f "$HARDENED_NGINX_CONF" ] && [ -f /etc/nginx/nginx.conf ] && ! grep -q '# PANDORA_NGINX_TUNED_V2' /etc/nginx/nginx.conf; then
     cp "$HARDENED_NGINX_CONF" /etc/nginx/nginx.conf
     chown root:root /etc/nginx/nginx.conf
     chmod 0644 /etc/nginx/nginx.conf
+fi
+
+# Apply cgroup-aware worker pool and Nginx/PHP-FPM/MariaDB/cron sizing
+POOL_SCRIPT="/usr/local/bin/configure_runtime_pool.sh"
+if [ ! -x "$POOL_SCRIPT" ] && [ -f "${BACKEND_DIR}/documentation/docker_images/configure_runtime_pool.sh" ]; then
+    POOL_SCRIPT="${BACKEND_DIR}/documentation/docker_images/configure_runtime_pool.sh"
+fi
+if [ -f "$POOL_SCRIPT" ]; then
+    PANDORA_RUNTIME_PATH="$RUNTIME_DIR" /bin/bash "$POOL_SCRIPT"
 fi
 
 # Remove any legacy phpinfo probe or stray public download archives on startup
 rm -f /var/www/html/genular-info.php
 rm -f "${BACKEND_DIR}/server/backend/public/downloads/"*.tar.gz
 
-# Check if environment variables are set and run yarn if they are
+# Rebuild frontend bundle only when specified SERVER_*_URL values differ from the baked stamp
+BUILD_URLS_STAMP="${FRONTEND_DIR}/compiled/web/.pandora_build_urls"
 if [ -n "$SERVER_FRONTEND_URL" ] && [ -n "$SERVER_BACKEND_URL" ] && [ -n "$SERVER_HOMEPAGE_URL" ]; then
-    echo "Running yarn with specified environment variables..."
+    DESIRED_BUILD_URLS="${SERVER_FRONTEND_URL}|${SERVER_BACKEND_URL}|${SERVER_HOMEPAGE_URL}"
+    CURRENT_BUILD_URLS=""
+    if [ -f "$BUILD_URLS_STAMP" ]; then
+        CURRENT_BUILD_URLS="$(head -n 1 "$BUILD_URLS_STAMP" | tr -d '\r\n')"
+    fi
+    if [ "$CURRENT_BUILD_URLS" = "$DESIRED_BUILD_URLS" ] && [ -f "${FRONTEND_DIR}/compiled/web/index.html" ]; then
+        echo "Frontend build URLs unchanged. Skipping yarn webpack rebuild."
+    else
+        echo "Running yarn with specified environment variables..."
 
-    cd "$FRONTEND_DIR" || exit 1
-    yarn run webpack:web:prod \
-        --isDemoServer=false \
-        --server_frontend="$SERVER_FRONTEND_URL" \
-        --server_backend="$SERVER_BACKEND_URL" \
-        --server_homepage="$SERVER_HOMEPAGE_URL"
-    chown -hR genular:www-data "/var/www/genular"
+        cd "$FRONTEND_DIR" || exit 1
+        if yarn run webpack:web:prod \
+            --isDemoServer=false \
+            --server_frontend="$SERVER_FRONTEND_URL" \
+            --server_backend="$SERVER_BACKEND_URL" \
+            --server_homepage="$SERVER_HOMEPAGE_URL"; then
+            mkdir -p "${FRONTEND_DIR}/compiled/web"
+            printf '%s\n' "$DESIRED_BUILD_URLS" > "$BUILD_URLS_STAMP"
+            chown -hR genular:www-data "/var/www/genular"
+        else
+            echo "ERROR: yarn webpack:web:prod failed." >&2
+            exit 1
+        fi
+    fi
 else
     echo "Environment variables for yarn not specified. Skipping yarn run."
 fi

@@ -1,10 +1,73 @@
+.pandora_cron_db_state <- new.env(parent = emptyenv())
+.pandora_cron_db_state$schema_attempted <- FALSE
+.pandora_cron_db_state$lease_enabled <- TRUE
+.pandora_cron_db_state$lease_warned <- FALSE
+.pandora_cron_db_state$skip_locked_supported <- TRUE
+
+pandora_is_mysql_dup_schema_err <- function(msg) {
+    txt <- tolower(as.character(msg %||% "")[1L])
+    grepl("\\b(1060|1061)\\b|duplicate column name|duplicate key name", txt, perl = TRUE)
+}
+
+pandora_is_missing_lease_col_err <- function(msg) {
+    txt <- tolower(as.character(msg %||% "")[1L])
+    grepl("\\b1054\\b|unknown column", txt, perl = TRUE) &&
+        grepl("claimed_by|claimed_at|heartbeat_at|lease_expires_at", txt, perl = TRUE)
+}
+
+pandora_is_skip_locked_syntax_err <- function(msg) {
+    txt <- tolower(as.character(msg %||% "")[1L])
+    grepl("\\b1064\\b|syntax error", txt, perl = TRUE) &&
+        grepl("skip locked|locked", txt, perl = TRUE)
+}
+
+pandora_normalize_worker_id <- function(worker_id) {
+    if (is.null(worker_id) || length(worker_id) == 0L || is.na(worker_id[1L])) {
+        return("")
+    }
+    wid <- trimws(as.character(worker_id[1L]))
+    if (!nzchar(wid)) return("")
+    substr(wid, 1L, 128L)
+}
+
+pandora_normalize_lease_sec <- function(lease_sec, default_sec = 900L) {
+    val <- suppressWarnings(as.integer(lease_sec)[1L])
+    if (is.na(val) || !is.finite(val) || val < 60L) {
+        val <- as.integer(default_sec)
+    }
+    max(60L, val)
+}
+
+pandora_format_queue_entry <- function(results) {
+    queue <- list()
+    if (is.data.frame(results) && nrow(results) > 0L) {
+        packages <- as.numeric(jsonlite::fromJSON(results[1L, ]$packages)$packageID)
+        queue <- list(
+            "queueID" = results[1L, ]$id,
+            "uid" = as.integer(results[1L, ]$uid),
+            "queueName" = as.character(results[1L, ]$name),
+            "internalServerID" = 0,
+            "packages" = packages,
+            "initialization_time" = NULL,
+            "selectedOptions" = jsonlite::fromJSON(results[1L, ]$selectedOptions)
+        )
+    }
+    queue
+}
+
+pandora_warn_lease_fallback_once <- function() {
+    .pandora_cron_db_state$lease_enabled <- FALSE
+    if (!isTRUE(.pandora_cron_db_state$lease_warned)) {
+        .pandora_cron_db_state$lease_warned <- TRUE
+        cat("===> WARNING: dataset_queue lease columns unavailable (insufficient DB privileges or unmigrated schema); falling back to legacy getProcessingEntries()\r\n")
+    }
+}
+
 #' @title getProcessingEntries
 #' @description Returns next processing queue from database. Used if cron is used in single server mode.
 #' Otherwise base64 encoded data from PANDORA_DATA that is created by could.init script is used
-#' @return data-frame
+#' @return list formatted queue payload matching cron/main.R serverData (empty list if idle)
 getProcessingEntries <- function(){
-    queue = list()
-
     ## Get older processing entries first
     #
     # 1 - user confirms re-samples back in UI
@@ -12,33 +75,341 @@ getProcessingEntries <- function(){
     # 4 - Processing
     # 8 - User resumes
     query <- "SELECT id, uid, name, packages, selectedOptions FROM dataset_queue WHERE status IN(1,3,4,8) ORDER BY id ASC LIMIT 1"
-    
+
     results <- dbGetQuery(databasePool, query)
-
-    if(nrow(results) > 0){
-        packages <- as.numeric(jsonlite::fromJSON(results[1, ]$packages)$packageID)
-        queue <- list(
-            "queueID" = results[1, ]$id,
-            "uid" = as.integer(results[1, ]$uid),
-            "queueName" = as.character(results[1, ]$name),
-            "internalServerID" = 0,
-            "packages" = packages,
-            "initialization_time" = NULL,
-            "selectedOptions" = jsonlite::fromJSON(results[1, ]$selectedOptions)
-        )
-    }
-
-    return(queue)
+    return(pandora_format_queue_entry(results))
 }
 
-#' @title Idempotently verify additive study-design and model-telemetry columns/indexes exist
+#' @title Atomically claim the next eligible queue with per-user fairness and worker leasing
+#' @description Computes active in-flight queue counts per user via a non-locking snapshot read
+#' (avoiding InnoDB lock escalation on busy users' rows), then locks and claims one eligible queue
+#' inside a transaction via FOR UPDATE SKIP LOCKED (falling back to FOR UPDATE on MariaDB < 10.6).
+#' Gracefully falls back to getProcessingEntries() when lease columns cannot be added.
+#' @param worker_id Unique slot worker identity (host:slotN:pid, truncated to 128 chars)
+#' @param initial_lease_sec Lease duration in seconds (default 900L, min 60L)
+#' @return list formatted queue payload matching getProcessingEntries() (empty list if none claimed)
+db.apps.claimNextQueue <- function(worker_id, initial_lease_sec = 900L) {
+    wid <- pandora_normalize_worker_id(worker_id)
+    if (!nzchar(wid)) {
+        stop("db.apps.claimNextQueue requires a non-empty worker_id")
+    }
+    lease_i <- pandora_normalize_lease_sec(initial_lease_sec, default_sec = 900L)
+
+    if (!isTRUE(.pandora_cron_db_state$lease_enabled)) {
+        return(getProcessingEntries())
+    }
+
+    attempt_claim <- function() {
+        conn <- pool::poolCheckout(databasePool)
+        on.exit(pool::poolReturn(conn), add = TRUE)
+
+        # Snapshot active lease counts per user outside FOR UPDATE so sibling SKIP LOCKED slots are never blocked
+        active_sql <- paste(
+            "SELECT uid, COUNT(*) AS active_cnt",
+            "FROM dataset_queue",
+            "WHERE status IN (1, 3, 4, 8)",
+            "  AND claimed_by IS NOT NULL",
+            "  AND lease_expires_at >= NOW()",
+            "GROUP BY uid"
+        )
+        active_df <- DBI::dbGetQuery(conn, active_sql)
+        order_clause <- "ORDER BY id ASC"
+        if (is.data.frame(active_df) && nrow(active_df) > 0L) {
+            u_vals <- suppressWarnings(as.integer(active_df$uid))
+            c_vals <- suppressWarnings(as.integer(active_df$active_cnt))
+            keep <- !is.na(u_vals) & !is.na(c_vals) & c_vals > 0L
+            if (any(keep)) {
+                when_parts <- sprintf("WHEN %d THEN %d", u_vals[keep], c_vals[keep])
+                order_clause <- paste0("ORDER BY CASE uid ", paste(when_parts, collapse = " "), " ELSE 0 END ASC, id ASC")
+            }
+        }
+
+        base_select <- paste(
+            "SELECT id, uid, name, packages, selectedOptions",
+            "FROM dataset_queue",
+            "WHERE status IN (1, 3, 4, 8)",
+            "  AND (claimed_by IS NULL OR lease_expires_at < NOW())",
+            order_clause,
+            "LIMIT 1"
+        )
+
+        DBI::dbWithTransaction(conn, {
+            cand <- if (isTRUE(.pandora_cron_db_state$skip_locked_supported)) {
+                tryCatch(
+                    DBI::dbGetQuery(conn, paste(base_select, "FOR UPDATE SKIP LOCKED")),
+                    error = function(e) {
+                        if (pandora_is_skip_locked_syntax_err(conditionMessage(e))) {
+                            .pandora_cron_db_state$skip_locked_supported <- FALSE
+                            DBI::dbGetQuery(conn, paste(base_select, "FOR UPDATE"))
+                        } else {
+                            stop(e)
+                        }
+                    }
+                )
+            } else {
+                DBI::dbGetQuery(conn, paste(base_select, "FOR UPDATE"))
+            }
+
+            if (!is.data.frame(cand) || nrow(cand) < 1L) {
+                data.frame()
+            } else {
+                qid <- suppressWarnings(as.integer(cand$id[1L]))
+                if (is.na(qid) || qid <= 0L) {
+                    data.frame()
+                } else {
+                    upd_sql <- paste(
+                        "UPDATE dataset_queue",
+                        "SET claimed_by = ?wid,",
+                        "    claimed_at = COALESCE(claimed_at, NOW()),",
+                        "    heartbeat_at = NOW(),",
+                        "    lease_expires_at = DATE_ADD(NOW(), INTERVAL ?lease SECOND)",
+                        "WHERE id = ?qid",
+                        "  AND status IN (1, 3, 4, 8)",
+                        "  AND (claimed_by IS NULL OR lease_expires_at < NOW())"
+                    )
+                    upd_q <- DBI::sqlInterpolate(conn, upd_sql, wid = wid, lease = lease_i, qid = qid)
+                    affected <- suppressWarnings(as.integer(DBI::dbExecute(conn, upd_q)))
+                    if (!is.na(affected) && affected == 1L) {
+                        cand[1L, , drop = FALSE]
+                    } else {
+                        data.frame()
+                    }
+                }
+            }
+        })
+    }
+
+    fallback_used <- FALSE
+    claimed_row <- tryCatch(
+        attempt_claim(),
+        error = function(e) {
+            if (pandora_is_missing_lease_col_err(conditionMessage(e))) {
+                if (!isTRUE(.pandora_cron_db_state$schema_attempted)) {
+                    pandora_ensure_telemetry_schema(databasePool)
+                    if (isTRUE(.pandora_cron_db_state$lease_enabled)) {
+                        return(tryCatch(
+                            attempt_claim(),
+                            error = function(e2) {
+                                if (pandora_is_missing_lease_col_err(conditionMessage(e2))) {
+                                    pandora_warn_lease_fallback_once()
+                                    fallback_used <<- TRUE
+                                    data.frame()
+                                } else {
+                                    stop(e2)
+                                }
+                            }
+                        ))
+                    }
+                }
+                pandora_warn_lease_fallback_once()
+                fallback_used <<- TRUE
+                return(data.frame())
+            }
+            stop(e)
+        }
+    )
+
+    if (isTRUE(fallback_used)) {
+        return(getProcessingEntries())
+    }
+    if (!is.data.frame(claimed_row) || nrow(claimed_row) < 1L) {
+        return(list())
+    }
+
+    tryCatch(
+        pandora_format_queue_entry(claimed_row),
+        error = function(e) {
+            try(db.apps.releaseQueueLease(claimed_row$id[1L], wid), silent = TRUE)
+            stop(e)
+        }
+    )
+}
+
+#' @title Renew an active cron worker lease on dataset_queue
+#' @description Extends heartbeat_at and lease_expires_at only when the row is still owned by
+#' worker_id and in an active processing status (1, 3, 4, 8). Disambiguates RMySQL 0-row
+#' changed counts occurring within the same 1-second timestamp from lost/paused leases.
+#' @param queue_id dataset_queue.id
+#' @param worker_id Active worker identity string
+#' @param lease_sec Requested lease TTL in seconds (default 900L, min 60L)
+#' @return Logical scalar TRUE iff lease remains validly held and active
+db.apps.renewQueueLease <- function(queue_id, worker_id, lease_sec = 900L) {
+    qid <- suppressWarnings(as.integer(queue_id)[1L])
+    wid <- pandora_normalize_worker_id(worker_id)
+    lease_i <- pandora_normalize_lease_sec(lease_sec, default_sec = 900L)
+    if (is.na(qid) || qid <= 0L || !nzchar(wid)) {
+        return(FALSE)
+    }
+
+    check_active_status_only <- function() {
+        q <- pool::sqlInterpolate(
+            databasePool,
+            "SELECT 1 AS ok FROM dataset_queue WHERE id = ?qid AND status IN (1, 3, 4, 8) LIMIT 1;",
+            qid = qid
+        )
+        res <- DBI::dbGetQuery(databasePool, q)
+        is.data.frame(res) && nrow(res) >= 1L
+    }
+
+    if (!isTRUE(.pandora_cron_db_state$lease_enabled)) {
+        return(tryCatch(check_active_status_only(), error = function(e) {
+            cat(paste0("===> WARNING: renewQueueLease status check failed (queue_id=", qid, "): ", conditionMessage(e), "\r\n"))
+            FALSE
+        }))
+    }
+
+    tryCatch({
+        conn <- pool::poolCheckout(databasePool)
+        on.exit(pool::poolReturn(conn), add = TRUE)
+        upd_q <- DBI::sqlInterpolate(
+            conn,
+            paste(
+                "UPDATE dataset_queue",
+                "SET heartbeat_at = NOW(),",
+                "    lease_expires_at = DATE_ADD(NOW(), INTERVAL ?lease SECOND)",
+                "WHERE id = ?qid",
+                "  AND claimed_by = ?wid",
+                "  AND status IN (1, 3, 4, 8);"
+            ),
+            lease = lease_i,
+            qid = qid,
+            wid = wid
+        )
+        affected <- suppressWarnings(as.integer(DBI::dbExecute(conn, upd_q)))
+        if (!is.na(affected) && affected >= 1L) {
+            return(TRUE)
+        }
+        # RMySQL without CLIENT_FOUND_ROWS returns 0 if NOW() and lease_expires_at fall in the same second
+        chk_q <- DBI::sqlInterpolate(
+            conn,
+            "SELECT 1 AS ok FROM dataset_queue WHERE id = ?qid AND claimed_by = ?wid AND status IN (1, 3, 4, 8) LIMIT 1;",
+            qid = qid,
+            wid = wid
+        )
+        chk <- DBI::dbGetQuery(conn, chk_q)
+        is.data.frame(chk) && nrow(chk) >= 1L
+    }, error = function(e) {
+        if (pandora_is_missing_lease_col_err(conditionMessage(e))) {
+            pandora_warn_lease_fallback_once()
+            return(tryCatch(check_active_status_only(), error = function(e2) FALSE))
+        }
+        cat(paste0("===> WARNING: renewQueueLease failed (queue_id=", qid, "): ", conditionMessage(e), "\r\n"))
+        FALSE
+    })
+}
+
+#' @title Update dataset_queue.status guarded by active worker lease ownership
+#' @param queue_id dataset_queue.id
+#' @param worker_id Active worker identity string
+#' @param status Target integer status code
+#' @param require_active When TRUE, also requires current status IN (1, 3, 4, 8) so admin pause/cancel is never clobbered
+#' @return Logical scalar TRUE iff ownership held (and status matched when require_active = TRUE)
+db.apps.updateQueueStatusIfOwned <- function(queue_id, worker_id, status, require_active = TRUE) {
+    qid <- suppressWarnings(as.integer(queue_id)[1L])
+    st_i <- suppressWarnings(as.integer(status)[1L])
+    wid <- pandora_normalize_worker_id(worker_id)
+    if (is.na(qid) || qid <= 0L || is.na(st_i)) {
+        return(FALSE)
+    }
+    if (!isTRUE(.pandora_cron_db_state$lease_enabled) || !nzchar(wid)) {
+        updateDatabaseField("dataset_queue", "status", st_i, "id", qid)
+        return(TRUE)
+    }
+
+    active_pred <- if (isTRUE(require_active)) " AND status IN (1, 3, 4, 8)" else ""
+    tryCatch({
+        conn <- pool::poolCheckout(databasePool)
+        on.exit(pool::poolReturn(conn), add = TRUE)
+        upd_q <- DBI::sqlInterpolate(
+            conn,
+            paste0("UPDATE dataset_queue SET status = ?status, updated = NOW() WHERE id = ?qid AND claimed_by = ?wid", active_pred, ";"),
+            status = st_i,
+            qid = qid,
+            wid = wid
+        )
+        affected <- suppressWarnings(as.integer(DBI::dbExecute(conn, upd_q)))
+        if (!is.na(affected) && affected >= 1L) {
+            return(TRUE)
+        }
+        chk_q <- DBI::sqlInterpolate(
+            conn,
+            "SELECT 1 AS ok FROM dataset_queue WHERE id = ?qid AND claimed_by = ?wid AND status = ?status LIMIT 1;",
+            qid = qid,
+            wid = wid,
+            status = st_i
+        )
+        chk <- DBI::dbGetQuery(conn, chk_q)
+        is.data.frame(chk) && nrow(chk) >= 1L
+    }, error = function(e) {
+        if (pandora_is_missing_lease_col_err(conditionMessage(e))) {
+            pandora_warn_lease_fallback_once()
+            updateDatabaseField("dataset_queue", "status", st_i, "id", qid)
+            return(TRUE)
+        }
+        cat(paste0("===> WARNING: updateQueueStatusIfOwned failed (queue_id=", qid, ", status=", st_i, "): ", conditionMessage(e), "\r\n"))
+        FALSE
+    })
+}
+
+#' @title Release a worker lease on dataset_queue if still held by worker_id
+#' @param queue_id dataset_queue.id
+#' @param worker_id Active worker identity string
+#' @return invisible(TRUE/FALSE)
+db.apps.releaseQueueLease <- function(queue_id, worker_id) {
+    qid <- suppressWarnings(as.integer(queue_id)[1L])
+    wid <- pandora_normalize_worker_id(worker_id)
+    if (is.na(qid) || qid <= 0L || !nzchar(wid) || !isTRUE(.pandora_cron_db_state$lease_enabled)) {
+        return(invisible(FALSE))
+    }
+    if (!exists("databasePool", inherits = TRUE)) {
+        return(invisible(FALSE))
+    }
+    pool_obj <- base::get("databasePool", inherits = TRUE)
+    if (!isTRUE(tryCatch(pool::dbIsValid(pool_obj), error = function(e) FALSE))) {
+        return(invisible(FALSE))
+    }
+    tryCatch({
+        q <- pool::sqlInterpolate(
+            pool_obj,
+            paste(
+                "UPDATE dataset_queue",
+                "SET claimed_by = NULL,",
+                "    claimed_at = NULL,",
+                "    heartbeat_at = NULL,",
+                "    lease_expires_at = NULL",
+                "WHERE id = ?qid",
+                "  AND claimed_by = ?wid;"
+            ),
+            qid = qid,
+            wid = wid
+        )
+        DBI::dbExecute(pool_obj, q)
+        invisible(TRUE)
+    }, error = function(e) {
+        if (pandora_is_missing_lease_col_err(conditionMessage(e))) {
+            pandora_warn_lease_fallback_once()
+        } else {
+            cat(paste0("===> WARNING: releaseQueueLease failed (queue_id=", qid, "): ", conditionMessage(e), "\r\n"))
+        }
+        invisible(FALSE)
+    })
+}
+
+#' @title Idempotently verify additive study-design, lease, and model-telemetry columns/indexes exist
 #' @param pool DBI/pool connection object
 #' @return invisible(TRUE/FALSE)
 pandora_ensure_telemetry_schema <- function(pool) {
     if (is.null(pool)) return(invisible(FALSE))
+    .pandora_cron_db_state$schema_attempted <- TRUE
+    lease_cols <- c("claimed_by", "claimed_at", "heartbeat_at", "lease_expires_at")
+    lease_cols_ok <- TRUE
     tryCatch({
         col_specs <- list(
             list(table = "dataset_queue", column = "progress_json", ddl = "ALTER TABLE `dataset_queue` ADD COLUMN `progress_json` longtext DEFAULT NULL COMMENT 'Live JSON telemetry snapshot written by cron/main.R'"),
+            list(table = "dataset_queue", column = "claimed_by", ddl = "ALTER TABLE `dataset_queue` ADD COLUMN `claimed_by` varchar(128) DEFAULT NULL COMMENT 'Active cron worker identity host:slotN:pid'"),
+            list(table = "dataset_queue", column = "claimed_at", ddl = "ALTER TABLE `dataset_queue` ADD COLUMN `claimed_at` datetime DEFAULT NULL COMMENT 'Timestamp when active worker lease was acquired'"),
+            list(table = "dataset_queue", column = "heartbeat_at", ddl = "ALTER TABLE `dataset_queue` ADD COLUMN `heartbeat_at` datetime DEFAULT NULL COMMENT 'Last cron worker lease heartbeat'"),
+            list(table = "dataset_queue", column = "lease_expires_at", ddl = "ALTER TABLE `dataset_queue` ADD COLUMN `lease_expires_at` datetime DEFAULT NULL COMMENT 'Lease expiry after which another cron slot may reclaim'"),
             list(table = "dataset_resamples", column = "group_column", ddl = "ALTER TABLE `dataset_resamples` ADD COLUMN `group_column` varchar(255) DEFAULT NULL"),
             list(table = "dataset_resamples", column = "batch_column", ddl = "ALTER TABLE `dataset_resamples` ADD COLUMN `batch_column` varchar(255) DEFAULT NULL"),
             list(table = "dataset_resamples", column = "batch_method", ddl = "ALTER TABLE `dataset_resamples` ADD COLUMN `batch_method` varchar(32) DEFAULT NULL"),
@@ -60,20 +431,42 @@ pandora_ensure_telemetry_schema <- function(pool) {
                     DBI::dbExecute(pool, spec$ddl)
                 }
             }, error = function(e) {
-                cat(paste0("===> WARNING: pandora_ensure_telemetry_schema failed for ", spec$table, ".", spec$column, ": ", conditionMessage(e), "\r\n"))
+                msg <- conditionMessage(e)
+                if (!pandora_is_mysql_dup_schema_err(msg)) {
+                    if (identical(spec$table, "dataset_queue") && (spec$column %in% lease_cols)) {
+                        lease_cols_ok <<- FALSE
+                    }
+                    cat(paste0("===> WARNING: pandora_ensure_telemetry_schema failed for ", spec$table, ".", spec$column, ": ", msg, "\r\n"))
+                }
             })
         }
-        tryCatch({
-            idx_res <- DBI::dbGetQuery(
-                pool,
-                "SELECT COUNT(*) AS cnt FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'models' AND INDEX_NAME = 'idx_models_drid_status';"
-            )
-            if (!is.data.frame(idx_res) || nrow(idx_res) == 0L || as.integer(idx_res$cnt[1L]) == 0L) {
-                DBI::dbExecute(pool, "ALTER TABLE `models` ADD INDEX `idx_models_drid_status` (`drid`, `status`);")
-            }
-        }, error = function(e) {
-            cat(paste0("===> WARNING: pandora_ensure_telemetry_schema failed for idx_models_drid_status: ", conditionMessage(e), "\r\n"))
-        })
+        .pandora_cron_db_state$lease_enabled <- lease_cols_ok
+
+        idx_specs <- list(
+            list(table = "models", index = "idx_models_drid_status", ddl = "ALTER TABLE `models` ADD INDEX `idx_models_drid_status` (`drid`, `status`);"),
+            list(table = "dataset_queue", index = "idx_dq_status_lease_uid", ddl = "ALTER TABLE `dataset_queue` ADD INDEX `idx_dq_status_lease_uid` (`status`, `lease_expires_at`, `uid`, `id`);"),
+            list(table = "dataset_queue", index = "idx_dq_uid_id", ddl = "ALTER TABLE `dataset_queue` ADD INDEX `idx_dq_uid_id` (`uid`, `id`);"),
+            list(table = "dataset_resamples", index = "idx_dr_dqid_source_status", ddl = "ALTER TABLE `dataset_resamples` ADD INDEX `idx_dr_dqid_source_status` (`dqid`, `data_source`, `status`);")
+        )
+        for (spec in idx_specs) {
+            tryCatch({
+                q_idx <- pool::sqlInterpolate(
+                    pool,
+                    "SELECT COUNT(*) AS cnt FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?tbl AND INDEX_NAME = ?idx;",
+                    tbl = spec$table,
+                    idx = spec$index
+                )
+                idx_res <- DBI::dbGetQuery(pool, q_idx)
+                if (!is.data.frame(idx_res) || nrow(idx_res) == 0L || as.integer(idx_res$cnt[1L]) == 0L) {
+                    DBI::dbExecute(pool, spec$ddl)
+                }
+            }, error = function(e) {
+                msg <- conditionMessage(e)
+                if (!pandora_is_mysql_dup_schema_err(msg)) {
+                    cat(paste0("===> WARNING: pandora_ensure_telemetry_schema failed for ", spec$table, ".", spec$index, ": ", msg, "\r\n"))
+                }
+            })
+        }
         invisible(TRUE)
     }, error = function(e) {
         cat(paste0("===> WARNING: pandora_ensure_telemetry_schema failed: ", conditionMessage(e), "\r\n"))

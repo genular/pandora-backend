@@ -61,10 +61,36 @@ if (PHP_SAPI == 'cli') {
 $container = new \League\Container\Container;
 $container->delegate(new \Slim\Container($settings));
 
-// Required to enable auto wiring.
+// Required to enable auto wiring with per-request resolution caching
+// (League\Container 2.x ReflectionContainer lacks cacheResolutions()).
 // https://jenssegers.com/73/dependency-injection-with-league-s-new-container
 $container->delegate(
-	new \League\Container\ReflectionContainer
+	new class extends \League\Container\ReflectionContainer {
+		/** @var array<string, object> */
+		private $resolved = [];
+		/** @var array<string, bool> */
+		private $existsCache = [];
+
+		public function has($alias) {
+			$key = ltrim((string) $alias, '\\');
+			if (!array_key_exists($key, $this->existsCache)) {
+				$this->existsCache[$key] = parent::has($alias);
+			}
+			return $this->existsCache[$key];
+		}
+
+		public function get($alias, array $args = []) {
+			$key = ltrim((string) $alias, '\\');
+			if (empty($args) && array_key_exists($key, $this->resolved)) {
+				return $this->resolved[$key];
+			}
+			$instance = parent::get($alias, $args);
+			if (empty($args)) {
+				$this->resolved[$key] = $instance;
+			}
+			return $instance;
+		}
+	}
 );
 
 $app = new \Slim\App($container);
@@ -72,8 +98,18 @@ $app = new \Slim\App($container);
 // Set up dependencies
 require 'source/dependencies/main.php';
 
-$helpers = $container->get(\PANDORA\Helpers\Helpers::class);
-$container->get('settings')['is_connected'] = $helpers->isConnected(); 
+// Only check outbound connectivity when remote S3 storage is configured outside Docker
+// (FileSystem uses local storage otherwise; Helpers::isConnected() caches 'online'/'offline' for 120s).
+$appSettings = $container->get('settings');
+if (!empty($appSettings['is_docker'])) {
+	$appSettings['is_connected'] = false;
+} else {
+	$s3Secret = $container->get(\Noodlehaus\Config::class)->get('default.storage.s3.secret');
+	$s3Configured = is_string($s3Secret) && trim($s3Secret) !== '' && $s3Secret !== 'PLACEHOLDER';
+	$appSettings['is_connected'] = $s3Configured
+		? (bool) $container->get(\PANDORA\Helpers\Helpers::class)->isConnected()
+		: false;
+}
 
 // Register middleware
 require 'source/middlewares/main.php';

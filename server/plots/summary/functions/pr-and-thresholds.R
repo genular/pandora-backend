@@ -114,7 +114,7 @@ plot_pr_curves <- function(pr_df, legend_labels, prevalence, title, subtitle, se
     }
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(p)
     grDevices::dev.off()

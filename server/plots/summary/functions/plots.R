@@ -65,7 +65,7 @@ plot_auc_roc_multiclass_testing <- function(roc_data, settings, tmp_hash, method
 
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
@@ -122,7 +122,7 @@ plot_auc_roc_multiclass_testing_single <- function(roc_data, auc_labels, setting
 
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
@@ -179,7 +179,7 @@ plot_auc_roc_multiclass_training <- function(roc_data, settings, tmp_hash, metho
 
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
@@ -233,7 +233,7 @@ plot_auc_roc_multiclass_training_single <- function(roc_data, auc_labels, settin
                      color = "Class (AUC)")
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
@@ -345,7 +345,7 @@ plot_auc_roc_training_probabilities <- function(trainingPredictions, outcome_map
 
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
@@ -453,7 +453,7 @@ plot_auc_roc_testing_probabilities <- function(testingPredictions, outcome_mappi
 
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
@@ -560,7 +560,7 @@ plot_auc_roc_class_labels <- function(predictions, outcome_mapping_primary, outc
                 scale_color_manual(values = curve_colors, labels = method_labels)
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()

@@ -1,6 +1,6 @@
 ---
 icon: code
-description: "Two-repository PANDORA v2.1.0 architecture, supervisord and 6-worker PM2 R pool, database migrations, auth design, and least-privilege dev setup."
+description: "Two-repository PANDORA v2.1.0 architecture, cgroup-aware PM2 R pool, multi-slot cron queue, database migrations, auth design, and least-privilege dev setup."
 ---
 
 # Source code & architecture
@@ -35,26 +35,28 @@ Inside Docker, `/entrypoint.sh` finishes directory, PHP-FPM, Nginx, and `config.
 
 Starting `mariadb` and `pm2` sequentially inside `prepare_storage` guarantees `/mnt/usrdata/mysql` is mounted and every SQL migration completes before any R worker opens a database connection.
 
-### 6-Worker PM2 R Plumber Pool (`ecosystem.config.example.js`)
+### Dynamic cgroup-Aware PM2 R Plumber Pool (`ecosystem.config.example.js`)
 
-PM2 `5.3.0` launches six loopback-bound R Plumber workers (`PANDORA_MAX_CORES=6` per worker) writing to shared stdout/stderr log files consumed by `/backend/system/live-logs`:
+PM2 `5.3.0` sizes its loopback-bound R Plumber worker pool automatically from cgroup v2/v1 CPU and memory ceilings (falling back to host totals, with explicit `PANDORA_*` env overrides matching `documentation/docker_images/configure_runtime_pool.sh`), writes the active pool manifest atomically to `<runtime_path>/worker_pool.json` for discovery by PHP health probes and the AI Assistant loopbacks, defaults to `watch: false` (no filesystem polling), and exports thread-pinning guards (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, `BLIS_NUM_THREADS=1`, `VECLIB_MAXIMUM_THREADS=1`) before `Rscript` startup to avoid OpenBLAS pthread deadlocks across forked workers:
 
-* **Analysis pool (2 workers):** `pandora-analysis-1` and `pandora-analysis-2` running `./server/analysis/index.R` (argument `analysis`) on `127.0.0.1:8181–8182`, logging to `server/backend/source/logs/pandora-analysis.log` and `pandora-analysis-error.log`.
-* **Plots pool (4 workers):** `pandora-plots-1` through `pandora-plots-4` running `./server/plots/index.R` (argument `plots`) on `127.0.0.1:8184–8187`, logging to `server/backend/source/logs/pandora-plots.log` and `pandora-plots-error.log`.
+* **Analysis pool (`pandora-analysis-*`):** Runs `./server/analysis/index.R` (argument `analysis`) starting on legacy ports `127.0.0.1:8181–8182` and overflowing from `8201+` (`1`, `2`, or `4` default workers across the `<=10 GiB`, `11–32 GiB`, and `>32 GiB` tiers), logging to `server/backend/source/logs/pandora-analysis.log` and `pandora-analysis-error.log`.
+* **Plots fast pool (`pandora-plots-*`, tier `fast`):** Runs `./server/plots/index.R` (argument `plots`) starting on `127.0.0.1:8184–8187` and overflowing from `8221+` (`2`, `4`, or `8` default workers) for interactive exploration, diagnostics, summaries, and cohort inspection.
+* **Plots heavy pool (`pandora-plots-heavy-*`, tier `heavy`):** Runs dedicated workers starting on `127.0.0.1:8251+` (`1`, `2`, or `4` default workers) isolated so expensive requests (`/plots/exploration/permutation-chance`, `/plots/exploration/learning-curve`, `/plots/editing/tsne/render-plot`, `/plots/editing/umap/render-plot`, `/plots/model-interpretation/render-plot`, and `/plots/editing/batch/variance-audit`) cannot queue behind or stall lightweight plots.
 
-The stock Docker Nginx configuration (`documentation/docker_images/base_image/configs/etc/nginx/sites-available/genular.conf`) forwards port `3012` to `127.0.0.1:8181` and port `3013` to `127.0.0.1:8184`; multi-user deployments can point those two `proxy_pass` blocks at Nginx `upstream` pools covering all `8181–8182` and `8184–8187` workers. Every Plumber router registers `postroute` (and `postserialize` on plots) cleanup hooks that reset `options(pandora.current_uid = NULL)` so caller context never leaks across sequential requests reusing the same R worker.
+The Docker Nginx configuration (`documentation/docker_images/base_image/configs/etc/nginx/sites-available/genular.conf` together with the generated `/etc/nginx/conf.d/pandora-upstreams.conf`) load-balances port `3012` across `pandora_analysis_pool` and port `3013` across `pandora_plots_fast_pool` and `pandora_plots_heavy_pool` (`random two least_conn`), compresses JSON/SVG responses with gzip, serves pre-compressed hashed frontend assets via `gzip_static on` with `immutable` caching, and routes `POST /backend/system/assistant/chat` directly to PHP-FPM with `fastcgi_buffering off; gzip off;` for unbuffered SSE streaming. Inside R, each worker bounds its `dbPool` via `PANDORA_R_DB_POOL_MAX`, accelerates repeat reads with a fail-closed, caller-UID-scoped in-memory LRU cache (`PANDORA_R_LRU_MAX_MB`), coordinates cold cache builds via `filelock::lock()`, writes uncompressed `.rds`/`.RData` runtime caches, accelerates wide PCA/embeddings with `irlba` truncated SVD and `matrixStats` vectorization, renders fast vector plots with `svglite` (falling back to `grDevices::svg()`), and resets `options(pandora.current_uid = NULL)` in `postroute` / `postserialize` hooks so caller context never leaks across requests.
 
-### Asynchronous Cron Runner (`/etc/cron.d/genular`)
+### Multi-Slot Atomic Cron Runner (`/etc/cron.d/genular`)
 
-Two minute-granularity jobs execute under `cron`:
+`configure_runtime_pool.sh` generates one minute-granularity entry per training slot (`PANDORA_CRON_SLOTS`: `1`, `2`, or up to `4` by tier, each with thread-pinning env vars set to `1`), plus `cron/maintenance.sh`:
 
-* `cron/main.R cron_analysis` guarded by `/usr/bin/flock -n /mnt/runtime/locks/pandora_cron.lock` to train queued SIMON jobs without overlapping scheduler launches (logging to `/var/log/pandora-cron.log`).
-* `cron/maintenance.sh` for periodic runtime housekeeping and maintenance tasks.
+* Each slot runs `cron/main.R cron_analysis --slot=<N>` (`PANDORA_CRON_SLOT=<N>`) guarded by its own non-blocking lock `/usr/bin/flock -n <runtime_path>/locks/pandora_cron_slot_<N>.lock` (logging with `[slot<N>:q<ID>]` prefixes to `/var/log/pandora-cron.log`).
+* Concurrent slots claim distinct queued jobs fairly across user IDs inside a MariaDB transaction using `FOR UPDATE SKIP LOCKED` with lease ownership columns (`claimed_by`, `claimed_at`, `heartbeat_at`, `lease_expires_at`), heartbeating renewals during execution so stale leases from terminated workers are automatically reclaimed and each slot only terminates its own child PID tree on exit.
+* `cron/maintenance.sh` handles periodic runtime housekeeping and maintenance tasks.
 
 ### Database, Idempotent Migrations & Benchmark Atlas Seeder
 
-* **MariaDB `10.11.19`** binds strictly to `127.0.0.1:3306` with `skip-bind-address` disabled in `50-server.cnf`. Fresh databases load `documentation/installation/schema.sql`.
-* **Automatic SQL migration runner:** After waiting for MariaDB readiness (`mysqladmin ping`), `prepare_docker_storage.sh` executes every `*.sql` file in `documentation/installation/migrations/` in lexical order. For example, `2026_12_study_design_telemetry.sql` idempotently adds `dataset_queue.progress_json`, study-design columns on `dataset_resamples` (`group_column`, `batch_column`, `batch_method`, `time_column`), lifecycle telemetry columns on `models` (`started_at`, `stage`, `error_code`), updated status metadata (`2=Running`, `3=Skipped`), and composite index `idx_models_drid_status`.
+* **MariaDB `10.11.19`** binds strictly to `127.0.0.1:3306` with `skip-bind-address` disabled in `50-server.cnf`, general query logging disabled by default (`general_log = 0`), and InnoDB buffer pool / connection sizing written to `/etc/mysql/mariadb.conf.d/99-pandora-tuning.cnf` (`max_connections` automatically raised to cover PHP-FPM, all R `dbPool` handles, cron slots, and headroom). Fresh databases load `documentation/installation/schema.sql`.
+* **Automatic SQL migration runner:** After waiting for MariaDB readiness (`mysqladmin ping`), `prepare_docker_storage.sh` executes every `*.sql` file in `documentation/installation/migrations/` in lexical order — including `2026_12_performance_multislot_queue.sql` (adding `claimed_by`, `claimed_at`, `heartbeat_at`, `lease_expires_at` on `dataset_queue` and composite indexes `idx_dq_status_lease_uid`, `idx_dq_uid_id`, and `idx_dr_dqid_source_status`) and `2026_12_study_design_telemetry.sql` (adding `dataset_queue.progress_json`, study-design columns on `dataset_resamples`, lifecycle telemetry columns on `models`, updated status metadata `2=Running` / `3=Skipped`, and composite index `idx_models_drid_status`).
 * **24-Dataset Public Benchmark Atlas:** Reproducible generator script `server/backend/scripts/build_default_datasets.py` compiles `server/backend/resources/default_datasets/manifest.json` alongside compressed `<md5>.csv.tar.gz` archives covering **24** curated datasets across 12 wet-lab techniques and 3 external validation pairs. `DefaultDatasetsSeeder.php` (invoked programmatically or via **Administration → ML & Public Catalog → Sync Default Atlas**) imports the manifest idempotently.
 
 ### Unified API Key Auth & Optional Host `agy-api`
@@ -71,7 +73,7 @@ For production deployments, use the official [Docker installation](../getting-st
 ### Prerequisites
 
 * **Core runtimes:** Git, **Node.js `v14.21.2`** + Yarn (required for the Webpack 4 / Vue `2.6.12` frontend toolchain; use `nvm` on hosts with newer system Node), **PHP `8.2`** + Composer, **R `4.5.x`**, JDK (for `R CMD javareconf`), Python 3 + `python3-pandas`, **MariaDB `10.11`** (or MySQL 8.0+), **PM2 `5.3+`**, Nginx `1.22+` (optional for single-developer testing), and `flock` (`util-linux`).
-* **Native build headers (for compiling R packages):** `build-essential`, `gfortran`, `libssl-dev`, `libxml2-dev`, `libcurl4-openssl-dev`, `libssh2-1-dev`, `libopenblas-dev`, `mesa-common-dev`, `libglu1-mesa-dev`, `freeglut3-dev`, and `librsvg2-bin`.
+* **Native build headers (for compiling R packages):** `build-essential`, `gfortran`, `libssl-dev`, `libxml2-dev`, `libcurl4-openssl-dev`, `libssh2-1-dev`, `libopenblas-dev`, `libfontconfig1-dev`, `libfreetype6-dev`, `libharfbuzz-dev`, `libfribidi-dev`, `mesa-common-dev`, `libglu1-mesa-dev`, `freeglut3-dev`, and `librsvg2-bin`.
 
 ### 1. Clone Both Repositories
 
@@ -180,14 +182,14 @@ Never grant world-writable permissions to web roots, configuration files, logs, 
 
 ### 5. Start the PHP API and R Plumber Worker Pool
 
-Install the required R packages referenced by `documentation/docker_images/base_image/debootstrap` (core runtime packages include `plumber`, `config`, `DBI`, `RMariaDB`, `data.table`, `jsonlite`, `tidyverse`, `caret`, `glmnet`, `survival`, `ggplot2`, `pheatmap`, `FactoMineR`, `Rtsne`, `uwot`, `vegan`, and `car`), then start the backend services:
+Install the required R packages referenced by `documentation/docker_images/base_image/debootstrap` (core runtime packages include `plumber`, `config`, `DBI`, `RMySQL`, `pool`, `data.table`, `filelock`, `irlba`, `RSpectra`, `matrixStats`, `svglite`, `systemfonts`, `jsonlite`, `tidyverse`, `caret`, `glmnet`, `survival`, `ggplot2`, `pheatmap`, `FactoMineR`, `Rtsne`, `uwot`, `vegan`, and `car`), then start the backend services:
 
 ```bash
 # Development PHP API (use PHP-FPM 8.2 + Nginx in shared/production setups)
 cd "${GIT_BACKEND_LOCAL}/server/backend"
 php -S 127.0.0.1:3011 -t public
 
-# Start the 6-worker PM2 R Plumber pool (2 analysis: 8181–8182, 4 plots: 8184–8187)
+# Start the auto-sized PM2 R Plumber pool (writes <runtime_path>/worker_pool.json)
 cd "${GIT_BACKEND_LOCAL}"
 pm2 start ecosystem.config.js
 pm2 status
@@ -229,14 +231,21 @@ sudo touch /var/log/pandora-cron.log
 sudo chown genular:www-data /var/log/pandora-cron.log
 sudo chmod 0660 /var/log/pandora-cron.log
 
-# Single manual execution
-/usr/bin/flock -n /mnt/runtime/locks/pandora_cron.lock \
-  /usr/bin/Rscript "${GIT_BACKEND_LOCAL}/cron/main.R" cron_analysis >> /var/log/pandora-cron.log 2>&1
+# Single manual execution (slot 1 with BLAS/OMP threads pinned to 1)
+PANDORA_CRON_SLOT=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  /usr/bin/flock -n /mnt/runtime/locks/pandora_cron_slot_1.lock \
+  /usr/bin/Rscript --vanilla "${GIT_BACKEND_LOCAL}/cron/main.R" cron_analysis --slot=1 >> /var/log/pandora-cron.log 2>&1
 ```
 
-For recurring execution in `/etc/cron.d/genular` (owned `root:root`, mode `0644`):
+For recurring execution in `/etc/cron.d/genular` (owned `root:root`, mode `0644`; add additional numbered slot lines to run multiple SIMON training queues in parallel):
 
 ```cron
-* * * * * genular install -d -m 2770 -o genular -g www-data /mnt/runtime/locks && /usr/bin/flock -n /mnt/runtime/locks/pandora_cron.lock /usr/bin/Rscript /var/www/genular/pandora-backend/cron/main.R cron_analysis >>/var/log/pandora-cron.log 2>&1
+OPENBLAS_NUM_THREADS=1
+OMP_NUM_THREADS=1
+MKL_NUM_THREADS=1
+BLIS_NUM_THREADS=1
+VECLIB_MAXIMUM_THREADS=1
+R_DATATABLE_NUM_THREADS=1
+* * * * * genular install -d -m 2770 -o genular -g www-data /mnt/runtime/locks && PANDORA_CRON_SLOT=1 /usr/bin/flock -n /mnt/runtime/locks/pandora_cron_slot_1.lock /usr/bin/Rscript --vanilla /var/www/genular/pandora-backend/cron/main.R cron_analysis --slot=1 >>/var/log/pandora-cron.log 2>&1
 * * * * * genular /usr/bin/bash /var/www/genular/pandora-backend/cron/maintenance.sh >>/var/log/pandora-cron.log 2>&1
 ```

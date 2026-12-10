@@ -339,7 +339,7 @@ pandora$handle$plots$editing$correlation$renderPlot <- expression(
 
             svg_dim <- min(15, max(9.5, 6.5 + n_vars * 0.22 + max_lbl_len * 0.06))
             tmp_path <- tempfile(pattern = plot_unique_hash[["correlation_plot"]], tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-            svg(tmp_path, width = svg_dim, height = svg_dim, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+            pandora_open_svg(tmp_path, width = svg_dim, height = svg_dim, pointsize = 12, family = "Arial", bg = "white")
             on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
 
             corrplot_out <- FALSE

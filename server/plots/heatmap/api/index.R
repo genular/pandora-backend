@@ -199,7 +199,7 @@ pandora$handle$plots$heatmap$renderPlot <- expression(
             svg_height <- min(16, max(6.5, (raw_w_cm / 2.54) * raw_ratio + 0.6))
 
             tmp_path <- tempfile(pattern = plotUniqueHash, tmpdir = get_plots_cache_dir(), fileext = ".svg")
-            svg(tmp_path, width = svg_width, height = svg_height, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+            pandora_open_svg(tmp_path, width = svg_width, height = svg_height, pointsize = 12, family = "Arial", bg = "white")
             on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
             grid::grid.newpage()
             grid::pushViewport(grid::viewport(x = 0.02, y = 0.5, width = 0.90, height = 0.94, just = c("left", "center")))

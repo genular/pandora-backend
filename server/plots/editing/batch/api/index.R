@@ -42,7 +42,7 @@
     dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0770")
     tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", sample.int(900000L, 1L) + 99999L)
     on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
-    saveRDS(obj, file = tmp_f)
+    saveRDS(obj, file = tmp_f, compress = FALSE)
     tryCatch(suppressWarnings(Sys.chmod(tmp_f, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
     if (!isTRUE(file.rename(tmp_f, path))) {
         file.copy(tmp_f, path, overwrite = TRUE)
@@ -318,11 +318,25 @@ pandora$handle$plots$editing$batch$varianceAudit <- function(req, res, ...) {
     )
     cache_rds <- file.path(cache_dir, paste0(cache_hash, ".rds"))
 
-    if (!isTRUE(force_refresh) && file.exists(cache_rds)) {
+    try_read_cached <- function() {
+        if (isTRUE(force_refresh) || !file.exists(cache_rds)) {
+            return(NULL)
+        }
         cached <- tryCatch(readRDS(cache_rds), error = function(e) NULL)
         if (is.list(cached) && is.list(cached$pvcaBefore)) {
             return(list(success = TRUE, message = cached))
         }
+        NULL
+    }
+    cached_resp <- try_read_cached()
+    if (!is.null(cached_resp)) {
+        return(cached_resp)
+    }
+
+    pandora_with_cache_lock(paste0("batch_var:", cache_rds), {
+    cached_resp <- try_read_cached()
+    if (!is.null(cached_resp)) {
+        return(cached_resp)
     }
 
     audit_res <- tryCatch(
@@ -388,4 +402,5 @@ pandora$handle$plots$editing$batch$varianceAudit <- function(req, res, ...) {
     }
 
     list(success = TRUE, message = audit_res)
+    })
 }

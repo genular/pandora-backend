@@ -3543,6 +3543,34 @@ class AssistantToolRegistry
             }
         }
 
+        $cfgForRuntime = ($this->config instanceof \Noodlehaus\Config) ? $this->config : null;
+        $manifestWorkers = Helpers::readWorkerPoolManifest($cfgForRuntime);
+        $fastPorts = [];
+        foreach ($manifestWorkers as $worker) {
+            if (
+                isset($worker['host'], $worker['service'], $worker['tier'], $worker['port'])
+                && $worker['host'] === '127.0.0.1'
+                && $worker['service'] === 'plots'
+                && $worker['tier'] === 'fast'
+                && $worker['port'] >= 1024
+                && $worker['port'] <= 65535
+            ) {
+                $fastPorts[] = (int) $worker['port'];
+            }
+        }
+        $fastCount = count($fastPorts);
+        if ($fastCount > 0) {
+            $pick = 0;
+            if ($fastCount > 1) {
+                try {
+                    $pick = random_int(0, $fastCount - 1);
+                } catch (\Throwable $e) {
+                    $pick = mt_rand(0, $fastCount - 1);
+                }
+            }
+            return 'http://127.0.0.1:' . $fastPorts[$pick];
+        }
+
         $host = '127.0.0.1';
         $port = 8184;
         if (is_object($this->config) && method_exists($this->config, 'get')) {

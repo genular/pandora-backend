@@ -1,0 +1,529 @@
+#!/bin/bash
+# Idempotent, cgroup v2/v1-aware runtime pool and service auto-sizing helper for PANDORA containers.
+# Generates Nginx upstreams, PHP-FPM pool/ini drop-ins, MariaDB tuning drop-in,
+# multi-slot cron fragment, <runtime>/worker_pool.json, and /etc/pandora-pool.env atomically.
+
+set -euo pipefail
+
+OUT_ROOT="${PANDORA_OUTPUT_ROOT:-}"
+OUT_ROOT="${OUT_ROOT%/}"
+
+max_int() {
+    if [ "$1" -ge "$2" ]; then
+        printf '%d' "$1"
+    else
+        printf '%d' "$2"
+    fi
+}
+
+min_int() {
+    if [ "$1" -le "$2" ]; then
+        printf '%d' "$1"
+    else
+        printf '%d' "$2"
+    fi
+}
+
+detect_mem_gib() {
+    if [ -n "${PANDORA_DETECTED_MEM_GIB:-}" ] && [[ "${PANDORA_DETECTED_MEM_GIB}" =~ ^[0-9]+$ ]] && [ "$((10#${PANDORA_DETECTED_MEM_GIB}))" -ge 1 ]; then
+        printf '%d' "$((10#${PANDORA_DETECTED_MEM_GIB}))"
+        return 0
+    fi
+
+    local host_kb host_bytes cg_raw eff_bytes
+    host_kb="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || true)"
+    if [ -z "$host_kb" ] || ! [[ "$host_kb" =~ ^[0-9]+$ ]]; then
+        printf '8'
+        return 0
+    fi
+    host_bytes="$(awk -v kb="$host_kb" 'BEGIN { printf "%.0f", kb * 1024 }')"
+    eff_bytes="$host_bytes"
+
+    if [ -r /sys/fs/cgroup/memory.max ]; then
+        cg_raw="$(tr -d '[:space:]' < /sys/fs/cgroup/memory.max 2>/dev/null || true)"
+        if [[ "$cg_raw" =~ ^[0-9]+$ ]]; then
+            eff_bytes="$(awk -v cg="$cg_raw" -v host="$host_bytes" 'BEGIN { if (cg > 0 && cg < host) printf "%.0f", cg; else printf "%.0f", host }')"
+        fi
+    elif [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then
+        cg_raw="$(tr -d '[:space:]' < /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || true)"
+        if [[ "$cg_raw" =~ ^[0-9]+$ ]]; then
+            eff_bytes="$(awk -v cg="$cg_raw" -v host="$host_bytes" 'BEGIN { if (cg > 0 && cg < host) printf "%.0f", cg; else printf "%.0f", host }')"
+        fi
+    fi
+
+    awk -v b="$eff_bytes" 'BEGIN { g = int(b / 1073741824); if (g < 1) g = 1; printf "%d", g }'
+}
+
+detect_cpus() {
+    if [ -n "${PANDORA_DETECTED_CPUS:-}" ] && [[ "${PANDORA_DETECTED_CPUS}" =~ ^[0-9]+$ ]] && [ "$((10#${PANDORA_DETECTED_CPUS}))" -ge 1 ]; then
+        printf '%d' "$((10#${PANDORA_DETECTED_CPUS}))"
+        return 0
+    fi
+
+    local host_cpus quota period cg_cpus eff_cpus
+    host_cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || printf '2')"
+    if ! [[ "$host_cpus" =~ ^[0-9]+$ ]] || [ "$host_cpus" -lt 1 ]; then
+        host_cpus=2
+    fi
+    eff_cpus="$host_cpus"
+
+    if [ -r /sys/fs/cgroup/cpu.max ]; then
+        read -r quota period _ < /sys/fs/cgroup/cpu.max 2>/dev/null || true
+        if [[ "${quota:-}" =~ ^[0-9]+$ ]] && [[ "${period:-}" =~ ^[0-9]+$ ]] && [ "$((10#${period}))" -gt 0 ]; then
+            cg_cpus=$(( (10#${quota}) / (10#${period}) ))
+            cg_cpus="$(max_int 1 "$cg_cpus")"
+            eff_cpus="$(min_int "$host_cpus" "$cg_cpus")"
+        fi
+    elif [ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ] && [ -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]; then
+        quota="$(tr -d '[:space:]' < /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null || true)"
+        period="$(tr -d '[:space:]' < /sys/fs/cgroup/cpu/cpu.cfs_period_us 2>/dev/null || true)"
+        if [[ "$quota" =~ ^[0-9]+$ ]] && [[ "$period" =~ ^[0-9]+$ ]] && [ "$((10#${quota}))" -gt 0 ] && [ "$((10#${period}))" -gt 0 ]; then
+            cg_cpus=$(( (10#${quota}) / (10#${period}) ))
+            cg_cpus="$(max_int 1 "$cg_cpus")"
+            eff_cpus="$(min_int "$host_cpus" "$cg_cpus")"
+        fi
+    fi
+
+    printf '%d' "$eff_cpus"
+}
+
+resolve_int() {
+    local var_name="$1"
+    local default_val="$2"
+    local min_val="$3"
+    local max_val="${4:-}"
+    local raw="${!var_name:-}"
+
+    if [ -z "$raw" ]; then
+        printf '%d' "$default_val"
+        return 0
+    fi
+    if ! [[ "$raw" =~ ^[0-9]+$ ]]; then
+        echo "[configure_runtime_pool] Warning: ignoring invalid integer ${var_name}='${raw}'; using ${default_val}" >&2
+        printf '%d' "$default_val"
+        return 0
+    fi
+    local parsed=$((10#${raw}))
+    if [ "$parsed" -lt "$min_val" ]; then
+        echo "[configure_runtime_pool] Warning: clamping ${var_name}=${parsed} to minimum ${min_val}" >&2
+        parsed="$min_val"
+    elif [ -n "$max_val" ] && [ "$parsed" -gt "$max_val" ]; then
+        echo "[configure_runtime_pool] Warning: clamping ${var_name}=${parsed} to maximum ${max_val}" >&2
+        parsed="$max_val"
+    fi
+    printf '%d' "$parsed"
+}
+
+resolve_size() {
+    local var_name="$1"
+    local default_val="$2"
+    local raw="${!var_name:-}"
+
+    if [ -z "$raw" ]; then
+        printf '%s' "$default_val"
+        return 0
+    fi
+    if ! [[ "$raw" =~ ^[1-9][0-9]*[KMGkmg]?$ ]]; then
+        echo "[configure_runtime_pool] Warning: ignoring invalid size ${var_name}='${raw}'; using ${default_val}" >&2
+        printf '%s' "$default_val"
+        return 0
+    fi
+    printf '%s' "${raw^^}"
+}
+
+resolve_bool() {
+    local var_name="$1"
+    local default_val="$2"
+    local raw="${!var_name:-}"
+
+    if [ -z "$raw" ]; then
+        printf '%s' "$default_val"
+        return 0
+    fi
+    case "${raw,,}" in
+        true|1|yes)  printf 'true' ;;
+        false|0|no)  printf 'false' ;;
+        *)
+            echo "[configure_runtime_pool] Warning: ignoring invalid boolean ${var_name}='${raw}'; using ${default_val}" >&2
+            printf '%s' "$default_val"
+            ;;
+    esac
+}
+
+sanitize_fpm_value() {
+    printf '%s' "$1" | tr -d '\r\n"'\''' | sed 's/\\/\\\\/g'
+}
+
+sq_escape() {
+    printf '%s' "$1" | tr -d '\r\n' | sed "s/'/'\\\\''/g"
+}
+
+# Port allocation contract shared byte-for-byte with ecosystem.config(.example).js:
+#   build_ports <count> <overflow_base> [legacy_ports...]
+build_ports() {
+    local count="$1"
+    local overflow_base="$2"
+    shift 2
+    local legacy=("$@")
+    local ports=()
+    local i=0
+    local next_overflow="$overflow_base"
+
+    while [ "${#ports[@]}" -lt "$count" ]; do
+        if [ "$i" -lt "${#legacy[@]}" ]; then
+            ports+=("${legacy[$i]}")
+            i=$((i + 1))
+        else
+            ports+=("$next_overflow")
+            next_overflow=$((next_overflow + 1))
+        fi
+    done
+
+    if [ "${#ports[@]}" -gt 0 ]; then
+        printf '%s' "${ports[*]}"
+    fi
+}
+
+write_atomic() {
+    local dest="$1"
+    local mode="$2"
+    local owner_group="${3:-}"
+    local dir tmp
+
+    dir="$(dirname "$dest")"
+    mkdir -p "$dir"
+    tmp="$(mktemp "${dir}/.pandora-tmp.XXXXXX")"
+    cat > "$tmp"
+    chmod "$mode" "$tmp"
+    if [ -z "$OUT_ROOT" ] && [ "$(id -u)" -eq 0 ] && [ -n "$owner_group" ]; then
+        chown "$owner_group" "$tmp"
+    fi
+    mv -f "$tmp" "$dest"
+}
+
+# Resolve runtime directory
+if [ -n "${PANDORA_RUNTIME_PATH:-}" ]; then
+    RUNTIME_DIR="$(printf '%s' "$PANDORA_RUNTIME_PATH" | tr -d '\r\n')"
+elif mountpoint -q /mnt/usrdata 2>/dev/null; then
+    RUNTIME_DIR="/mnt/usrdata/runtime"
+else
+    RUNTIME_DIR="/mnt/runtime"
+fi
+RUNTIME_DIR="${RUNTIME_DIR%/}"
+if [ -z "$RUNTIME_DIR" ]; then
+    RUNTIME_DIR="/mnt/runtime"
+fi
+
+MEM_GIB="$(detect_mem_gib)"
+CPU_COUNT="$(detect_cpus)"
+
+if [ "$MEM_GIB" -le 10 ]; then
+    DEF_ANALYSIS_WORKERS=1
+    DEF_PLOTS_FAST_WORKERS=2
+    DEF_PLOTS_HEAVY_WORKERS=1
+    DEF_ANALYSIS_MAX_CORES="$(max_int 1 $((CPU_COUNT / 2)))"
+    DEF_PLOTS_FAST_MAX_CORES=1
+    DEF_PLOTS_HEAVY_MAX_CORES="$(max_int 2 $((CPU_COUNT / 2)))"
+    DEF_R_DB_POOL_MAX=3
+    DEF_R_LRU_MAX_MB=256
+    DEF_R_MAX_MEMORY_RESTART="2G"
+    DEF_CRON_SLOTS=1
+    DEF_CRON_MAX_CORES="$(max_int 1 $((CPU_COUNT / 2)))"
+    DEF_CRON_MAX_MEM_MB=4096
+    DEF_PHP_FPM_MAX_CHILDREN=16
+    DEF_PHP_MEMORY_LIMIT="1G"
+    DEF_MARIADB_INNODB_BUFFER_POOL_SIZE="512M"
+    DEF_MARIADB_MAX_CONNECTIONS=150
+elif [ "$MEM_GIB" -le 32 ]; then
+    DEF_ANALYSIS_WORKERS=2
+    DEF_PLOTS_FAST_WORKERS=4
+    DEF_PLOTS_HEAVY_WORKERS=2
+    DEF_ANALYSIS_MAX_CORES=4
+    DEF_PLOTS_FAST_MAX_CORES=2
+    DEF_PLOTS_HEAVY_MAX_CORES=4
+    DEF_R_DB_POOL_MAX=4
+    DEF_R_LRU_MAX_MB=384
+    DEF_R_MAX_MEMORY_RESTART="4G"
+    DEF_CRON_SLOTS=2
+    DEF_CRON_MAX_CORES=4
+    DEF_CRON_MAX_MEM_MB=12288
+    DEF_PHP_FPM_MAX_CHILDREN=24
+    DEF_PHP_MEMORY_LIMIT="1G"
+    DEF_MARIADB_INNODB_BUFFER_POOL_SIZE="1G"
+    DEF_MARIADB_MAX_CONNECTIONS=250
+else
+    DEF_ANALYSIS_WORKERS=4
+    DEF_PLOTS_FAST_WORKERS=8
+    DEF_PLOTS_HEAVY_WORKERS=4
+    DEF_ANALYSIS_MAX_CORES=4
+    DEF_PLOTS_FAST_MAX_CORES=2
+    DEF_PLOTS_HEAVY_MAX_CORES=6
+    DEF_R_DB_POOL_MAX=4
+    DEF_R_LRU_MAX_MB=512
+    DEF_R_MAX_MEMORY_RESTART="8G"
+    DEF_CRON_SLOTS="$(min_int 4 "$(max_int 2 $((CPU_COUNT / 12)))")"
+    DEF_CRON_MAX_CORES=8
+    DEF_CRON_MAX_MEM_MB=32768
+    DEF_PHP_FPM_MAX_CHILDREN=48
+    DEF_PHP_MEMORY_LIMIT="2G"
+    DEF_MARIADB_INNODB_BUFFER_POOL_SIZE="4G"
+    DEF_MARIADB_MAX_CONNECTIONS=400
+fi
+
+ANALYSIS_WORKERS="$(resolve_int PANDORA_ANALYSIS_WORKERS "$DEF_ANALYSIS_WORKERS" 1 64)"
+PLOTS_FAST_WORKERS="$(resolve_int PANDORA_PLOTS_FAST_WORKERS "$DEF_PLOTS_FAST_WORKERS" 1 64)"
+PLOTS_HEAVY_WORKERS="$(resolve_int PANDORA_PLOTS_HEAVY_WORKERS "$DEF_PLOTS_HEAVY_WORKERS" 0 64)"
+ANALYSIS_MAX_CORES="$(resolve_int PANDORA_ANALYSIS_MAX_CORES "$DEF_ANALYSIS_MAX_CORES" 1 256)"
+PLOTS_FAST_MAX_CORES="$(resolve_int PANDORA_PLOTS_FAST_MAX_CORES "$DEF_PLOTS_FAST_MAX_CORES" 1 256)"
+PLOTS_HEAVY_MAX_CORES="$(resolve_int PANDORA_PLOTS_HEAVY_MAX_CORES "$DEF_PLOTS_HEAVY_MAX_CORES" 1 256)"
+R_DB_POOL_MAX="$(resolve_int PANDORA_R_DB_POOL_MAX "$DEF_R_DB_POOL_MAX" 1 64)"
+R_LRU_MAX_MB="$(resolve_int PANDORA_R_LRU_MAX_MB "$DEF_R_LRU_MAX_MB" 32 65536)"
+R_MAX_MEMORY_RESTART="$(resolve_size PANDORA_R_MAX_MEMORY_RESTART "$DEF_R_MAX_MEMORY_RESTART")"
+CRON_SLOTS="$(resolve_int PANDORA_CRON_SLOTS "$DEF_CRON_SLOTS" 1 32)"
+CRON_MAX_CORES="$(resolve_int PANDORA_CRON_MAX_CORES "$DEF_CRON_MAX_CORES" 1 256)"
+CRON_MAX_MEM_MB="$(resolve_int PANDORA_CRON_MAX_MEM_MB "$DEF_CRON_MAX_MEM_MB" 256 1048576)"
+PM2_WATCH="$(resolve_bool PANDORA_PM2_WATCH "false")"
+FPM_MAX_CHILDREN="$(resolve_int PHP_FPM_MAX_CHILDREN "$DEF_PHP_FPM_MAX_CHILDREN" 2 512)"
+FPM_MEMORY_LIMIT="$(resolve_size PHP_MEMORY_LIMIT "$DEF_PHP_MEMORY_LIMIT")"
+DB_BUFFER_POOL_SIZE="$(resolve_size MARIADB_INNODB_BUFFER_POOL_SIZE "$DEF_MARIADB_INNODB_BUFFER_POOL_SIZE")"
+DB_MAX_CONNECTIONS="$(resolve_int MARIADB_MAX_CONNECTIONS "$DEF_MARIADB_MAX_CONNECTIONS" 32 10000)"
+
+# Guarantee MariaDB max_connections covers PHP-FPM, all R worker pools, cron slots, and admin headroom
+MIN_CONN=$((FPM_MAX_CHILDREN + (ANALYSIS_WORKERS + PLOTS_FAST_WORKERS + PLOTS_HEAVY_WORKERS) * R_DB_POOL_MAX + CRON_SLOTS * 4 + 32))
+if [ "$DB_MAX_CONNECTIONS" -lt "$MIN_CONN" ]; then
+    DB_MAX_CONNECTIONS="$MIN_CONN"
+fi
+
+# Proportional PHP-FPM dynamic pool counts obeying min_spare <= start <= max_spare <= max_children
+FPM_START_SERVERS="$(max_int 2 $((FPM_MAX_CHILDREN / 6)))"
+FPM_MIN_SPARE="$(max_int 1 $((FPM_MAX_CHILDREN / 12)))"
+FPM_MAX_SPARE="$(max_int 4 $((FPM_MAX_CHILDREN / 3)))"
+if [ "$FPM_MAX_SPARE" -gt "$FPM_MAX_CHILDREN" ]; then
+    FPM_MAX_SPARE="$FPM_MAX_CHILDREN"
+fi
+if [ "$FPM_MIN_SPARE" -gt "$FPM_MAX_SPARE" ]; then
+    FPM_MIN_SPARE="$FPM_MAX_SPARE"
+fi
+if [ "$FPM_START_SERVERS" -lt "$FPM_MIN_SPARE" ]; then
+    FPM_START_SERVERS="$FPM_MIN_SPARE"
+elif [ "$FPM_START_SERVERS" -gt "$FPM_MAX_SPARE" ]; then
+    FPM_START_SERVERS="$FPM_MAX_SPARE"
+fi
+
+read -r -a ANALYSIS_PORTS <<< "$(build_ports "$ANALYSIS_WORKERS" 8201 8181 8182)"
+read -r -a PLOTS_FAST_PORTS <<< "$(build_ports "$PLOTS_FAST_WORKERS" 8221 8184 8185 8186 8187)"
+HEAVY_PORTS_STR="$(build_ports "$PLOTS_HEAVY_WORKERS" 8251)"
+if [ -n "$HEAVY_PORTS_STR" ]; then
+    read -r -a PLOTS_HEAVY_PORTS <<< "$HEAVY_PORTS_STR"
+else
+    PLOTS_HEAVY_PORTS=()
+fi
+
+FAST_KEEPALIVE=16
+if [ "$PLOTS_FAST_WORKERS" -ge 8 ]; then
+    FAST_KEEPALIVE=32
+fi
+
+# 1. /etc/nginx/conf.d/pandora-upstreams.conf
+{
+    printf '# Managed by configure_runtime_pool.sh (detected: %s GiB RAM, %s CPUs)\n' "$MEM_GIB" "$CPU_COUNT"
+    printf 'upstream pandora_analysis_pool {\n'
+    printf '    random two least_conn;\n'
+    for port in "${ANALYSIS_PORTS[@]}"; do
+        printf '    server 127.0.0.1:%s max_fails=3 fail_timeout=15s;\n' "$port"
+    done
+    printf '    keepalive 16;\n'
+    printf '}\n\n'
+
+    printf 'upstream pandora_plots_fast_pool {\n'
+    printf '    random two least_conn;\n'
+    for port in "${PLOTS_FAST_PORTS[@]}"; do
+        printf '    server 127.0.0.1:%s max_fails=3 fail_timeout=15s;\n' "$port"
+    done
+    printf '    keepalive %s;\n' "$FAST_KEEPALIVE"
+    printf '}\n\n'
+
+    printf 'upstream pandora_plots_heavy_pool {\n'
+    printf '    random two least_conn;\n'
+    if [ "${#PLOTS_HEAVY_PORTS[@]}" -gt 0 ]; then
+        for port in "${PLOTS_HEAVY_PORTS[@]}"; do
+            printf '    server 127.0.0.1:%s max_fails=3 fail_timeout=15s;\n' "$port"
+        done
+    else
+        printf '    # PANDORA_PLOTS_HEAVY_WORKERS=0: share fast plots pool\n'
+        for port in "${PLOTS_FAST_PORTS[@]}"; do
+            printf '    server 127.0.0.1:%s max_fails=3 fail_timeout=15s;\n' "$port"
+        done
+    fi
+    printf '    keepalive 16;\n'
+    printf '}\n'
+} | write_atomic "${OUT_ROOT}/etc/nginx/conf.d/pandora-upstreams.conf" 0644 "root:root"
+
+# 2. /etc/php/8.2/fpm/pool.d/zz-pandora.conf
+{
+    printf '; Managed by configure_runtime_pool.sh (detected: %s GiB RAM, %s CPUs)\n' "$MEM_GIB" "$CPU_COUNT"
+    printf '[www]\n'
+    printf 'pm = dynamic\n'
+    printf 'pm.max_children = %s\n' "$FPM_MAX_CHILDREN"
+    printf 'pm.start_servers = %s\n' "$FPM_START_SERVERS"
+    printf 'pm.min_spare_servers = %s\n' "$FPM_MIN_SPARE"
+    printf 'pm.max_spare_servers = %s\n' "$FPM_MAX_SPARE"
+    printf 'pm.max_requests = 500\n'
+    printf 'request_terminate_timeout = 600s\n'
+    printf 'clear_env = yes\n'
+    printf 'env[IS_DOCKER] = "true"\n'
+    printf 'env[PANDORA_RUNTIME_PATH] = "%s"\n' "$(sanitize_fpm_value "$RUNTIME_DIR")"
+    printf 'env[PANDORA_ANALYSIS_WORKERS] = "%s"\n' "$ANALYSIS_WORKERS"
+    printf 'env[PANDORA_PLOTS_FAST_WORKERS] = "%s"\n' "$PLOTS_FAST_WORKERS"
+    printf 'env[PANDORA_PLOTS_HEAVY_WORKERS] = "%s"\n' "$PLOTS_HEAVY_WORKERS"
+
+    for opt_var in \
+        PANDORA_APP_KEY \
+        PANDORA_TRUSTED_PROXIES \
+        PANDORA_TRUST_CLOUDFLARE_HEADERS \
+        PANDORA_AGY_API_URL \
+        PANDORA_AGY_API_KEY \
+        PANDORA_AGY_API_TIMEOUT_MS \
+        PANDORA_PLOTS_INTERNAL_URL \
+        TZ; do
+        if [ -n "${!opt_var:-}" ]; then
+            printf 'env[%s] = "%s"\n' "$opt_var" "$(sanitize_fpm_value "${!opt_var}")"
+        fi
+    done
+} | write_atomic "${OUT_ROOT}/etc/php/8.2/fpm/pool.d/zz-pandora.conf" 0644 "root:root"
+
+# 3. /etc/php/8.2/fpm/conf.d/99-pandora.ini
+cat <<__PHP_INI__ | write_atomic "${OUT_ROOT}/etc/php/8.2/fpm/conf.d/99-pandora.ini" 0644 "root:root"
+; Managed by configure_runtime_pool.sh (detected: ${MEM_GIB} GiB RAM, ${CPU_COUNT} CPUs)
+; PANDORA hardened PHP-FPM defaults & OPcache tuning
+display_errors = Off
+display_startup_errors = Off
+expose_php = Off
+cgi.fix_pathinfo = 0
+max_execution_time = 600
+memory_limit = ${FPM_MEMORY_LIMIT}
+post_max_size = 128M
+upload_max_filesize = 128M
+session.cookie_httponly = 1
+session.cookie_samesite = Lax
+session.use_strict_mode = 1
+session.save_path = "/var/lib/php/sessions"
+; Enable session.cookie_secure = 1 when serving strictly over HTTPS/TLS
+; (left disabled by default because standalone Docker listens on http://localhost:3010)
+; session.cookie_secure = 1
+
+opcache.enable = 1
+opcache.memory_consumption = 192
+opcache.interned_strings_buffer = 16
+opcache.max_accelerated_files = 20000
+opcache.revalidate_freq = 2
+opcache.validate_timestamps = 1
+__PHP_INI__
+
+# 4. /etc/mysql/mariadb.conf.d/99-pandora-tuning.cnf
+cat <<__MYSQL_CNF__ | write_atomic "${OUT_ROOT}/etc/mysql/mariadb.conf.d/99-pandora-tuning.cnf" 0644 "root:root"
+# Managed by configure_runtime_pool.sh (detected: ${MEM_GIB} GiB RAM, ${CPU_COUNT} CPUs)
+[mysqld]
+bind-address = 127.0.0.1
+general_log = 0
+query_cache_type = 0
+query_cache_size = 0
+key_buffer_size = 16M
+innodb_buffer_pool_size = ${DB_BUFFER_POOL_SIZE}
+max_connections = ${DB_MAX_CONNECTIONS}
+thread_cache_size = 32
+tmp_table_size = 64M
+max_heap_table_size = 64M
+__MYSQL_CNF__
+
+# 5. /etc/cron.d/genular
+{
+    printf '# Managed by configure_runtime_pool.sh (detected: %s GiB RAM, %s CPUs)\n' "$MEM_GIB" "$CPU_COUNT"
+    printf '# /etc/cron.d/genular: multi-slot crontab fragment for genular\n'
+    printf 'SHELL=/bin/bash\n'
+    printf 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n'
+    printf 'OPENBLAS_NUM_THREADS=1\n'
+    printf 'OMP_NUM_THREADS=1\n'
+    printf 'MKL_NUM_THREADS=1\n'
+    printf 'BLIS_NUM_THREADS=1\n'
+    printf 'VECLIB_MAXIMUM_THREADS=1\n'
+    printf 'R_DATATABLE_NUM_THREADS=1\n'
+    printf 'PANDORA_RUNTIME_PATH=%s\n' "$RUNTIME_DIR"
+    printf 'PANDORA_MAX_CORES=%s\n' "$CRON_MAX_CORES"
+    printf 'PANDORA_MAX_MEM_MB=%s\n' "$CRON_MAX_MEM_MB"
+    printf 'PANDORA_R_DB_POOL_MAX=%s\n\n' "$R_DB_POOL_MAX"
+
+    for ((slot = 1; slot <= CRON_SLOTS; slot++)); do
+        printf '* * * * * root install -d -m 2770 -o genular -g www-data "%s/locks" && /usr/bin/flock -n "%s/locks/pandora_cron_slot_%d.lock" /usr/bin/env PANDORA_CRON_SLOT=%d /usr/bin/Rscript --vanilla /var/www/genular/pandora-backend/cron/main.R cron_analysis --slot=%d >> /var/log/pandora-cron.log 2>&1\n' \
+            "$RUNTIME_DIR" "$RUNTIME_DIR" "$slot" "$slot" "$slot"
+    done
+    printf '* * * * * root /usr/bin/bash /var/www/genular/pandora-backend/cron/maintenance.sh >> /var/log/pandora-cron.log 2>&1\n'
+} | write_atomic "${OUT_ROOT}/etc/cron.d/genular" 0644 "root:root"
+
+# 6. ${RUNTIME_DIR}/worker_pool.json
+UPDATED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+{
+    printf '{\n'
+    printf '  "version": 2,\n'
+    printf '  "updated_at": "%s",\n' "$UPDATED_AT"
+    printf '  "workers": [\n'
+    first_entry=1
+    idx=0
+    for port in "${ANALYSIS_PORTS[@]}"; do
+        idx=$((idx + 1))
+        [ "$first_entry" -eq 0 ] && printf ',\n'
+        first_entry=0
+        printf '    {"name": "pandora-analysis-%d", "service": "analysis", "tier": "analysis", "host": "127.0.0.1", "port": %d, "max_cores": %d}' \
+            "$idx" "$port" "$ANALYSIS_MAX_CORES"
+    done
+    idx=0
+    for port in "${PLOTS_FAST_PORTS[@]}"; do
+        idx=$((idx + 1))
+        [ "$first_entry" -eq 0 ] && printf ',\n'
+        first_entry=0
+        printf '    {"name": "pandora-plots-%d", "service": "plots", "tier": "fast", "host": "127.0.0.1", "port": %d, "max_cores": %d}' \
+            "$idx" "$port" "$PLOTS_FAST_MAX_CORES"
+    done
+    idx=0
+    for port in "${PLOTS_HEAVY_PORTS[@]}"; do
+        idx=$((idx + 1))
+        [ "$first_entry" -eq 0 ] && printf ',\n'
+        first_entry=0
+        printf '    {"name": "pandora-plots-heavy-%d", "service": "plots", "tier": "heavy", "host": "127.0.0.1", "port": %d, "max_cores": %d}' \
+            "$idx" "$port" "$PLOTS_HEAVY_MAX_CORES"
+    done
+    printf '\n  ]\n'
+    printf '}\n'
+} | write_atomic "${OUT_ROOT}${RUNTIME_DIR}/worker_pool.json" 0664 "genular:www-data"
+
+# 7. /etc/pandora-pool.env
+{
+    printf '# Managed by configure_runtime_pool.sh (detected: %s GiB RAM, %s CPUs)\n' "$MEM_GIB" "$CPU_COUNT"
+    printf "export NODE_ENV='production'\n"
+    printf "export PANDORA_RUNTIME_PATH='%s'\n" "$(sq_escape "$RUNTIME_DIR")"
+    printf "export PANDORA_ANALYSIS_WORKERS='%s'\n" "$ANALYSIS_WORKERS"
+    printf "export PANDORA_PLOTS_FAST_WORKERS='%s'\n" "$PLOTS_FAST_WORKERS"
+    printf "export PANDORA_PLOTS_HEAVY_WORKERS='%s'\n" "$PLOTS_HEAVY_WORKERS"
+    printf "export PANDORA_ANALYSIS_MAX_CORES='%s'\n" "$ANALYSIS_MAX_CORES"
+    printf "export PANDORA_PLOTS_FAST_MAX_CORES='%s'\n" "$PLOTS_FAST_MAX_CORES"
+    printf "export PANDORA_PLOTS_HEAVY_MAX_CORES='%s'\n" "$PLOTS_HEAVY_MAX_CORES"
+    printf "export PANDORA_R_DB_POOL_MAX='%s'\n" "$R_DB_POOL_MAX"
+    printf "export PANDORA_R_LRU_MAX_MB='%s'\n" "$R_LRU_MAX_MB"
+    printf "export PANDORA_R_MAX_MEMORY_RESTART='%s'\n" "$R_MAX_MEMORY_RESTART"
+    printf "export PANDORA_CRON_SLOTS='%s'\n" "$CRON_SLOTS"
+    printf "export PANDORA_CRON_MAX_CORES='%s'\n" "$CRON_MAX_CORES"
+    printf "export PANDORA_CRON_MAX_MEM_MB='%s'\n" "$CRON_MAX_MEM_MB"
+    printf "export PANDORA_PM2_WATCH='%s'\n" "$PM2_WATCH"
+    printf "export PHP_FPM_MAX_CHILDREN='%s'\n" "$FPM_MAX_CHILDREN"
+    printf "export PHP_MEMORY_LIMIT='%s'\n" "$FPM_MEMORY_LIMIT"
+    printf "export MARIADB_INNODB_BUFFER_POOL_SIZE='%s'\n" "$DB_BUFFER_POOL_SIZE"
+    printf "export MARIADB_MAX_CONNECTIONS='%s'\n" "$DB_MAX_CONNECTIONS"
+    printf "export OPENBLAS_NUM_THREADS='1'\n"
+    printf "export OMP_NUM_THREADS='1'\n"
+    printf "export MKL_NUM_THREADS='1'\n"
+    printf "export BLIS_NUM_THREADS='1'\n"
+    printf "export VECLIB_MAXIMUM_THREADS='1'\n"
+    printf "export R_DATATABLE_NUM_THREADS='2'\n"
+} | write_atomic "${OUT_ROOT}/etc/pandora-pool.env" 0644 "root:root"
+
+echo "[configure_runtime_pool] mem=${MEM_GIB}GiB cpus=${CPU_COUNT} runtime=${RUNTIME_DIR} analysis=${ANALYSIS_WORKERS} plots_fast=${PLOTS_FAST_WORKERS} plots_heavy=${PLOTS_HEAVY_WORKERS} cron_slots=${CRON_SLOTS} php_fpm=${FPM_MAX_CHILDREN} (${FPM_MEMORY_LIMIT}) mariadb_pool=${DB_BUFFER_POOL_SIZE} max_conn=${DB_MAX_CONNECTIONS}"

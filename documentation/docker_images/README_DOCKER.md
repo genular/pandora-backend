@@ -89,7 +89,7 @@ Run the image to verify it works:
 docker run --rm --detach --name genular_latest --tty --interactive \
   --env IS_DOCKER='true' \
   --env TZ=Europe/London \
-  --oom-kill-disable \
+  --memory=16g \
   --volume genular_frontend_latest:/var/www/genular/pandora \
   --volume genular_backend_latest:/var/www/genular/pandora-backend \
   --volume genular_data_latest:/mnt/usrdata \
@@ -120,7 +120,7 @@ docker run --rm --detach --name genular_latest_custom --tty --interactive \
   --env SERVER_HOMEPAGE_URL="http://localhost:4010" \
   --env SERVER_ANALYSIS_URL="http://localhost:4012" \
   --env SERVER_PLOTS_URL="http://localhost:4013" \
-  --oom-kill-disable  \
+  --memory=16g \
   --volume genular_frontend_latest:/var/www/genular/pandora \
   --volume genular_backend_latest:/var/www/genular/pandora-backend \
   --volume genular_data_latest:/mnt/usrdata \
@@ -146,6 +146,34 @@ No extra environment variables are required for standalone `http://localhost:301
 - `PANDORA_AGY_API_URL` / `PANDORA_AGY_API_SOCKET` / `PANDORA_AGY_API_BIN` / `PANDORA_AGY_API_KEY` / `PANDORA_AGY_API_ACCESS` (also accepting `AGY_API_*` fallbacks, or `default.security.agy_api_*` in `config.yml`): Optional server-only integration with a host `agy-api` daemon for the embedded AI Assistant and ROC `describe_ai`. In standalone Docker containers where the binary is absent and neither URL nor socket is configured, the local `agy-api` option stays hidden automatically and users configure their own external OpenAI-compatible HTTPS API key. To bridge a host daemon from a container, pass `--env PANDORA_AGY_API_URL="http://host.docker.internal:8787"` (with an appropriate `--add-host` / network route and optional `PANDORA_AGY_API_KEY`) or mount its Unix socket via `PANDORA_AGY_API_SOCKET`. Set `PANDORA_AGY_API_ACCESS` to `all` (default), `admin` (Global Admins only), or `disabled`.
 - `MYSQL_ROOT_PASSWORD` / `MYSQL_APP_PASSWORD` (base-image build time only): Optional overrides when running `base_image/make_image.sh` / `base_image/debootstrap`. When unset, `debootstrap` generates random 48-character hex passwords, writes `/root/.my.cnf` with mode `0600`, restricts both `root` and `genular` accounts to `localhost`, and binds MariaDB to `127.0.0.1`.
 - **Automatic Idempotent Schema Migrations:** Fresh installs load `documentation/installation/schema.sql` directly. On container startup (including upgrades reusing an existing `/mnt/usrdata/mysql` volume), `prepare_docker_storage.sh` automatically waits for MariaDB readiness and applies every `*.sql` script in `documentation/installation/migrations/` idempotently before starting PM2 workers. No extra R/Bioconductor, PHP, or Node packages are required beyond the base image (train-only Empirical-Bayes ComBat and OLS covariate residualization run in pure base R).
+- **Skip Redundant Frontend Rebuilds on Restart:** Both Dockerfiles stamp `/var/www/genular/pandora/compiled/web/.pandora_build_urls` with the baked `SERVER_FRONTEND_URL|SERVER_BACKEND_URL|SERVER_HOMEPAGE_URL` tuple. `entrypoint.sh` skips `yarn run webpack:web:prod` on restarts whenever the tuple is unchanged and `compiled/web/index.html` exists.
+
+### Cgroup-Aware Worker Pool & Resource Auto-Sizing
+
+Avoid passing `--oom-kill-disable` (which can stall the host kernel under memory pressure); instead set an explicit ceiling such as `--memory=8g`, `--memory=16g`, or `--memory=64g` (and optional `--cpus`). On every container boot, `/usr/local/bin/configure_runtime_pool.sh` reads effective cgroup v2/v1 memory and CPU limits (falling back to `/proc/meminfo` and `nproc`) and atomically regenerates `/etc/nginx/conf.d/pandora-upstreams.conf`, `/etc/php/8.2/fpm/pool.d/zz-pandora.conf`, `/etc/php/8.2/fpm/conf.d/99-pandora.ini`, `/etc/mysql/mariadb.conf.d/99-pandora-tuning.cnf`, `/etc/cron.d/genular`, `<runtime_path>/worker_pool.json`, and `/etc/pandora-pool.env`.
+
+| Variable | Small (`<= 10 GiB`) | Medium (`11–32 GiB`) | Large (`> 32 GiB`) |
+| --- | :---: | :---: | :---: |
+| `PANDORA_ANALYSIS_WORKERS` | `1` | `2` | `4` |
+| `PANDORA_PLOTS_FAST_WORKERS` | `2` | `4` | `8` |
+| `PANDORA_PLOTS_HEAVY_WORKERS` | `1` | `2` | `4` |
+| `PANDORA_ANALYSIS_MAX_CORES` | `max(1, cpu/2)` | `4` | `4` |
+| `PANDORA_PLOTS_FAST_MAX_CORES` | `1` | `2` | `2` |
+| `PANDORA_PLOTS_HEAVY_MAX_CORES` | `max(2, cpu/2)` | `4` | `6` |
+| `PANDORA_R_DB_POOL_MAX` | `3` | `4` | `4` |
+| `PANDORA_R_LRU_MAX_MB` | `256` | `384` | `512` |
+| `PANDORA_R_MAX_MEMORY_RESTART` | `2G` | `4G` | `8G` |
+| `PANDORA_CRON_SLOTS` | `1` | `2` | `min(4, max(2, cpu/12))` |
+| `PANDORA_CRON_MAX_CORES` | `max(1, cpu/2)` | `4` | `8` |
+| `PANDORA_CRON_MAX_MEM_MB` | `4096` | `12288` | `32768` |
+| `PHP_FPM_MAX_CHILDREN` | `16` | `24` | `48` |
+| `PHP_MEMORY_LIMIT` | `1G` | `1G` | `2G` |
+| `MARIADB_INNODB_BUFFER_POOL_SIZE` | `512M` | `1G` | `4G` |
+| `MARIADB_MAX_CONNECTIONS` | `150` | `250` | `400` |
+
+- **Deterministic loopback port allocation:** `analysis` assigns `8181, 8182`, then overflow `8201, 8202, ...`; `plots` fast assigns `8184–8187`, then overflow `8221, 8222, ...`; `plots` heavy assigns `8251, 8252, ...`. Setting `PANDORA_PLOTS_HEAVY_WORKERS=0` routes the 6 heavy endpoints (`permutation-chance`, `learning-curve`, `tsne/render-plot`, `umap/render-plot`, `model-interpretation/render-plot`, `batch/variance-audit`) onto the fast plots upstream.
+- **Connection safety floor:** Any variable above may be overridden via `docker run --env ...`. `MARIADB_MAX_CONNECTIONS` is automatically raised when needed so it is never below `PHP_FPM_MAX_CHILDREN + (analysis + fast + heavy) * PANDORA_R_DB_POOL_MAX + PANDORA_CRON_SLOTS * 4 + 32`.
+- **Additional runtime overrides:** `PANDORA_PM2_WATCH` (default `false` in containers), `PANDORA_AGY_API_TIMEOUT_MS`, and `PANDORA_PLOTS_INTERNAL_URL` (explicitly forwarded into PHP-FPM while keeping `clear_env = yes`). BLAS/OpenMP threads are pinned (`OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, `BLIS_NUM_THREADS=1`, `VECLIB_MAXIMUM_THREADS=1`) with `R_DATATABLE_NUM_THREADS=2` for Plumber workers and `1` for cron slots.
 
 ## Helper Commands
 

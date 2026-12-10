@@ -91,7 +91,39 @@ pandora_extract_feature_mapping <- function(modelData, resampleID = 0) {
     data.frame(remapped = character(0), original = character(0), display = character(0), stringsAsFactors = FALSE)
 }
 
-pandora_resolve_outcome_meta <- function(modelData, resampleID = 0, outcome_mode = "classification", settings = list()) {
+pandora_is_fork_safe_model <- function(fit_obj, method_id = "") {
+    mid <- tolower(trimws(as.character(method_id %||% "")[1L]))
+    unsafe_pat <- "xgb|lightgbm|lgb|catboost|ranger|rborist|randomforestsrc|rfsrc|bartmachine|j48|jrip|lmt|^m5|oner|part|rweka|extratrees|rflda|keras|tensorflow|torch|mxnet|h2o"
+    if (nzchar(mid) && grepl(unsafe_pat, mid, perl = TRUE)) {
+        return(FALSE)
+    }
+    if (!is.null(fit_obj) && is.list(fit_obj)) {
+        fit_method <- tolower(trimws(as.character(fit_obj$method %||% "")[1L]))
+        if (nzchar(fit_method) && grepl(unsafe_pat, fit_method, perl = TRUE)) {
+            return(FALSE)
+        }
+        libs <- tryCatch(as.character(fit_obj$modelInfo$library), error = function(e) character(0))
+        unsafe_libs <- c(
+            "xgboost", "lightgbm", "catboost", "ranger", "Rborist", "randomForestSRC",
+            "rJava", "RWeka", "bartMachine", "extraTrees", "keras", "tensorflow",
+            "torch", "mxnet", "h2o", "reticulate"
+        )
+        if (length(libs) > 0L && any(tolower(libs) %in% tolower(unsafe_libs))) {
+            return(FALSE)
+        }
+        fm <- fit_obj$finalModel
+        if (!is.null(fm) && inherits(fm, c(
+            "xgb.Booster", "lgb.Booster", "catboost.Model", "ranger", "Rborist",
+            "rfsrc", "bartMachine", "jobjRef", "keras.engine.training.Model",
+            "nn_module", "H2OModel"
+        ))) {
+            return(FALSE)
+        }
+    }
+    TRUE
+}
+
+pandora_resolve_outcome_meta <- function(modelData, resampleID = 0, outcome_mode = "classification", settings = list(), db_maps_override = NULL, has_db_maps_override = FALSE) {
     outcome_col <- as.character(modelData$info$outcome %||% "")[1L]
     cur_out_map <- modelData[["info"]][["dataset_queue_options"]][["outcome"]]
     if (is.data.frame(cur_out_map) && nrow(cur_out_map) > 0L && "remapped" %in% names(cur_out_map)) {
@@ -123,7 +155,9 @@ pandora_resolve_outcome_meta <- function(modelData, resampleID = 0, outcome_mode
         stringsAsFactors = FALSE
     )
     if (identical(outcome_mode, "classification")) {
-        db_maps <- if (is.finite(resampleID) && resampleID > 0 && exists("db.apps.getDatasetResamplesMappings", mode = "function")) {
+        db_maps <- if (isTRUE(has_db_maps_override)) {
+            db_maps_override
+        } else if (is.finite(resampleID) && resampleID > 0 && exists("db.apps.getDatasetResamplesMappings", mode = "function")) {
             tryCatch(db.apps.getDatasetResamplesMappings(resampleID), error = function(e) NULL)
         } else NULL
         info_maps <- modelData[["info"]][["outcome_mapping"]]
@@ -369,12 +403,46 @@ pandora_prepare_interp_frames <- function(modelData, outcome_meta, feature_mappi
     )
 }
 
-pandora_build_model_predictor_bundle <- function(method_key, model_row, modelData, resampleID = 0, settings = list()) {
+pandora_build_model_predictor_bundle <- function(method_key, model_row, modelData, resampleID = 0, settings = list(), cached_outcome_meta = NULL, db_maps_override = NULL, has_db_maps_override = FALSE) {
     outcome_mode <- pandora_detect_interp_mode(modelData)
     feature_mapping <- pandora_extract_feature_mapping(modelData, resampleID = resampleID)
-    outcome_meta <- pandora_resolve_outcome_meta(modelData, resampleID = resampleID, outcome_mode = outcome_mode, settings = settings)
+    outcome_meta <- if (!is.null(cached_outcome_meta)) {
+        cached_outcome_meta
+    } else {
+        pandora_resolve_outcome_meta(
+            modelData,
+            resampleID = resampleID,
+            outcome_mode = outcome_mode,
+            settings = settings,
+            db_maps_override = db_maps_override,
+            has_db_maps_override = has_db_maps_override
+        )
+    }
     frames <- pandora_prepare_interp_frames(modelData, outcome_meta, feature_mapping)
     raw_fit <- modelData$training$raw$data
+    is_ranger_fit <- inherits(raw_fit, "ranger") || (!is.null(raw_fit$finalModel) && inherits(raw_fit$finalModel, "ranger"))
+    is_direct_ranger <- inherits(raw_fit, "ranger")
+    is_direct_xgb <- inherits(raw_fit, "xgb.Booster")
+
+    call_raw_predict <- function(nd, type = NULL) {
+        if (is_ranger_fit) {
+            old_rt <- options(ranger.num.threads = 1L)
+            on.exit(options(old_rt), add = TRUE)
+        }
+        if (is_direct_ranger) {
+            if (is.null(type)) {
+                return(stats::predict(raw_fit, data = nd, num.threads = 1L))
+            }
+            return(stats::predict(raw_fit, data = nd, type = type, num.threads = 1L))
+        }
+        if (is_direct_xgb) {
+            return(stats::predict(raw_fit, newdata = nd, nthread = 1L))
+        }
+        if (is.null(type)) {
+            return(stats::predict(raw_fit, newdata = nd))
+        }
+        stats::predict(raw_fit, newdata = nd, type = type)
+    }
 
     # Anti-double-transform assay preprocessing guard (matches caretPredict.R)
     has_wrapped_fold_pp <- !is.null(raw_fit$finalModel) && !is.null(attr(raw_fit$finalModel, "pandora_fold_pp"))
@@ -384,23 +452,44 @@ pandora_build_model_predictor_bundle <- function(method_key, model_row, modelDat
         exists("pandoraAssayTransformApply", mode = "function")
 
     prepare_newdata <- function(newdata) {
-        nd <- as.data.frame(newdata, stringsAsFactors = FALSE)
+        nd <- if (is.data.frame(newdata)) newdata else as.data.frame(newdata, stringsAsFactors = FALSE)
         cols <- frames$modelInputCols
+        nd_names <- names(nd)
         for (cn in cols) {
             st <- frames$trainStats[[cn]]
-            if (!(cn %in% colnames(nd))) {
+            if (!(cn %in% nd_names)) {
                 nd[[cn]] <- if (isTRUE(st$isNumeric)) st$median else factor(st$mode, levels = st$levels)
             } else if (isTRUE(st$isNumeric)) {
-                v <- suppressWarnings(as.numeric(nd[[cn]]))
-                if (anyNA(v)) v[is.na(v)] <- st$median
-                nd[[cn]] <- v
+                col_v <- nd[[cn]]
+                if (is.double(col_v)) {
+                    if (!all(is.finite(col_v))) {
+                        col_v[!is.finite(col_v)] <- st$median
+                        nd[[cn]] <- col_v
+                    }
+                } else if (is.integer(col_v)) {
+                    if (anyNA(col_v)) {
+                        v <- as.numeric(col_v)
+                        v[is.na(v)] <- st$median
+                        nd[[cn]] <- v
+                    }
+                } else {
+                    v <- suppressWarnings(as.numeric(col_v))
+                    if (!all(is.finite(v))) v[!is.finite(v)] <- st$median
+                    nd[[cn]] <- v
+                }
             } else {
-                vc <- as.character(nd[[cn]])
+                col_v <- nd[[cn]]
+                if (is.factor(col_v) && identical(levels(col_v), st$levels) && !anyNA(col_v)) {
+                    next
+                }
+                vc <- as.character(col_v)
                 vc[is.na(vc) | !(vc %in% st$levels)] <- st$mode
                 nd[[cn]] <- factor(vc, levels = st$levels)
             }
         }
-        nd <- nd[, cols, drop = FALSE]
+        if (!identical(names(nd), cols)) {
+            nd <- nd[, cols, drop = FALSE]
+        }
         if (needs_assay_apply) {
             nd <- tryCatch(pandoraAssayTransformApply(nd, assay_fit), error = function(e) nd)
         }
@@ -416,7 +505,7 @@ pandora_build_model_predictor_bundle <- function(method_key, model_row, modelDat
         cls_df <- outcome_meta$classes
         probs_raw <- NULL
         if (use_class_probs) {
-            probs_raw <- tryCatch(stats::predict(raw_fit, newdata = nd, type = "prob"), error = function(e) NULL)
+            probs_raw <- tryCatch(call_raw_predict(nd, type = "prob"), error = function(e) NULL)
         }
         if (!is.null(probs_raw) && (is.data.frame(probs_raw) || is.matrix(probs_raw))) {
             probs_df <- as.data.frame(probs_raw, check.names = FALSE, stringsAsFactors = FALSE)
@@ -436,7 +525,7 @@ pandora_build_model_predictor_bundle <- function(method_key, model_row, modelDat
         }
         # Fallback to raw class labels converted to 0/1 indicator columns
         is_hard_class_fallback <<- TRUE
-        raw_cls <- tryCatch(as.character(stats::predict(raw_fit, newdata = nd, type = "raw")), error = function(e) rep(NA_character_, n_rows))
+        raw_cls <- tryCatch(as.character(call_raw_predict(nd, type = "raw")), error = function(e) rep(NA_character_, n_rows))
         out_df <- data.frame(row.names = seq_len(n_rows))
         for (k in seq_len(nrow(cls_df))) {
             rem_k <- cls_df$class_remapped[k]
@@ -456,15 +545,30 @@ pandora_build_model_predictor_bundle <- function(method_key, model_row, modelDat
             return(as.numeric(p_df[[1L]]))
         }
         if (identical(outcome_mode, "survival")) {
-            nd <- as.data.frame(newdata, stringsAsFactors = FALSE)
+            nd <- if (is.data.frame(newdata)) newdata else as.data.frame(newdata, stringsAsFactors = FALSE)
+            nd_names <- names(nd)
             for (cn in frames$modelInputCols) {
                 st <- frames$trainStats[[cn]]
-                if (!(cn %in% colnames(nd))) {
+                if (!(cn %in% nd_names)) {
                     nd[[cn]] <- if (isTRUE(st$isNumeric)) st$median else factor(st$mode, levels = st$levels)
                 } else if (isTRUE(st$isNumeric)) {
-                    v <- suppressWarnings(as.numeric(nd[[cn]]))
-                    if (anyNA(v)) v[is.na(v)] <- st$median
-                    nd[[cn]] <- v
+                    col_v <- nd[[cn]]
+                    if (is.double(col_v)) {
+                        if (!all(is.finite(col_v))) {
+                            col_v[!is.finite(col_v)] <- st$median
+                            nd[[cn]] <- col_v
+                        }
+                    } else if (is.integer(col_v)) {
+                        if (anyNA(col_v)) {
+                            v <- as.numeric(col_v)
+                            v[is.na(v)] <- st$median
+                            nd[[cn]] <- v
+                        }
+                    } else {
+                        v <- suppressWarnings(as.numeric(col_v))
+                        if (!all(is.finite(v))) v[!is.finite(v)] <- st$median
+                        nd[[cn]] <- v
+                    }
                 }
             }
             if (exists("predictSurvivalModel", mode = "function")) {
@@ -477,15 +581,27 @@ pandora_build_model_predictor_bundle <- function(method_key, model_row, modelDat
         }
         # Continuous Regression
         nd <- prepare_newdata(newdata)
-        vals <- tryCatch(stats::predict(raw_fit, newdata = nd), error = function(e) rep(NA_real_, nrow(nd)))
+        vals <- tryCatch(call_raw_predict(nd), error = function(e) rep(NA_real_, nrow(nd)))
         as.numeric(vals)
     }
 
     # Evaluate holdout predictions once for health check, baseline E[f(X)], sample directory & metric ranking
-    eval_preds <- tryCatch(predict_scalar_fn(frames$evalX), error = function(e) rep(NA_real_, nrow(frames$evalX)))
-    eval_probs_df <- if (identical(outcome_mode, "classification")) {
-        tryCatch(predict_probs_fn(frames$evalX), error = function(e) NULL)
-    } else NULL
+    if (identical(outcome_mode, "classification")) {
+        eval_probs_df <- tryCatch(predict_probs_fn(frames$evalX), error = function(e) NULL)
+        eval_preds <- if (!is.null(eval_probs_df) && ncol(eval_probs_df) > 0L) {
+            tgt_lbl <- outcome_meta$targetClassOriginal
+            if (!is.null(tgt_lbl) && tgt_lbl %in% colnames(eval_probs_df)) {
+                as.numeric(eval_probs_df[[tgt_lbl]])
+            } else {
+                as.numeric(eval_probs_df[[1L]])
+            }
+        } else {
+            rep(NA_real_, nrow(frames$evalX))
+        }
+    } else {
+        eval_probs_df <- NULL
+        eval_preds <- tryCatch(predict_scalar_fn(frames$evalX), error = function(e) rep(NA_real_, nrow(frames$evalX)))
+    }
 
     pred_mean <- mean(eval_preds, na.rm = TRUE)
     pred_sd <- if (sum(is.finite(eval_preds)) >= 2L) stats::sd(eval_preds, na.rm = TRUE) else 0

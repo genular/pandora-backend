@@ -86,26 +86,114 @@ pandora$handle$analysis$other$sam$renderPlot <- expression(
 
         rd <- resampleDetails[[1]]
 
-        ## Download dataset if not downloaded already (fallback to train + test split if main is unavailable)
-        dataset <- NULL
+        force_refresh <- FALSE
+        if ("force_refresh" %in% names(args)) {
+            fr_raw <- tolower(trimws(as.character(args$force_refresh)[1L]))
+            force_refresh <- fr_raw %in% c("1", "true", "yes")
+        } else if (!is.null(settings$force_refresh)) {
+            fr_raw <- tolower(trimws(as.character(settings$force_refresh)[1L]))
+            force_refresh <- isTRUE(settings$force_refresh) || (fr_raw %in% c("1", "true", "yes"))
+        }
+
+        ## Resolve local dataset file(s) prior to parsing so UID-scoped disk cache hits skip CSV loading
+        main_path <- NULL
         if (!is.null(rd$remotePathMain) && length(rd$remotePathMain) > 0L && !is.na(rd$remotePathMain[1L]) && nzchar(trimws(as.character(rd$remotePathMain[1L])))) {
-            resamplePath <- downloadDataset(rd$remotePathMain)
-            if (!isFALSE(resamplePath) && !is.na(resamplePath) && file.exists(resamplePath)) {
-                dataset <- loadDataFromFileSystem(resamplePath, retype = FALSE)
+            p_cand <- downloadDataset(rd$remotePathMain)
+            if (!isFALSE(p_cand) && !is.na(p_cand) && file.exists(p_cand)) {
+                main_path <- p_cand
             }
         }
-        if (is.null(dataset) || !is.data.frame(dataset) || nrow(dataset) == 0L) {
-            parts <- list()
+        split_paths <- character(0)
+        if (is.null(main_path)) {
             if (!is.null(rd$remotePathTrain) && length(rd$remotePathTrain) > 0L && !is.na(rd$remotePathTrain[1L]) && nzchar(trimws(as.character(rd$remotePathTrain[1L])))) {
                 p_tr <- downloadDataset(rd$remotePathTrain)
                 if (!isFALSE(p_tr) && !is.na(p_tr) && file.exists(p_tr)) {
-                    parts[[length(parts) + 1L]] <- loadDataFromFileSystem(p_tr, retype = FALSE)
+                    split_paths <- c(split_paths, p_tr)
                 }
             }
             if (!is.null(rd$remotePathTest) && length(rd$remotePathTest) > 0L && !is.na(rd$remotePathTest[1L]) && nzchar(trimws(as.character(rd$remotePathTest[1L])))) {
                 p_te <- downloadDataset(rd$remotePathTest)
                 if (!isFALSE(p_te) && !is.na(p_te) && file.exists(p_te)) {
-                    parts[[length(parts) + 1L]] <- loadDataFromFileSystem(p_te, retype = FALSE)
+                    split_paths <- c(split_paths, p_te)
+                }
+            }
+        }
+        source_paths <- if (!is.null(main_path)) main_path else split_paths
+
+        uid_int <- suppressWarnings(as.integer(if (!is.null(req) && !is.null(req$uid)) req$uid else NA_integer_)[1L])
+        can_cache <- !is.na(uid_int) && uid_int > 0L && length(source_paths) > 0L && all(file.exists(source_paths))
+        sam_cache_path <- NULL
+        sam_lock_key <- NULL
+        if (can_cache) {
+            cache_dir <- if (exists("resolve_plots_cache_dir", mode = "function")) {
+                resolve_plots_cache_dir()
+            } else if (exists("TEMP_DIR")) {
+                file.path(TEMP_DIR, "plots_cache")
+            } else {
+                tempdir(check = TRUE)
+            }
+            if (!dir.exists(cache_dir)) {
+                dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE, mode = "0770")
+            }
+            finfo <- file.info(source_paths)
+            src_sig <- paste(
+                normalizePath(source_paths, winslash = "/", mustWork = FALSE),
+                as.numeric(finfo$mtime),
+                as.numeric(finfo$size),
+                sep = ":",
+                collapse = "|"
+            )
+            settings_for_key <- settings
+            settings_for_key$force_refresh <- NULL
+            settings_json <- tryCatch(
+                as.character(jsonlite::toJSON(settings_for_key, auto_unbox = TRUE, null = "null", na = "null", digits = NA)),
+                error = function(e) paste(deparse(settings_for_key), collapse = "")
+            )
+            resolved_rid <- if (!is.null(rd$resampleID) && length(rd$resampleID) > 0L) as.character(rd$resampleID[1L]) else as.character(resampleID)
+            cache_key_raw <- paste("sam_resp_v1", uid_int, resampleID, resolved_rid, src_sig, settings_json, sep = "||")
+            cache_digest <- substr(digest::digest(cache_key_raw, algo = "sha256", serialize = FALSE), 1L, 32L)
+            sam_lock_key <- paste0("sam_resp_v1_u", uid_int, "_", cache_digest)
+            sam_cache_path <- file.path(cache_dir, paste0(sam_lock_key, ".rds"))
+
+            if (isTRUE(force_refresh)) {
+                if (file.exists(sam_cache_path)) invisible(unlink(sam_cache_path))
+            } else if (file.exists(sam_cache_path)) {
+                cached_resp <- tryCatch(readRDS(sam_cache_path), error = function(e) NULL)
+                if (is.list(cached_resp) && identical(cached_resp$status, "success")) {
+                    return(cached_resp)
+                }
+            }
+        }
+
+        run_sam_cold <- function() {
+            if (isTRUE(can_cache) && !isTRUE(force_refresh) && !is.null(sam_cache_path) && file.exists(sam_cache_path)) {
+                cached_resp <- tryCatch(readRDS(sam_cache_path), error = function(e) NULL)
+                if (is.list(cached_resp) && identical(cached_resp$status, "success")) {
+                    return(cached_resp)
+                }
+            }
+
+        ## Load dataset (fallback to train + test split if main is unavailable or empty)
+        dataset <- NULL
+        if (!is.null(main_path) && file.exists(main_path)) {
+            dataset <- loadDataFromFileSystem(main_path, retype = FALSE)
+        }
+        if (is.null(dataset) || !is.data.frame(dataset) || nrow(dataset) == 0L) {
+            parts <- list()
+            fb_paths <- split_paths
+            if (length(fb_paths) == 0L && !is.null(main_path)) {
+                if (!is.null(rd$remotePathTrain) && length(rd$remotePathTrain) > 0L && !is.na(rd$remotePathTrain[1L]) && nzchar(trimws(as.character(rd$remotePathTrain[1L])))) {
+                    p_tr <- downloadDataset(rd$remotePathTrain)
+                    if (!isFALSE(p_tr) && !is.na(p_tr) && file.exists(p_tr)) fb_paths <- c(fb_paths, p_tr)
+                }
+                if (!is.null(rd$remotePathTest) && length(rd$remotePathTest) > 0L && !is.na(rd$remotePathTest[1L]) && nzchar(trimws(as.character(rd$remotePathTest[1L])))) {
+                    p_te <- downloadDataset(rd$remotePathTest)
+                    if (!isFALSE(p_te) && !is.na(p_te) && file.exists(p_te)) fb_paths <- c(fb_paths, p_te)
+                }
+            }
+            for (fp in fb_paths) {
+                if (file.exists(fp)) {
+                    parts[[length(parts) + 1L]] <- loadDataFromFileSystem(fp, retype = FALSE)
                 }
             }
             if (length(parts) > 0L) {
@@ -158,23 +246,23 @@ pandora$handle$analysis$other$sam$renderPlot <- expression(
                 data[[cn]] <- suppressWarnings(as.numeric(as.character(data[[cn]])))
             }
         }
-        valid_num_cols <- vapply(data, function(col) {
-            vx <- stats::var(col, na.rm = TRUE)
-            is.finite(vx) && vx > 0
-        }, logical(1))
-        data <- data[, valid_num_cols, drop = FALSE]
-        if (ncol(data) < 1L) {
+        data_mat <- as.matrix(data)
+        if (!is.double(data_mat)) storage.mode(data_mat) <- "double"
+        col_vars <- matrixStats::colVars(data_mat, na.rm = TRUE)
+        valid_num_cols <- is.finite(col_vars) & (col_vars > 0)
+        if (!any(valid_num_cols)) {
             return(list(status = "error", message = "No valid non-constant numeric features available for SAM."))
         }
+        data_mat <- data_mat[, valid_num_cols, drop = FALSE]
 
         ## Rename columns back to original names (preserve uniqueness if any duplicate display labels exist)
-        mapped_names <- plyr::mapvalues(names(data), from = feat_remapped, to = feat_original, warn_missing = FALSE)
+        mapped_names <- plyr::mapvalues(names(data)[valid_num_cols], from = feat_remapped, to = feat_original, warn_missing = FALSE)
         if (anyDuplicated(mapped_names)) {
             mapped_names <- make.unique(as.character(mapped_names))
         }
-        names(data) <- mapped_names
+        colnames(data_mat) <- mapped_names
 
-        x_mat <- t(as.matrix(data))
+        x_mat <- t(data_mat)
         storage.mode(x_mat) <- "double"
 
         resp_type <- if (!is.null(settings$responseType_array) && nzchar(as.character(settings$responseType_array)[1L])) {
@@ -310,7 +398,7 @@ pandora$handle$analysis$other$sam$renderPlot <- expression(
         }
 
         ## Re-verify non-zero variance after sample filtering and guard <3-row NA imputation
-        row_vars <- apply(x_mat, 1L, stats::var, na.rm = TRUE)
+        row_vars <- matrixStats::rowVars(x_mat, na.rm = TRUE)
         keep_rows <- is.finite(row_vars) & (row_vars > 0)
         if (!all(keep_rows)) {
             x_mat <- x_mat[keep_rows, , drop = FALSE]
@@ -693,7 +781,7 @@ pandora$handle$analysis$other$sam$renderPlot <- expression(
         )
         req$.pandora_logged_custom <- TRUE
 
-        return(list(
+        final_resp <- list(
             status = "success",
             message = list(
                 pv = pv,
@@ -703,6 +791,30 @@ pandora$handle$analysis$other$sam$renderPlot <- expression(
                 request = settings,
                 contrast_info = contrast_info
             )
-        ))
+        )
+        if (isTRUE(can_cache) && !is.null(sam_cache_path)) {
+            tryCatch({
+                if (exists("atomicSaveRDS", mode = "function") && "compress" %in% names(formals(atomicSaveRDS))) {
+                    atomicSaveRDS(final_resp, sam_cache_path, compress = FALSE)
+                } else {
+                    tmp_f <- paste0(sam_cache_path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
+                    on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
+                    saveRDS(final_resp, tmp_f, compress = FALSE)
+                    tryCatch(suppressWarnings(Sys.chmod(tmp_f, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
+                    if (!file.rename(tmp_f, sam_cache_path)) {
+                        file.copy(tmp_f, sam_cache_path, overwrite = TRUE)
+                        unlink(tmp_f)
+                    }
+                    tryCatch(suppressWarnings(Sys.chmod(sam_cache_path, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
+                }
+            }, error = function(e) NULL)
+        }
+        return(final_resp)
+        }
+
+        if (isTRUE(can_cache) && !is.null(sam_lock_key) && exists("pandora_with_cache_lock", mode = "function")) {
+            return(pandora_with_cache_lock(lock_key = sam_lock_key, expr = run_sam_cold(), timeout_ms = 60000L))
+        }
+        return(run_sam_cold())
     }
 )

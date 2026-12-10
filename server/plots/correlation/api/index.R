@@ -207,7 +207,7 @@ pandora$handle$plots$correlation$renderPlot <- expression(
         }
 
         tmp_path <- tempfile(pattern = plotUniqueHash, tmpdir = get_plots_cache_dir(), fileext = ".svg")
-        svg(tmp_path, width = 8, height = 8, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+        pandora_open_svg(tmp_path, width = 8, height = 8, pointsize = 12, family = "Arial", bg = "white")
         on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
 
         process.execution <- tryCatch(

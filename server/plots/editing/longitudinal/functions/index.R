@@ -157,7 +157,7 @@ long_atomic_save_rds <- function(obj, path) {
     dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0770")
     tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", sample.int(900000L, 1L) + 99999L)
     on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
-    saveRDS(obj, file = tmp_f)
+    saveRDS(obj, file = tmp_f, compress = FALSE)
     tryCatch(suppressWarnings(Sys.chmod(tmp_f, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
     if (!isTRUE(file.rename(tmp_f, path))) {
         file.copy(tmp_f, path, overwrite = TRUE)
@@ -1761,7 +1761,7 @@ long_render_trajectory_plot <- function(trajectories, baseline_level, transform_
     }, add = TRUE)
 
     tryCatch({
-        grDevices::svg(tmp_svg, width = w, height = h, pointsize = 11, onefile = TRUE, family = "sans", bg = "white")
+        pandora_open_svg(tmp_svg, width = w, height = h, pointsize = 11, family = "sans", bg = "white")
         dev_open <- TRUE
         suppressWarnings(print(p))
         grDevices::dev.off()

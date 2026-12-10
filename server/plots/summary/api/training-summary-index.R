@@ -264,7 +264,7 @@ pandora$handle$plots$summary$renderPlot <- expression(
 
                 tmp_path <- tempfile(pattern = plotUniqueHash, tmpdir = cache_dir, fileext = ".svg")
                 svg_h <- max(4.5, min(14, 0.58 * length(unique(long_df$Model)) + 2.5))
-                grDevices::svg(tmp_path, width = 9.5, height = svg_h, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+                pandora_open_svg(tmp_path, width = 9.5, height = svg_h, pointsize = 12, family = "Arial", bg = "white")
                 dev_open <- TRUE
                 on.exit({
                     if (dev_open && grDevices::dev.cur() > 1L) try(grDevices::dev.off(), silent = TRUE)
@@ -523,7 +523,7 @@ pandora$handle$plots$summary$renderPlot <- expression(
             fill_vals <- stats::setNames(rep_len(pandora_cols, length(ranked_models)), ranked_models)
 
             tmp_path <- tempfile(pattern = plotUniqueHash, tmpdir = cache_dir, fileext = ".svg")
-            grDevices::svg(tmp_path, width = svg_width, height = svg_height, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+            pandora_open_svg(tmp_path, width = svg_width, height = svg_height, pointsize = 12, family = "Arial", bg = "white")
             dev_open <- TRUE
             on.exit({
                 if (dev_open && grDevices::dev.cur() > 1L) try(grDevices::dev.off(), silent = TRUE)

@@ -198,7 +198,10 @@ pandora$handle$plots$exploration$learningCurve <- expression(
         )
         rds_path <- file.path(cache_dir, paste0("learning_curve_resp_v1_", cache_key, ".rds"))
 
-        if (!force_refresh && file.exists(rds_path)) {
+        try_read_cached <- function() {
+            if (isTRUE(force_refresh) || !file.exists(rds_path)) {
+                return(NULL)
+            }
             cached <- tryCatch(readRDS(rds_path), error = function(e) NULL)
             csv_p <- if (is.list(cached) && is.character(cached$saveCsvHash) && nzchar(cached$saveCsvHash)) {
                 file.path(cache_dir, paste0(cached$saveCsvHash, ".csv"))
@@ -215,6 +218,17 @@ pandora$handle$plots$exploration$learningCurve <- expression(
                 try(pandora_register_temp_artifact(req_uid, svg_p, "image/svg+xml", cached$plotSvgHash), silent = TRUE)
                 return(list(success = TRUE, message = cached))
             }
+            NULL
+        }
+        cached_resp <- try_read_cached()
+        if (!is.null(cached_resp)) {
+            return(cached_resp)
+        }
+
+        pandora_with_cache_lock(paste0("learning_curve:", rds_path), {
+        cached_resp <- try_read_cached()
+        if (!is.null(cached_resp)) {
+            return(cached_resp)
         }
         if (force_refresh && file.exists(rds_path)) {
             try(unlink(rds_path), silent = TRUE)
@@ -514,5 +528,6 @@ pandora$handle$plots$exploration$learningCurve <- expression(
         }
 
         list(success = TRUE, message = out)
+        })
     }
 )

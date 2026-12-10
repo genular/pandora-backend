@@ -2170,17 +2170,44 @@ pandora$handle$plots$exploration$predictCohort <- expression(
                     colnames(train_mat) <- cand_rcs
                     colnames(ext_mat) <- cand_rcs
 
-                    col_sds <- apply(train_mat, 2L, stats::sd)
+                    if (!is.double(train_mat)) storage.mode(train_mat) <- "double"
+                    col_sds <- matrixStats::colSds(train_mat)
                     keep_nz <- is.finite(col_sds) & (col_sds > 1e-10)
                     if (sum(keep_nz) < 2L) {
                         NULL
                     } else {
                         train_mat <- train_mat[, keep_nz, drop = FALSE]
                         ext_mat <- ext_mat[, keep_nz, drop = FALSE]
-                        pca_fit <- tryCatch(
-                            stats::prcomp(train_mat, center = TRUE, scale. = TRUE, rank. = 2L),
-                            error = function(e) stats::prcomp(train_mat, center = TRUE, scale. = TRUE)
-                        )
+                        pca_fit <- NULL
+                        used_irlba <- FALSE
+                        if (requireNamespace("irlba", quietly = TRUE) && min(nrow(train_mat), ncol(train_mat)) >= 80L) {
+                            pca_fit <- tryCatch(local({
+                                has_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+                                old_seed <- if (has_seed) base::get(".Random.seed", envir = .GlobalEnv, inherits = FALSE) else NULL
+                                on.exit({
+                                    if (has_seed) assign(".Random.seed", old_seed, envir = .GlobalEnv)
+                                    else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) rm(".Random.seed", envir = .GlobalEnv)
+                                }, add = TRUE)
+                                set.seed(1337L)
+                                fit_irlba <- irlba::prcomp_irlba(train_mat, n = 2L, center = TRUE, scale. = TRUE)
+                                cn_tr <- colnames(train_mat)
+                                if (!is.null(cn_tr) && !is.null(fit_irlba$rotation) && length(cn_tr) == nrow(fit_irlba$rotation)) {
+                                    rownames(fit_irlba$rotation) <- cn_tr
+                                }
+                                fit_irlba
+                            }), error = function(e) NULL)
+                            if (!is.null(pca_fit) && !is.null(pca_fit$x) && ncol(pca_fit$x) >= 2L) {
+                                used_irlba <- TRUE
+                            } else {
+                                pca_fit <- NULL
+                            }
+                        }
+                        if (is.null(pca_fit)) {
+                            pca_fit <- tryCatch(
+                                stats::prcomp(train_mat, center = TRUE, scale. = TRUE, rank. = 2L),
+                                error = function(e) stats::prcomp(train_mat, center = TRUE, scale. = TRUE)
+                            )
+                        }
                         if (is.null(pca_fit$x) || ncol(pca_fit$x) < 2L) {
                             NULL
                         } else {
@@ -2188,7 +2215,7 @@ pandora$handle$plots$exploration$predictCohort <- expression(
                             ext_scores <- stats::predict(pca_fit, newdata = ext_mat)
                             ext_2d_all <- as.matrix(ext_scores[, 1:2, drop = FALSE])
 
-                            tot_var <- sum(pca_fit$sdev^2)
+                            tot_var <- if (used_irlba) as.numeric(ncol(train_mat)) else sum(pca_fit$sdev^2)
                             if (!is.finite(tot_var) || tot_var <= 0) tot_var <- 1
                             var_pct <- (pca_fit$sdev^2 / tot_var) * 100
                             pc1_var <- round(var_pct[1L], 1L)

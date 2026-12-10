@@ -36,7 +36,7 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0770")
             tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
             on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
-            saveRDS(obj, tmp_f)
+            saveRDS(obj, tmp_f, compress = FALSE)
             tryCatch(suppressWarnings(Sys.chmod(tmp_f, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             if (!file.rename(tmp_f, path)) {
                 file.copy(tmp_f, path, overwrite = TRUE)
@@ -50,7 +50,7 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0770")
             tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
             on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
-            save(data, file = tmp_f)
+            save(data, file = tmp_f, compress = FALSE)
             tryCatch(suppressWarnings(Sys.chmod(tmp_f, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             if (!file.rename(tmp_f, path)) {
                 file.copy(tmp_f, path, overwrite = TRUE)
@@ -428,9 +428,10 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         }
 
         resp_cache_path <- file.path(cache_dir, paste0("tsne_resp_v3_", digest::digest(cache_key_base, algo = "md5", serialize = FALSE), ".rds"))
-        if (isTRUE(force_refresh)) {
-            if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
-        } else if (file.exists(resp_cache_path)) {
+        try_read_cached <- function() {
+            if (isTRUE(force_refresh) || !file.exists(resp_cache_path)) {
+                return(NULL)
+            }
             resp_check <- tryCatch(readRDS(resp_cache_path), error = function(e) NULL)
             ds_hash_ok <- !is.null(resp_check$message$saveDatasetHash) &&
                 file.exists(file.path(cache_dir, paste0(resp_check$message$saveDatasetHash, ".csv")))
@@ -444,6 +445,20 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
                 print("==> Serving request response from cache")
                 return(resp_check)
             }
+            NULL
+        }
+        cached_resp <- try_read_cached()
+        if (!is.null(cached_resp)) {
+            return(cached_resp)
+        }
+
+        pandora_with_cache_lock(paste0("tsne:", resp_cache_path), {
+        cached_resp <- try_read_cached()
+        if (!is.null(cached_resp)) {
+            return(cached_resp)
+        }
+        if (isTRUE(force_refresh) && file.exists(resp_cache_path)) {
+            invisible(unlink(resp_cache_path))
         }
 
         selectedFilePath <- downloadDataset(selectedFileDetails[1,]$file_path)
@@ -1161,5 +1176,6 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         req$.pandora_logged_custom <- TRUE
 
         return(final_response)
+        })
     }
 )

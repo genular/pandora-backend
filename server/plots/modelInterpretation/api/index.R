@@ -12,6 +12,10 @@ pandora_interp_load_ranked_bundles <- function(resampleID, modelsIDs, settings =
 
     bundles <- list()
     seen_methods <- character(0)
+    cached_db_maps <- if (is.finite(resampleID) && resampleID > 0 && exists("db.apps.getDatasetResamplesMappings", mode = "function")) {
+        tryCatch(db.apps.getDatasetResamplesMappings(resampleID), error = function(e) NULL)
+    } else NULL
+    outcome_meta_cache <- list()
 
     for (i in seq_len(nrow(modelsDetails))) {
         model_row <- modelsDetails[i, , drop = FALSE]
@@ -29,8 +33,39 @@ pandora_interp_load_ranked_bundles <- function(resampleID, modelsIDs, settings =
         }
         seen_methods <- c(seen_methods, m_key)
 
+        om_mode <- pandora_detect_interp_mode(loaded_model)
+        om_col <- as.character(loaded_model$info$outcome %||% "")[1L]
+        om_lvls <- paste(as.character(loaded_model$training$raw$data$levels %||% character(0)), collapse = "\x1f")
+        om_key <- paste(om_mode, om_col, om_lvls, sep = "||")
+        resolved_om <- outcome_meta_cache[[om_key]]
+        if (is.null(resolved_om)) {
+            resolved_om <- tryCatch(
+                pandora_resolve_outcome_meta(
+                    loaded_model,
+                    resampleID = resampleID,
+                    outcome_mode = om_mode,
+                    settings = settings,
+                    db_maps_override = cached_db_maps,
+                    has_db_maps_override = TRUE
+                ),
+                error = function(e) NULL
+            )
+            if (!is.null(resolved_om)) {
+                outcome_meta_cache[[om_key]] <- resolved_om
+            }
+        }
+
         b <- tryCatch(
-            pandora_build_model_predictor_bundle(m_key, model_row, loaded_model, resampleID = resampleID, settings = settings),
+            pandora_build_model_predictor_bundle(
+                m_key,
+                model_row,
+                loaded_model,
+                resampleID = resampleID,
+                settings = settings,
+                cached_outcome_meta = resolved_om,
+                db_maps_override = cached_db_maps,
+                has_db_maps_override = TRUE
+            ),
             error = function(e) {
                 cat("===> WARNING (modelInterpretation): Failed building bundle for ", m_key, ": ", conditionMessage(e), "\n")
                 NULL
@@ -186,9 +221,10 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
         )
         resp_cache_path <- file.path(cache_dir, paste0("model_interp_resp_v5_", scoped_base_hash, ".rds"))
 
-        if (isTRUE(force_refresh)) {
-            if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
-        } else if (file.exists(resp_cache_path)) {
+        try_serve_cached_interp <- function() {
+            if (!file.exists(resp_cache_path)) {
+                return(NULL)
+            }
             resp_check <- tryCatch(readRDS(resp_cache_path), error = function(e) NULL)
             if (is.list(resp_check) && isTRUE(as.logical(resp_check$success)[1L])) {
                 # Re-register cached download artifacts so TTL stays fresh
@@ -210,7 +246,26 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
                 }
                 return(resp_check)
             }
+            NULL
         }
+
+        if (isTRUE(force_refresh)) {
+            if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
+        } else {
+            cached_hit <- try_serve_cached_interp()
+            if (!is.null(cached_hit)) {
+                return(cached_hit)
+            }
+        }
+
+        interp_lock_key <- paste0("model_interp_resp_v5_", scoped_base_hash)
+        run_interp_cold <- function() {
+            if (!isTRUE(force_refresh)) {
+                cached_hit <- try_serve_cached_interp()
+                if (!is.null(cached_hit)) {
+                    return(cached_hit)
+                }
+            }
 
         loaded <- pandora_interp_load_ranked_bundles(resampleID, modelsIDs, settings = settings)
         if (!isTRUE(loaded$ok)) {
@@ -276,6 +331,16 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
             csvArtifactHash = NULL
         )
         active_csv_df <- data.frame()
+        render_tasks <- list()
+        queue_render_task <- function(base_hash, slots, render_fn) {
+            idx_t <- length(render_tasks) + 1L
+            render_tasks[[idx_t]] <<- list(
+                idx = idx_t,
+                base_hash = base_hash,
+                slots = slots,
+                render_fn = render_fn
+            )
+        }
 
         # ----------------------------------------------------------------------
         # Execute Mode 1: 1D Feature Effects
@@ -293,30 +358,40 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
                         f_obj <- m_effs[[f_rem]]
                         f_key <- f_obj$original %||% f_rem
                         h_1d <- digest::digest(paste0(scoped_base_hash, "_1d_", b$method, "_", f_rem, "_", effect_type), algo = "md5", serialize = FALSE)
-                        svg_p <- tryCatch(
-                            plot_pub_effect_1d(f_obj, b$method, b$outcomeMeta$yAxisLabel, effect_type = effect_type, settings = settings, tmp_hash = h_1d),
-                            error = function(e) NULL
-                        )
-                        res.data <- pandora_interp_append_plot(res.data, "iml_featureeffect_pdp_ice", b$method, f_key, svg_p)
+                        slots_1d <- list(list(slot = "iml_featureeffect_pdp_ice", method = b$method, key = f_key))
                         # Populate legacy scatter / ice slots if explicitly requested
                         if ("scatter" %in% sel_plots && identical(analysis_mode, "legacy")) {
                             sc_key <- paste0(f_key, "_", b$outcomeMeta$outcomeSanitized)
-                            res.data <- pandora_interp_append_plot(res.data, "scatter", b$method, sc_key, svg_p)
+                            slots_1d[[length(slots_1d) + 1L]] <- list(slot = "scatter", method = b$method, key = sc_key)
                         }
                         if ("ice" %in% sel_plots && identical(analysis_mode, "legacy")) {
-                            res.data <- pandora_interp_append_plot(res.data, "ice", b$method, f_key, svg_p)
+                            slots_1d[[length(slots_1d) + 1L]] <- list(slot = "ice", method = b$method, key = f_key)
                         }
+                        fn_1d <- local({
+                            obj_c <- f_obj
+                            meth_c <- b$method
+                            ylab_c <- b$outcomeMeta$yAxisLabel
+                            et_c <- effect_type
+                            st_c <- settings
+                            function(uh) plot_pub_effect_1d(obj_c, meth_c, ylab_c, effect_type = et_c, settings = st_c, tmp_hash = uh)
+                        })
+                        queue_render_task(h_1d, slots_1d, fn_1d)
                     }
                 }
                 if (length(bundles) >= 2L) {
                     for (f_rem in selected_features) {
                         f_key <- unname(primary_b$frames$renameSanitized[[f_rem]] %||% f_rem)
                         h_mm <- digest::digest(paste0(scoped_base_hash, "_mm1d_", f_rem, "_", effect_type), algo = "md5", serialize = FALSE)
-                        svg_mm <- tryCatch(
-                            plot_pub_multimodel_effect_1d(eff_res$byModel, f_rem, primary_b$outcomeMeta$yAxisLabel, effect_type = effect_type, models_summary = overview$modelsSummary, settings = settings, tmp_hash = h_mm),
-                            error = function(e) NULL
-                        )
-                        res.data <- pandora_interp_append_plot(res.data, "multimodel_effect", "comparison", f_key, svg_mm)
+                        fn_mm <- local({
+                            bm_c <- eff_res$byModel
+                            fr_c <- f_rem
+                            ylab_c <- primary_b$outcomeMeta$yAxisLabel
+                            et_c <- effect_type
+                            ms_c <- overview$modelsSummary
+                            st_c <- settings
+                            function(uh) plot_pub_multimodel_effect_1d(bm_c, fr_c, ylab_c, effect_type = et_c, models_summary = ms_c, settings = st_c, tmp_hash = uh)
+                        })
+                        queue_render_task(h_mm, list(list(slot = "multimodel_effect", method = "comparison", key = f_key)), fn_mm)
                     }
                 }
             }
@@ -336,19 +411,24 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
                     if (is.null(ia_obj)) next
                     pair_key <- paste0(ia_obj$focalFeature$original, "_vs_", ia_obj$partnerFeature$original)
                     h_2d <- digest::digest(paste0(scoped_base_hash, "_2d_", b$method, "_", pair_key, "_", surface_type), algo = "md5", serialize = FALSE)
-                    svg_2d <- tryCatch(
-                        plot_pub_interactions_panel(ia_obj, b$method, b$outcomeMeta$yAxisLabel, surface_type = surface_type, settings = settings, tmp_hash = h_2d),
-                        error = function(e) NULL
-                    )
-                    res.data <- pandora_interp_append_plot(res.data, "iml_interaction", b$method, pair_key, svg_2d)
+                    slots_2d <- list(list(slot = "iml_interaction", method = b$method, key = pair_key))
                     if (identical(analysis_mode, "legacy")) {
                         if ("iml_featureeffect_ale" %in% sel_plots) {
-                            res.data <- pandora_interp_append_plot(res.data, "iml_featureeffect_ale", b$method, pair_key, svg_2d)
+                            slots_2d[[length(slots_2d) + 1L]] <- list(slot = "iml_featureeffect_ale", method = b$method, key = pair_key)
                         }
                         if ("heatmap" %in% sel_plots) {
-                            res.data <- pandora_interp_append_plot(res.data, "heatmap", b$method, pair_key, svg_2d)
+                            slots_2d[[length(slots_2d) + 1L]] <- list(slot = "heatmap", method = b$method, key = pair_key)
                         }
                     }
+                    fn_2d <- local({
+                        obj_c <- ia_obj
+                        meth_c <- b$method
+                        ylab_c <- b$outcomeMeta$yAxisLabel
+                        sf_c <- surface_type
+                        st_c <- settings
+                        function(uh) plot_pub_interactions_panel(obj_c, meth_c, ylab_c, surface_type = sf_c, settings = st_c, tmp_hash = uh)
+                    })
+                    queue_render_task(h_2d, slots_2d, fn_2d)
                 }
             }
         }
@@ -367,19 +447,24 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
                     if (is.null(g_obj)) next
                     out_key <- b$outcomeMeta$outcomeSanitized %||% "Permutation_Importance"
                     h_gi <- digest::digest(paste0(scoped_base_hash, "_gi_", b$method), algo = "md5", serialize = FALSE)
-                    svg_gi <- tryCatch(
-                        plot_pub_global_importance(g_obj, b$method, settings = settings, tmp_hash = h_gi),
-                        error = function(e) NULL
-                    )
-                    res.data <- pandora_interp_append_plot(res.data, "iml_featureimp", b$method, out_key, svg_gi)
+                    fn_gi <- local({
+                        obj_c <- g_obj
+                        meth_c <- b$method
+                        st_c <- settings
+                        function(uh) plot_pub_global_importance(obj_c, meth_c, settings = st_c, tmp_hash = uh)
+                    })
+                    queue_render_task(h_gi, list(list(slot = "iml_featureimp", method = b$method, key = out_key)), fn_gi)
 
                     if (!is.null(g_obj$surrogate)) {
                         h_ts <- digest::digest(paste0(scoped_base_hash, "_ts_", b$method), algo = "md5", serialize = FALSE)
-                        svg_ts <- tryCatch(
-                            plot_pub_tree_surrogate(g_obj$surrogate, b$method, b$outcomeMeta$yAxisLabel, settings = settings, tmp_hash = h_ts),
-                            error = function(e) NULL
-                        )
-                        res.data <- pandora_interp_append_plot(res.data, "iml_surrogate", b$method, "Decision_Tree_Surrogate", svg_ts)
+                        fn_ts <- local({
+                            obj_c <- g_obj$surrogate
+                            meth_c <- b$method
+                            ylab_c <- b$outcomeMeta$yAxisLabel
+                            st_c <- settings
+                            function(uh) plot_pub_tree_surrogate(obj_c, meth_c, ylab_c, settings = st_c, tmp_hash = uh)
+                        })
+                        queue_render_task(h_ts, list(list(slot = "iml_surrogate", method = b$method, key = "Decision_Tree_Surrogate")), fn_ts)
                     }
                 }
             }
@@ -402,19 +487,25 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
                         s_key <- pandora_interp_sanitize_key(sid)
                         if (!is.null(s_exp$shapley)) {
                             h_sh <- digest::digest(paste0(scoped_base_hash, "_shap_", b$method, "_", s_key), algo = "md5", serialize = FALSE)
-                            svg_sh <- tryCatch(
-                                plot_pub_local_waterfall(s_exp, b$method, b$outcomeMeta$yAxisLabel, local_type = "shapley", settings = settings, tmp_hash = h_sh),
-                                error = function(e) NULL
-                            )
-                            res.data <- pandora_interp_append_plot(res.data, "iml_shapley", b$method, s_key, svg_sh)
+                            fn_sh <- local({
+                                obj_c <- s_exp
+                                meth_c <- b$method
+                                ylab_c <- b$outcomeMeta$yAxisLabel
+                                st_c <- settings
+                                function(uh) plot_pub_local_waterfall(obj_c, meth_c, ylab_c, local_type = "shapley", settings = st_c, tmp_hash = uh)
+                            })
+                            queue_render_task(h_sh, list(list(slot = "iml_shapley", method = b$method, key = s_key)), fn_sh)
                         }
                         if (!is.null(s_exp$lime)) {
                             h_lm <- digest::digest(paste0(scoped_base_hash, "_lime_", b$method, "_", s_key), algo = "md5", serialize = FALSE)
-                            svg_lm <- tryCatch(
-                                plot_pub_local_waterfall(s_exp, b$method, b$outcomeMeta$yAxisLabel, local_type = "lime", settings = settings, tmp_hash = h_lm),
-                                error = function(e) NULL
-                            )
-                            res.data <- pandora_interp_append_plot(res.data, "lime", b$method, s_key, svg_lm)
+                            fn_lm <- local({
+                                obj_c <- s_exp
+                                meth_c <- b$method
+                                ylab_c <- b$outcomeMeta$yAxisLabel
+                                st_c <- settings
+                                function(uh) plot_pub_local_waterfall(obj_c, meth_c, ylab_c, local_type = "lime", settings = st_c, tmp_hash = uh)
+                            })
+                            queue_render_task(h_lm, list(list(slot = "lime", method = b$method, key = s_key)), fn_lm)
                         }
                     }
                     # If 2+ samples were requested for contrast, also render side-by-side contrastive publication figures
@@ -424,19 +515,60 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
                         sb_exp <- l_mod$samples[[s_names[2L]]]
                         pair_skey <- paste0(pandora_interp_sanitize_key(s_names[1L]), "_vs_", pandora_interp_sanitize_key(s_names[2L]))
                         h_csh <- digest::digest(paste0(scoped_base_hash, "_cshap_", b$method, "_", pair_skey), algo = "md5", serialize = FALSE)
-                        svg_csh <- tryCatch(
-                            plot_pub_local_contrast(sa, sb_exp, b$method, b$outcomeMeta$yAxisLabel, local_type = "shapley", settings = settings, tmp_hash = h_csh),
-                            error = function(e) NULL
-                        )
-                        res.data <- pandora_interp_append_plot(res.data, "iml_shapley_contrast", b$method, pair_skey, svg_csh)
+                        fn_csh <- local({
+                            sa_c <- sa
+                            sb_c <- sb_exp
+                            meth_c <- b$method
+                            ylab_c <- b$outcomeMeta$yAxisLabel
+                            st_c <- settings
+                            function(uh) plot_pub_local_contrast(sa_c, sb_c, meth_c, ylab_c, local_type = "shapley", settings = st_c, tmp_hash = uh)
+                        })
+                        queue_render_task(h_csh, list(list(slot = "iml_shapley_contrast", method = b$method, key = pair_skey)), fn_csh)
 
                         h_clm <- digest::digest(paste0(scoped_base_hash, "_clime_", b$method, "_", pair_skey), algo = "md5", serialize = FALSE)
-                        svg_clm <- tryCatch(
-                            plot_pub_local_contrast(sa, sb_exp, b$method, b$outcomeMeta$yAxisLabel, local_type = "lime", settings = settings, tmp_hash = h_clm),
-                            error = function(e) NULL
-                        )
-                        res.data <- pandora_interp_append_plot(res.data, "lime_contrast", b$method, pair_skey, svg_clm)
+                        fn_clm <- local({
+                            sa_c <- sa
+                            sb_c <- sb_exp
+                            meth_c <- b$method
+                            ylab_c <- b$outcomeMeta$yAxisLabel
+                            st_c <- settings
+                            function(uh) plot_pub_local_contrast(sa_c, sb_c, meth_c, ylab_c, local_type = "lime", settings = st_c, tmp_hash = uh)
+                        })
+                        queue_render_task(h_clm, list(list(slot = "lime_contrast", method = b$method, key = pair_skey)), fn_clm)
                     }
+                }
+            }
+        }
+
+        if (length(render_tasks) > 0L) {
+            run_render_task <- function(task) {
+                uniq_hash <- paste0(task$base_hash, "_", Sys.getpid(), "_", task$idx, "_")
+                svg_p <- tryCatch(task$render_fn(uniq_hash), error = function(e) NULL)
+                if (is.null(svg_p) || !file.exists(svg_p)) {
+                    return(NULL)
+                }
+                list(
+                    slots = task$slots,
+                    svg_b64 = optimizeSVGFile(svg_p),
+                    png_b64 = convertSVGtoPNG(svg_p)
+                )
+            }
+            rendered_list <- if (length(render_tasks) > 1L && exists("pandora_interp_lapply", mode = "function")) {
+                pandora_interp_lapply(render_tasks, run_render_task, fork_safe = TRUE)
+            } else {
+                lapply(render_tasks, run_render_task)
+            }
+            for (rr in rendered_list) {
+                if (is.null(rr)) next
+                for (sl in rr$slots) {
+                    png_slot <- paste0(sl$slot, "_png")
+                    if (is.null(res.data[[sl$slot]])) res.data[[sl$slot]] <- list()
+                    if (is.null(res.data[[sl$slot]][[sl$method]])) res.data[[sl$slot]][[sl$method]] <- list()
+                    res.data[[sl$slot]][[sl$method]][[sl$key]] <- rr$svg_b64
+
+                    if (is.null(res.data[[png_slot]])) res.data[[png_slot]] <- list()
+                    if (is.null(res.data[[png_slot]][[sl$method]])) res.data[[png_slot]][[sl$method]] <- list()
+                    res.data[[png_slot]][[sl$method]][[sl$key]] <- rr$png_b64
                 }
             }
         }
@@ -474,5 +606,11 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
             tryCatch(atomicSaveRDS(final_response, resp_cache_path), error = function(e) NULL)
         }
         final_response
+        }
+
+        if (exists("pandora_with_cache_lock", mode = "function")) {
+            return(pandora_with_cache_lock(lock_key = interp_lock_key, expr = run_interp_cold(), timeout_ms = 60000L))
+        }
+        return(run_interp_cold())
     }
 )

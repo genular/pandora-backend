@@ -255,11 +255,11 @@ public static function updateNginxConfig($arguments, $updatePorts) {
             && $tplInfo['path']
             && is_readable($tplInfo['path'])
             && strpos($nginxConfig, $tplInfo['marker']) !== false
-            && strpos($nginxConfig, '# PANDORA_HARDENED_VHOST') === false
+            && strpos($nginxConfig, '# PANDORA_HARDENED_VHOST_V2') === false
         ) {
             $tplContent = file_get_contents($tplInfo['path']);
             if ($tplContent !== false) {
-                echo "==> Upgrading " . ucfirst($key) . " Docker Nginx configuration to hardened template.\n";
+                echo "==> Upgrading " . ucfirst($key) . " Docker Nginx configuration to hardened V2 template.\n";
                 $nginxConfig = $tplContent;
             }
         }

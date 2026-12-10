@@ -60,6 +60,10 @@ CREATE TABLE `dataset_queue` (
   `status` tinyint(6) DEFAULT NULL COMMENT '0 Created\n1 User confirmed - and resamples active\n2 User canceled - Inactive\n3 Marked for processing - cron job must pick it up\n4 R Processing\n5 R Finished - Sucess\n6 R Finished - Errors\n7 User Paused\n8 User resumed',
   `processing_time` int(11) DEFAULT 0 COMMENT 'Total processing time - miliseconds',
   `progress_json` longtext DEFAULT NULL COMMENT 'Live JSON telemetry snapshot written by cron/main.R',
+  `claimed_by` varchar(128) DEFAULT NULL COMMENT 'Active cron worker identity host:slotN:pid',
+  `claimed_at` datetime DEFAULT NULL COMMENT 'Timestamp when active worker lease was acquired',
+  `heartbeat_at` datetime DEFAULT NULL COMMENT 'Last cron worker lease heartbeat',
+  `lease_expires_at` datetime DEFAULT NULL COMMENT 'Lease expiry after which another cron slot may reclaim',
   `servers_total` int(11) DEFAULT 0 COMMENT 'Total number of created cloud servers that needs to do processing',
   `created` datetime DEFAULT NULL COMMENT 'Initial Created time',
   `created_ip_address` varchar(15) DEFAULT NULL,
@@ -518,7 +522,9 @@ ALTER TABLE `dataset_proportions`
 ALTER TABLE `dataset_queue`
   ADD PRIMARY KEY (`id`),
   ADD UNIQUE KEY `uniqueHash_UNIQUE` (`uniqueHash`),
-  ADD KEY `uid_idx` (`uid`);
+  ADD KEY `uid_idx` (`uid`),
+  ADD KEY `idx_dq_status_lease_uid` (`status`,`lease_expires_at`,`uid`,`id`),
+  ADD KEY `idx_dq_uid_id` (`uid`,`id`);
 
 --
 -- Indexes for table `dataset_resamples`
@@ -526,7 +532,8 @@ ALTER TABLE `dataset_queue`
 ALTER TABLE `dataset_resamples`
   ADD PRIMARY KEY (`id`),
   ADD KEY `dataset_resamples_dqidx` (`dqid`),
-  ADD KEY `dataset_resamples_parentx` (`parent_resample_id`);
+  ADD KEY `dataset_resamples_parentx` (`parent_resample_id`),
+  ADD KEY `idx_dr_dqid_source_status` (`dqid`,`data_source`,`status`);
 
 --
 -- Indexes for table `dataset_resamples_components`

@@ -37,7 +37,7 @@ perm_atomic_save_rds <- function(obj, path) {
     dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
     tmp <- paste0(path, ".tmp.", Sys.getpid(), ".", sample.int(1e6, 1L))
     on.exit(if (file.exists(tmp)) unlink(tmp), add = TRUE)
-    saveRDS(obj, file = tmp)
+    saveRDS(obj, file = tmp, compress = FALSE)
     file.rename(tmp, path)
 }
 
@@ -48,7 +48,7 @@ perm_is_lower_better <- function(metric_name) {
 perm_save_ggplot_pair <- function(p, prefix, cache_key, cache_dir, w = 10, h = 6.5) {
     svg_path <- file.path(cache_dir, paste0(prefix, "_", cache_key, ".svg"))
     tmp_svg <- paste0(svg_path, ".tmp.", Sys.getpid(), ".", sample.int(1e6, 1L))
-    grDevices::svg(tmp_svg, width = w, height = h, pointsize = 11, onefile = TRUE, family = "Arial", bg = "white")
+    pandora_open_svg(tmp_svg, width = w, height = h, pointsize = 11, family = "Arial", bg = "white")
     dev_open <- TRUE
     on.exit({
         if (dev_open && grDevices::dev.cur() > 1L) try(grDevices::dev.off(), silent = TRUE)

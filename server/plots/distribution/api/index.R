@@ -170,7 +170,7 @@ pandora$handle$plots$distribution$renderPlot <- expression(
 
         ## 1.1 Overlaid histograms (data-adaptive bins = 30 instead of fixed binwidth = 0.5, free scales)
         tmp_path <- tempfile(pattern = plot_unique_hash[["histogram"]], tmpdir = get_plots_cache_dir(), fileext = ".svg")
-        svg(tmp_path, width = dist_w, height = dist_h, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+        pandora_open_svg(tmp_path, width = dist_w, height = dist_h, pointsize = 12, family = "Arial", bg = "white")
         tryCatch({
             p_hist <- ggplot(data_plot, aes(x = value, fill = .data[[outcome_col]])) +
                       geom_histogram(bins = 30, position = "dodge", na.rm = TRUE) +
@@ -189,7 +189,7 @@ pandora$handle$plots$distribution$renderPlot <- expression(
 
         ## 1.2 Density plots
         tmp_path <- tempfile(pattern = plot_unique_hash[["density"]], tmpdir = get_plots_cache_dir(), fileext = ".svg")
-        svg(tmp_path, width = dist_w, height = dist_h, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+        pandora_open_svg(tmp_path, width = dist_w, height = dist_h, pointsize = 12, family = "Arial", bg = "white")
         tryCatch({
             p_dens <- ggplot(data_plot, aes(x = value, colour = .data[[outcome_col]])) +
                       geom_density(na.rm = TRUE) +
@@ -208,7 +208,7 @@ pandora$handle$plots$distribution$renderPlot <- expression(
 
         ## 1.3 Boxplot
         tmp_path <- tempfile(pattern = plot_unique_hash[["boxplot"]], tmpdir = get_plots_cache_dir(), fileext = ".svg")
-        svg(tmp_path, width = dist_w, height = dist_h, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+        pandora_open_svg(tmp_path, width = dist_w, height = dist_h, pointsize = 12, family = "Arial", bg = "white")
         tryCatch({
             p_box <- ggplot(data_plot, aes(x = .data[[outcome_col]], y = value, fill = .data[[outcome_col]])) +
                       geom_boxplot(na.rm = TRUE) +

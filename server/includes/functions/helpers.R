@@ -274,13 +274,112 @@ get_working_mode <- function(global_configuration){
     return(working_mode)
 }
 
+## Bounded UID-scoped in-memory LRU cache (strictly enabled only for plots/analysis workers)
+.pandora_lru_env <- new.env(parent = emptyenv())
+.pandora_lru_env$items <- new.env(hash = TRUE, parent = emptyenv())
+.pandora_lru_env$total_bytes <- 0
+.pandora_lru_env$seq <- 0
+.pandora_lru_env$max_entries <- 16L
+
+.pandora_lru_enabled <- function() {
+    exists("SERVER_NAME", inherits = TRUE) &&
+        isTRUE(base::get("SERVER_NAME", inherits = TRUE) %in% c("plots", "analysis"))
+}
+
+.pandora_lru_max_bytes <- function() {
+    raw_mb <- suppressWarnings(as.numeric(trimws(Sys.getenv("PANDORA_R_LRU_MAX_MB", unset = "")))[1L])
+    mb <- if (length(raw_mb) == 1L && is.finite(raw_mb)) max(32, min(4096, raw_mb)) else 512
+    mb * 1024 * 1024
+}
+
+pandora_lru_uid <- function() {
+    uid <- suppressWarnings(as.integer(getOption("pandora.current_uid", NA_integer_))[1L])
+    if (length(uid) != 1L || is.na(uid) || uid <= 0L) {
+        return(NULL)
+    }
+    uid
+}
+
+pandora_lru_get <- function(key) {
+    if (!.pandora_lru_enabled() || is.null(pandora_lru_uid())) {
+        return(NULL)
+    }
+    if (!is.character(key) || length(key) != 1L || is.na(key) || !nzchar(key)) {
+        return(NULL)
+    }
+    if (!base::exists(key, envir = .pandora_lru_env$items, inherits = FALSE)) {
+        return(NULL)
+    }
+    entry <- base::get(key, envir = .pandora_lru_env$items, inherits = FALSE)
+    .pandora_lru_env$seq <- .pandora_lru_env$seq + 1
+    entry$seq <- .pandora_lru_env$seq
+    base::assign(key, entry, envir = .pandora_lru_env$items)
+    entry$value
+}
+
+pandora_lru_set <- function(key, value) {
+    if (!.pandora_lru_enabled() || is.null(pandora_lru_uid()) || is.null(value)) {
+        return(invisible(FALSE))
+    }
+    if (!is.character(key) || length(key) != 1L || is.na(key) || !nzchar(key)) {
+        return(invisible(FALSE))
+    }
+    max_bytes <- .pandora_lru_max_bytes()
+    max_entries <- .pandora_lru_env$max_entries
+    sz <- as.numeric(tryCatch(utils::object.size(value), error = function(e) Inf))
+    if (length(sz) != 1L || !is.finite(sz) || sz <= 0 || sz > max_bytes * 0.5) {
+        return(invisible(FALSE))
+    }
+    if (base::exists(key, envir = .pandora_lru_env$items, inherits = FALSE)) {
+        prev <- base::get(key, envir = .pandora_lru_env$items, inherits = FALSE)
+        .pandora_lru_env$total_bytes <- max(0, .pandora_lru_env$total_bytes - as.numeric(prev$bytes))
+        rm(list = key, envir = .pandora_lru_env$items)
+    }
+    keys <- ls(envir = .pandora_lru_env$items, all.names = TRUE)
+    while (length(keys) > 0L && (length(keys) >= max_entries || (.pandora_lru_env$total_bytes + sz) > max_bytes)) {
+        seqs <- vapply(keys, function(k) {
+            base::get(k, envir = .pandora_lru_env$items, inherits = FALSE)$seq
+        }, numeric(1L))
+        evict_key <- keys[which.min(seqs)[1L]]
+        evict_entry <- base::get(evict_key, envir = .pandora_lru_env$items, inherits = FALSE)
+        .pandora_lru_env$total_bytes <- max(0, .pandora_lru_env$total_bytes - as.numeric(evict_entry$bytes))
+        rm(list = evict_key, envir = .pandora_lru_env$items)
+        keys <- keys[keys != evict_key]
+    }
+    .pandora_lru_env$seq <- .pandora_lru_env$seq + 1
+    base::assign(key, list(value = value, bytes = sz, seq = .pandora_lru_env$seq), envir = .pandora_lru_env$items)
+    .pandora_lru_env$total_bytes <- .pandora_lru_env$total_bytes + sz
+    invisible(TRUE)
+}
+
 #' @title loadRObject
 #' @description Load R data file object that is saved using R "save" function
 #' Create a new environment, load the .rda file into that environment, and retrieve object
 #' @param file_path
+#' @param verbose
+#' @param use_cache
 #' @return object
-loadRObject <- function(file_path, verbose = FALSE)
+loadRObject <- function(file_path, verbose = FALSE, use_cache = TRUE)
 {
+    cache_key <- NULL
+    fsize <- NA_real_
+    uid <- if (isTRUE(use_cache) && .pandora_lru_enabled()) pandora_lru_uid() else NULL
+    if (!is.null(uid) && is.character(file_path) && length(file_path) == 1L && !is.na(file_path) && nzchar(file_path) && file.exists(file_path)) {
+        cpath <- tryCatch(normalizePath(file_path, winslash = "/", mustWork = TRUE), error = function(e) NULL)
+        if (!is.null(cpath)) {
+            fi <- file.info(cpath)
+            fsize <- as.numeric(fi$size[1L])
+            fmtime <- as.numeric(fi$mtime[1L])
+            if (is.finite(fsize) && is.finite(fmtime)) {
+                cache_key <- paste("robj", uid, cpath, sprintf("%.6f", fmtime), sprintf("%.0f", fsize), sep = "|")
+                cached_obj <- pandora_lru_get(cache_key)
+                if (!is.null(cached_obj)) {
+                    return(cached_obj)
+                }
+            }
+        }
+    }
+
     # Create a new environment to load the object into
     env <- new.env(parent = emptyenv())
     
@@ -301,7 +400,11 @@ loadRObject <- function(file_path, verbose = FALSE)
     # Return the first object loaded
     first_obj_name <- nm[1]
     if (verbose) cat("Loaded object:", first_obj_name, "\n")
-    return(env[[first_obj_name]])
+    obj <- env[[first_obj_name]]
+    if (!is.null(cache_key) && !is.null(obj) && is.finite(fsize) && fsize <= .pandora_lru_max_bytes() * 0.5) {
+        pandora_lru_set(cache_key, obj)
+    }
+    return(obj)
 }
 
 #' @title detach_package
@@ -351,8 +454,9 @@ checkCachedList <- function(cachePath){
 #' @description Atomically saves an R object with saveRDS via a PID-unique temp file and rename
 #' @param obj R object to serialize
 #' @param target_path destination file path
+#' @param compress logical or compression type passed to saveRDS (default FALSE for fast local cache writes)
 #' @return invisible(TRUE)
-atomicSaveRDS <- function(obj, target_path) {
+atomicSaveRDS <- function(obj, target_path, compress = FALSE) {
     target_dir <- dirname(target_path)
     if (!dir.exists(target_dir)) {
         create_directory(target_dir)
@@ -365,7 +469,7 @@ atomicSaveRDS <- function(obj, target_path) {
         }
     }, add = TRUE)
 
-    saveRDS(obj, file = tmp)
+    saveRDS(obj, file = tmp, compress = compress)
     invisible(try(suppressWarnings(Sys.chmod(tmp, mode = "0660", use_umask = FALSE)), silent = TRUE))
     if (!isTRUE(file.rename(tmp, target_path))) {
         stop(paste0("atomicSaveRDS: failed to rename temp file to ", target_path))
@@ -439,7 +543,7 @@ saveCachedList <- function(cachePath, data, type = "Rdata"){
                 invisible(unlink(tmp))
             }
         }, add = TRUE)
-        save(data, file = tmp)
+        save(data, file = tmp, compress = FALSE)
         invisible(try(suppressWarnings(Sys.chmod(tmp, mode = "0660", use_umask = FALSE)), silent = TRUE))
         if (!isTRUE(file.rename(tmp, cachePath))) {
             stop(paste0("saveCachedList: failed to rename temp file to ", cachePath))
@@ -592,9 +696,10 @@ getPreviouslySavedResponse <- function(plot_unique_hash, response_data, check_co
                 response_data[[name]] <- sub("\\.Rdata$", "", basename(cachedFile), ignore.case = TRUE)
                 tmp_check_count <- tmp_check_count + 1L
             } else if (ext == "rds") {
-                loaded_obj <- suppressWarnings(loadRObject(cachedFile))
-                if (is.null(loaded_obj)) {
-                    loaded_obj <- tryCatch(readRDS(cachedFile), error = function(e) NULL)
+                rds_err <- new.env(parent = emptyenv())
+                loaded_obj <- tryCatch(readRDS(cachedFile), error = function(e) rds_err)
+                if (identical(loaded_obj, rds_err)) {
+                    loaded_obj <- suppressWarnings(loadRObject(cachedFile))
                 }
                 response_data[[name]] <- loaded_obj
                 tmp_check_count <- tmp_check_count + 1L
@@ -792,26 +897,104 @@ PANDORA_NA_STRINGS <- c(
 )
 
 #' @title loadDataFromFileSystem
-#' @description Load dataset CSV file from filesystem
+#' @description Load dataset CSV file from filesystem with optional UID-scoped in-memory LRU caching
 #' @param selectedFilePath string
 #' @param header boolean
 #' @param sep string
 #' @param stringsAsFactors boolean
 #' @param data.table boolean
 #' @param retype boolean
+#' @param use_mem_cache boolean
 #' @return dataframe
-loadDataFromFileSystem <- function(selectedFilePath, header = T, sep = ',', stringsAsFactors = FALSE, data.table = FALSE, retype = TRUE){
+loadDataFromFileSystem <- function(selectedFilePath, header = T, sep = ',', stringsAsFactors = FALSE, data.table = FALSE, retype = TRUE, use_mem_cache = TRUE){
+    cache_key <- NULL
+    if (isTRUE(use_mem_cache) && !isTRUE(data.table) && .pandora_lru_enabled()) {
+        uid <- pandora_lru_uid()
+        if (!is.null(uid) && is.character(selectedFilePath) && length(selectedFilePath) == 1L &&
+            !is.na(selectedFilePath) && nzchar(selectedFilePath) && file.exists(selectedFilePath)) {
+            cpath <- tryCatch(normalizePath(selectedFilePath, winslash = "/", mustWork = TRUE), error = function(e) NULL)
+            if (!is.null(cpath)) {
+                fi <- file.info(cpath)
+                fsize <- as.numeric(fi$size[1L])
+                fmtime <- as.numeric(fi$mtime[1L])
+                if (is.finite(fsize) && is.finite(fmtime)) {
+                    cache_key <- paste(
+                        "csv", uid, cpath,
+                        sprintf("%.6f", fmtime),
+                        sprintf("%.0f", fsize),
+                        isTRUE(header),
+                        as.character(sep)[1L],
+                        isTRUE(stringsAsFactors),
+                        isTRUE(retype),
+                        sep = "|"
+                    )
+                    cached_df <- pandora_lru_get(cache_key)
+                    if (!is.null(cached_df)) {
+                        return(cached_df)
+                    }
+                }
+            }
+        }
+    }
 
-    dataset <- data.table::fread(selectedFilePath, header = header, sep = sep, na.strings = PANDORA_NA_STRINGS, stringsAsFactors = stringsAsFactors, 
-        data.table = data.table)
-    
-    # remove any extra spaces in character column values
-    dataset <- dataset %>% dplyr::mutate(across(where(is.character), stringr::str_trim))
+    dataset <- data.table::fread(
+        selectedFilePath,
+        header = header,
+        sep = sep,
+        na.strings = PANDORA_NA_STRINGS,
+        stringsAsFactors = if (isTRUE(retype)) FALSE else stringsAsFactors,
+        data.table = data.table,
+        strip.white = TRUE,
+        nThread = max(1L, min(4L, data.table::getDTthreads()))
+    )
 
-    # auto-detect column types
-    if(retype == TRUE){
-        dataset <- dataset %>% hablar::retype()
-        dataset <- convert_to_numeric(dataset)
+    is_dt <- data.table::is.data.table(dataset)
+
+    # Trim quoted leading/trailing whitespace in character columns only
+    for (j in seq_along(dataset)) {
+        v <- dataset[[j]]
+        if (is.character(v) && length(v) > 0L && any(grepl("^[[:space:]]|[[:space:]]$", v, perl = TRUE))) {
+            trimmed_v <- base::trimws(v, which = "both")
+            if (is_dt) {
+                data.table::set(dataset, j = j, value = trimmed_v)
+            } else {
+                dataset[[j]] <- trimmed_v
+            }
+        }
+    }
+
+    # Auto-detect column types without hablar::retype() overhead
+    if (isTRUE(retype)) {
+        for (j in seq_along(dataset)) {
+            v <- dataset[[j]]
+            if (is.logical(v) && !all(is.na(v))) {
+                int_v <- as.integer(v)
+                if (is_dt) {
+                    data.table::set(dataset, j = j, value = int_v)
+                } else {
+                    dataset[[j]] <- int_v
+                }
+            }
+        }
+        dataset <- convert_to_numeric(dataset, already_trimmed = TRUE, verbose = ncol(dataset) <= 20L)
+        if (isTRUE(stringsAsFactors)) {
+            is_dt <- data.table::is.data.table(dataset)
+            for (j in seq_along(dataset)) {
+                v <- dataset[[j]]
+                if (is.character(v)) {
+                    fac_v <- as.factor(v)
+                    if (is_dt) {
+                        data.table::set(dataset, j = j, value = fac_v)
+                    } else {
+                        dataset[[j]] <- fac_v
+                    }
+                }
+            }
+        }
+    }
+
+    if (!is.null(cache_key) && !isTRUE(data.table)) {
+        pandora_lru_set(cache_key, dataset)
     }
 
     return(dataset)
@@ -821,7 +1004,7 @@ loadDataFromFileSystem <- function(selectedFilePath, header = T, sep = ',', stri
 #' @description Computes the percentage of non-missing values that parse cleanly as numeric (`num_perc`).
 #' If `num_perc >= threshold` (default 0.85), converts character columns to numeric without destroying
 #' mixed categorical columns.
-convert_to_numeric <- function(data, threshold = 0.85, excludeColumns = character(0)) {
+convert_to_numeric <- function(data, threshold = 0.85, excludeColumns = character(0), already_trimmed = FALSE, verbose = TRUE) {
     # Validate input
     if (!is.data.frame(data)) {
         print(paste0("=====> ERROR: The input 'data' must be a dataframe."))
@@ -832,16 +1015,19 @@ convert_to_numeric <- function(data, threshold = 0.85, excludeColumns = characte
     }
 
     missing_tokens <- unique(c(tolower(PANDORA_NA_STRINGS), "."))
+    col_names <- names(data)
+    is_dt <- data.table::is.data.table(data)
 
     # Loop over columns
-    for (col in names(data)) {
-        if (col %in% excludeColumns) {
+    for (j in seq_along(data)) {
+        col <- col_names[j]
+        if (!is.null(col) && col %in% excludeColumns) {
             next
         }
-        col_vals <- data[[col]]
+        col_vals <- data[[j]]
         # Only attempt conversion on character columns (do not coerce numeric, logical, Date, POSIXt, etc.)
         if (is.character(col_vals)) {
-            trimmed <- trimws(col_vals)
+            trimmed <- if (isTRUE(already_trimmed)) col_vals else trimws(col_vals)
             non_missing_mask <- !is.na(trimmed) & !(tolower(trimmed) %in% missing_tokens)
             non_missing_count <- sum(non_missing_mask)
             if (non_missing_count == 0) {
@@ -852,10 +1038,16 @@ convert_to_numeric <- function(data, threshold = 0.85, excludeColumns = characte
             num_perc <- num_count / non_missing_count
 
             if (is.finite(num_perc) && num_perc >= threshold) {
-                cat("=====> INFO: Converting column '", col, "' to numeric. Non-missing numeric percentage: ", round(num_perc * 100, 2), "%\n", sep = "")
+                if (isTRUE(verbose)) {
+                    cat("=====> INFO: Converting column '", col, "' to numeric. Non-missing numeric percentage: ", round(num_perc * 100, 2), "%\n", sep = "")
+                }
                 out_vec <- rep(NA_real_, length(col_vals))
                 out_vec[non_missing_mask] <- numeric_non_missing
-                data[[col]] <- out_vec
+                if (is_dt) {
+                    data.table::set(data, j = j, value = out_vec)
+                } else {
+                    data[[j]] <- out_vec
+                }
             }
         }
     }
@@ -911,4 +1103,317 @@ safe_access <- function(data, ...) {
     }
   }
   return(TRUE) # Returns TRUE if all elements exist
+}
+
+#' @title pandora_with_cache_lock
+#' @description Serializes concurrent cold cache computation across workers using filelock
+#' @param lock_key character key uniquely identifying the cached artifact/request
+#' @param expr expression evaluated lazily in the caller frame after lock acquisition
+#' @param timeout_ms integer lock wait timeout in milliseconds (default 60000L)
+#' @return value of expr
+pandora_with_cache_lock <- function(lock_key, expr, timeout_ms = 60000L) {
+    key_str <- as.character(lock_key)[1L]
+    if (length(key_str) != 1L || is.na(key_str) || !nzchar(key_str)) {
+        key_str <- "default"
+    }
+    timeout_int <- suppressWarnings(as.integer(timeout_ms)[1L])
+    if (length(timeout_int) != 1L || is.na(timeout_int) || timeout_int < 0L) {
+        timeout_int <- 60000L
+    }
+    if (requireNamespace("filelock", quietly = TRUE)) {
+        base_dir <- if (base::exists("TEMP_DIR", inherits = TRUE)) base::get("TEMP_DIR", inherits = TRUE) else tempdir()
+        locks_dir <- file.path(base_dir, "locks")
+        if (exists("pandora_ensure_private_dir", mode = "function")) {
+            pandora_ensure_private_dir(locks_dir, mode = "2770", fallback_mode = "0770")
+        } else if (!dir.exists(locks_dir)) {
+            dir.create(locks_dir, recursive = TRUE, showWarnings = FALSE, mode = "0770")
+            invisible(try(suppressWarnings(Sys.chmod(locks_dir, mode = "2770", use_umask = FALSE)), silent = TRUE))
+        }
+        h <- substr(tolower(digest::digest(key_str, algo = "sha256", serialize = FALSE)), 1L, 32L)
+        lock_path <- file.path(locks_dir, paste0("cache_", h, ".lock"))
+        lk <- tryCatch(filelock::lock(lock_path, timeout = timeout_int), error = function(e) NULL)
+        if (!is.null(lk)) {
+            invisible(try(suppressWarnings(Sys.chmod(lock_path, mode = "0660", use_umask = FALSE)), silent = TRUE))
+            on.exit(try(filelock::unlock(lk), silent = TRUE), add = TRUE)
+        }
+    }
+    force(expr)
+}
+
+.pandora_svg_env <- new.env(parent = emptyenv())
+
+.pandora_init_svg_caps <- function() {
+    if (isTRUE(.pandora_svg_env$initialized)) {
+        return(invisible(NULL))
+    }
+    has_svglite <- isTRUE(requireNamespace("svglite", quietly = TRUE))
+    resolved_sans <- "Liberation Sans"
+    if (has_svglite && isTRUE(requireNamespace("systemfonts", quietly = TRUE))) {
+        for (cand in c("Arial", "Liberation Sans", "DejaVu Sans")) {
+            fam <- tryCatch({
+                fi <- systemfonts::font_info(family = cand)
+                if (is.data.frame(fi) && nrow(fi) >= 1L && "family" %in% names(fi)) {
+                    as.character(fi$family[1L])
+                } else {
+                    ""
+                }
+            }, error = function(e) "")
+            if (length(fam) == 1L && !is.na(fam) && nzchar(trimws(fam))) {
+                resolved_sans <- trimws(fam)
+                break
+            }
+        }
+    }
+    .pandora_svg_env$has_svglite <- has_svglite
+    .pandora_svg_env$resolved_sans <- resolved_sans
+    .pandora_svg_env$initialized <- TRUE
+    invisible(NULL)
+}
+
+#' @title pandora_open_svg
+#' @description Opens an SVG graphics device preferring svglite for single-page plots with fallback to grDevices::svg
+#' @param filename destination SVG path
+#' @param width width in inches
+#' @param height height in inches
+#' @param pointsize base font point size
+#' @param family requested font family
+#' @param bg background color
+#' @param multipage logical; if TRUE uses grDevices::svg(onefile = TRUE)
+#' @param ... ignored legacy grDevices::svg arguments (e.g., onefile, antialias)
+#' @return invisible(NULL)
+pandora_open_svg <- function(filename, width = 10, height = 8, pointsize = 12, family = "Arial", bg = "white", multipage = FALSE, ...) {
+    .pandora_init_svg_caps()
+    if (isTRUE(.pandora_svg_env$has_svglite) && !isTRUE(multipage)) {
+        opened <- tryCatch({
+            svglite::svglite(
+                filename = filename,
+                width = width,
+                height = height,
+                bg = bg,
+                pointsize = pointsize,
+                standalone = TRUE,
+                system_fonts = list(sans = .pandora_svg_env$resolved_sans),
+                fix_text_size = FALSE
+            )
+            TRUE
+        }, error = function(e) FALSE)
+        if (isTRUE(opened)) {
+            return(invisible(NULL))
+        }
+    }
+    grDevices::svg(
+        filename = filename,
+        width = width,
+        height = height,
+        pointsize = pointsize,
+        onefile = TRUE,
+        family = family,
+        bg = bg
+    )
+    invisible(NULL)
+}
+
+#' @title pandora_fast_pca
+#' @description FactoMineR::PCA-compatible truncated PCA backed by irlba + matrixStats for larger matrices
+#' @param X numeric matrix or data.frame (observations x variables)
+#' @param scale.unit logical; whether to standardize variables using population SD (dividing by n)
+#' @param ncp integer; number of leading principal components to retain
+#' @return object of class c("PCA", "list") matching FactoMineR::PCA fields
+pandora_fast_pca <- function(X, scale.unit = TRUE, ncp = 10L) {
+    orig_call <- match.call()
+    X_df <- as.data.frame(X, check.names = FALSE)
+    n <- nrow(X_df)
+    p <- ncol(X_df)
+    if (is.null(n) || is.null(p) || n < 2L || p < 1L) {
+        return(FactoMineR::PCA(X_df, scale.unit = scale.unit, ncp = ncp, graph = FALSE))
+    }
+    k <- as.integer(max(1L, min(as.integer(ncp), p, n - 1L)))
+    scale_flag <- isTRUE(scale.unit)
+    fallback <- function() {
+        FactoMineR::PCA(X_df, scale.unit = scale_flag, ncp = k, graph = FALSE)
+    }
+
+    if (!requireNamespace("irlba", quietly = TRUE) ||
+        !requireNamespace("matrixStats", quietly = TRUE) ||
+        min(n, p) < max(3L * k, 30L) ||
+        ((as.numeric(n) * as.numeric(p)) < 1500000 && min(n, p) < 400L) ||
+        !all(vapply(X_df, function(col) is.numeric(col) || is.integer(col) || is.logical(col), logical(1L)))) {
+        return(fallback())
+    }
+
+    tryCatch({
+        M <- as.matrix(X_df)
+        storage.mode(M) <- "double"
+        if (any(is.infinite(M))) {
+            stop("non-finite values in PCA input")
+        }
+        row_names <- rownames(X_df)
+        if (is.null(row_names)) row_names <- as.character(seq_len(n))
+        col_names <- colnames(X_df)
+        if (is.null(col_names)) col_names <- paste0("V", seq_len(p))
+        rownames(M) <- row_names
+        colnames(M) <- col_names
+
+        centre <- matrixStats::colMeans2(M, na.rm = TRUE)
+        centre[!is.finite(centre)] <- 0
+        na_idx <- which(is.na(M), arr.ind = TRUE)
+        if (nrow(na_idx) > 0L) {
+            M[na_idx] <- centre[na_idx[, 2L]]
+        }
+        names(centre) <- col_names
+
+        Z <- sweep(M, 2L, centre, "-")
+        pop_sd <- sqrt(matrixStats::colSums2(Z^2) / n)
+        names(pop_sd) <- col_names
+        safe_sd <- ifelse(pop_sd <= 1e-16, 1, pop_sd)
+        names(safe_sd) <- col_names
+
+        if (scale_flag) {
+            Z <- sweep(Z, 2L, safe_sd, "/")
+            ecart_type <- safe_sd
+        } else {
+            ecart_type <- rep(1, p)
+        }
+
+        total_var <- sum(Z^2) / n
+        if (!is.finite(total_var) || total_var <= 0) {
+            stop("degenerate zero-variance matrix")
+        }
+
+        sv <- local({
+            has_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+            if (has_seed) old_seed <- base::get(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+            on.exit({
+                if (has_seed) {
+                    assign(".Random.seed", old_seed, envir = .GlobalEnv)
+                } else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+                    rm(".Random.seed", envir = .GlobalEnv)
+                }
+            }, add = TRUE)
+            set.seed(1337L)
+            irlba::irlba(Z, nv = k, nu = k, tol = 1e-10)
+        })
+
+        for (j in seq_len(k)) {
+            idx_max <- which.max(abs(sv$v[, j]))
+            if (length(idx_max) == 1L && sv$v[idx_max, j] < 0) {
+                sv$v[, j] <- -sv$v[, j]
+                sv$u[, j] <- -sv$u[, j]
+            }
+        }
+
+        vs <- sv$d / sqrt(n)
+        eig_vals <- vs^2
+        safe_eig <- ifelse(eig_vals <= 1e-300, Inf, eig_vals)
+        pct_var <- 100 * eig_vals / total_var
+        cum_var <- cumsum(pct_var)
+        dim_names <- paste0("Dim.", seq_len(k))
+
+        eig <- cbind(
+            "eigenvalue" = eig_vals,
+            "percentage of variance" = pct_var,
+            "cumulative percentage of variance" = cum_var
+        )
+        rownames(eig) <- paste("comp", seq_len(k))
+
+        U_scaled <- sv$u * sqrt(n)
+        ind_coord <- sweep(U_scaled, 2L, vs, "*")
+        ind_dist2 <- matrixStats::rowSums2(Z^2)
+        ind_dist <- sqrt(ind_dist2)
+        safe_dist2 <- ifelse(ind_dist2 <= 1e-300, Inf, ind_dist2)
+        ind_cos2 <- sweep(ind_coord^2, 1L, safe_dist2, "/")
+        ind_contrib <- sweep(ind_coord^2, 2L, n * safe_eig, "/") * 100
+        dimnames(ind_coord) <- list(row_names, dim_names)
+        dimnames(ind_cos2) <- list(row_names, dim_names)
+        dimnames(ind_contrib) <- list(row_names, dim_names)
+        names(ind_dist) <- row_names
+
+        var_coord <- sweep(sv$v, 2L, vs, "*")
+        if (scale_flag) {
+            var_cor <- var_coord
+        } else {
+            var_cor <- sweep(var_coord, 1L, safe_sd, "/")
+            zero_cols <- pop_sd <= 1e-16
+            if (any(zero_cols)) {
+                var_cor[zero_cols, ] <- 0
+            }
+        }
+        var_cos2 <- var_cor^2
+        var_contrib <- sweep(var_coord^2, 2L, safe_eig, "/") * 100
+        dimnames(var_coord) <- list(col_names, dim_names)
+        dimnames(var_cor) <- list(col_names, dim_names)
+        dimnames(var_cos2) <- list(col_names, dim_names)
+        dimnames(var_contrib) <- list(col_names, dim_names)
+
+        res <- list(
+            eig = eig,
+            var = list(coord = var_coord, cor = var_cor, cos2 = var_cos2, contrib = var_contrib),
+            ind = list(coord = ind_coord, cos2 = ind_cos2, contrib = ind_contrib, dist = ind_dist),
+            svd = list(vs = vs, U = U_scaled, V = sv$v, sumvp = total_var),
+            call = list(
+                row.w = rep(1 / n, n),
+                col.w = rep(1, p),
+                scale.unit = scale_flag,
+                ncp = k,
+                centre = centre,
+                ecart.type = ecart_type,
+                X = as.data.frame(M, check.names = FALSE),
+                row.w.init = rep(1, n),
+                call = orig_call
+            )
+        )
+        class(res) <- c("PCA", "list")
+        res
+    }, warning = function(w) fallback(), error = function(e) fallback())
+}
+
+#' @title pandora_kill_own_children
+#' @description Sends SIGTERM then SIGKILL strictly to descendant PIDs of the current R process
+#' @return invisible integer vector of signaled descendant PIDs
+pandora_kill_own_children <- function() {
+    self_pid <- as.integer(Sys.getpid())
+    get_descendants <- function(root_pid) {
+        lines <- tryCatch(
+            suppressWarnings(system2("ps", c("-eo", "pid=,ppid=,stat=,args="), stdout = TRUE, stderr = FALSE)),
+            error = function(e) character(0)
+        )
+        if (length(lines) == 0L) return(integer(0))
+        trimmed <- trimws(lines)
+        trimmed <- trimmed[nzchar(trimmed)]
+        if (length(trimmed) == 0L) return(integer(0))
+        m <- regexec("^([0-9]+)[[:space:]]+([0-9]+)[[:space:]]+([^[:space:]]+)[[:space:]]*(.*)$", trimmed, perl = TRUE)
+        rm_list <- regmatches(trimmed, m)
+        keep <- lengths(rm_list) >= 5L
+        if (!any(keep)) return(integer(0))
+        rm_list <- rm_list[keep]
+        pids <- suppressWarnings(as.integer(vapply(rm_list, `[[`, character(1L), 2L)))
+        ppids <- suppressWarnings(as.integer(vapply(rm_list, `[[`, character(1L), 3L)))
+        stats <- vapply(rm_list, `[[`, character(1L), 4L)
+        cmd_args <- vapply(rm_list, `[[`, character(1L), 5L)
+        is_probe <- grepl("pid=,ppid=,stat=,args=", cmd_args, fixed = TRUE)
+        ok <- !is.na(pids) & !is.na(ppids) & pids > 0L & !startsWith(stats, "Z") & !is_probe
+        pids <- pids[ok]
+        ppids <- ppids[ok]
+        desc <- integer(0)
+        frontier <- as.integer(root_pid)
+        while (length(frontier) > 0L) {
+            kids <- pids[ppids %in% frontier & !(pids %in% desc) & pids != root_pid]
+            if (length(kids) == 0L) break
+            desc <- c(desc, kids)
+            frontier <- kids
+        }
+        desc
+    }
+    desc <- get_descendants(self_pid)
+    if (length(desc) == 0L) {
+        return(invisible(integer(0)))
+    }
+    targets <- rev(desc)
+    invisible(try(tools::pskill(targets, signal = tools::SIGTERM), silent = TRUE))
+    Sys.sleep(0.1)
+    remaining <- rev(get_descendants(self_pid))
+    if (length(remaining) > 0L) {
+        invisible(try(tools::pskill(remaining, signal = tools::SIGKILL), silent = TRUE))
+    }
+    invisible(unique(c(targets, remaining)))
 }

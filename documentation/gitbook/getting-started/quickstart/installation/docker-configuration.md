@@ -1,6 +1,6 @@
 ---
 icon: docker
-description: "Configure CPU, RAM, swap, disk, and Windows WSL2 resources for PANDORA's 6-worker PM2 R pool and SIMON AutoML training jobs."
+description: "Configure CPU, RAM, swap, disk, cgroup auto-sizing tiers, and Windows WSL2 resources for PANDORA's dynamic PM2 R pool and multi-slot SIMON training."
 ---
 
 # Docker configuration
@@ -12,20 +12,26 @@ Unlike a lightweight static web app, the PANDORA container runs a full biomedica
 * **Nginx 1.22.1** serving the compiled frontend and reverse-proxying API traffic.
 * **PHP-FPM 8.2.36** handling authentication, Workspace file operations, Data Intake Doctor streaming, OpenAPI dispatch, and the AI Assistant orchestrator.
 * **MariaDB 10.11.19** storing user metadata, datasets, queues, telemetry snapshots, and trained model metrics.
-* **6-worker PM2 R Plumber pool** — `2` `pandora-analysis` workers (`127.0.0.1:8181–8182`) plus `4` `pandora-plots` workers (`127.0.0.1:8184–8187`). Each R worker ships with `PANDORA_MAX_CORES=6` configured in `ecosystem.config.js` so multi-threaded plotting, UMAP, PVCA/PERMANOVA, permutation tests, and Shapley explanations stay responsive.
-* **Asynchronous `cron` ML runner** (`cron/main.R`) executing queued SIMON AutoML models, repeated cross-validation resamples, RFE iterations, and permuted-label null-control twins in parallel behind a `flock` lock.
+* **Dynamic cgroup-aware PM2 R Plumber pool** — Automatically scaled on startup by `configure_runtime_pool.sh` and `ecosystem.config.js` into three tiers: `pandora-analysis-*` (`127.0.0.1:8181–8182`, overflow `8201+`), `pandora-plots-*` fast interactive workers (`127.0.0.1:8184–8187`, overflow `8221+`), and `pandora-plots-heavy-*` dedicated compute workers (`127.0.0.1:8251+`) so long-running permutation, learning-curve, t-SNE, UMAP, Shapley xAI, and batch variance-audit requests cannot stall fast plots. Every worker pins BLAS/OpenMP/MKL threads to `1` to avoid fork deadlocks.
+* **Multi-slot asynchronous `cron` ML runner** (`cron/main.R --slot=<N>`) executing queued SIMON AutoML models, repeated cross-validation resamples, RFE iterations, and permuted-label null-control twins concurrently behind per-slot `flock` locks (`pandora_cron_slot_<N>.lock`) and fair, lease-backed MariaDB `FOR UPDATE SKIP LOCKED` claims.
 
 Under-allocating RAM causes R workers or `caret` training fits to terminate mid-run (surfaced in the Dashboard telemetry drawer with normalized error codes such as `MEMORY` or `WORKER_INTERRUPTED`). Under-allocating CPU slows down cross-validation and forces multiple R processes to contend for the same cores.
 
-## Recommended Resource Tiers
+## Automatic cgroup Sizing Tiers & Overrides
 
-Always reserve at least **2 CPU cores** and **2–4 GB RAM** for your host operating system (Windows, macOS, or Linux desktop) when choosing a tier.
+On every container launch, `documentation/docker_images/configure_runtime_pool.sh` inspects cgroup v2 (`memory.max`, `cpu.max`) or cgroup v1 (`memory.limit_in_bytes`, `cpu.cfs_quota_us` / `cpu.cfs_period_us`) limits — falling back to host totals when unconstrained — and applies one of three resource tiers automatically. Always reserve at least **2 CPU cores** and **2–4 GB RAM** for your host operating system.
 
-| Tier | Workload profile | CPU cores | RAM | Swap | Virtual disk |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Minimum** | Bundled tutorials (e.g., Berry TB 140 × 257), Data Discovery on `< 1,000` samples, `Fast Sanity Run` ML preset | `4` vCPUs | `8 GB` | `2 GB` | `30 GB` |
-| **Recommended** | Daily omics analysis (1–10k features), repeated `k`-fold CV, parallel permuted-label null controls, SAM, xAI Shapley waterfalls, external cohort validation | `8` vCPUs | `16 GB` | `4 GB` | `60 GB` |
-| **Heavy Multi-Omics / Lab** | Wide transcriptomics/epigenetics matrices (`P > 10,000`), high-event CyTOF/flow cohorts, full non-linear tree/boosting suites, sample-size (`N*`) forecasting, or several simultaneous users | `12–16+` vCPUs | `32–64 GB` | `8 GB` | `120+ GB` |
+| Container RAM tier | Typical allocation / disk | Analysis workers (`×cores`) | Plots fast (`×cores`) | Plots heavy (`×cores`) | Cron slots (`×cores`, mem) | R `dbPool` / LRU / restart | PHP-FPM max (`memory_limit`) | MariaDB InnoDB / `max_connections` |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`<= 10 GiB` (Minimum)** | `4` vCPUs, `8 GB` RAM, `30 GB` disk | `1` (`max(1, cpu/2)`) | `2` (`1`) | `1` (`max(2, cpu/2)`) | `1` (`max(1, cpu/2)`, `4096 MB`) | `3` / `256 MB` / `2G` | `16` (`1G`) | `512M` / `150` |
+| **`11–32 GiB` (Recommended)** | `8` vCPUs, `16 GB` RAM, `60 GB` disk | `2` (`4`) | `4` (`2`) | `2` (`4`) | `2` (`4`, `12288 MB`) | `4` / `384 MB` / `4G` | `24` (`1G`) | `1G` / `250` |
+| **`> 32 GiB` (Heavy / Multi-user)** | `12–16+` vCPUs, `32–64+ GB` RAM, `120+ GB` disk | `4` (`4`) | `8` (`2`) | `4` (`6`) | `2–4` (`clamp(cpu/12, 2, 4)`, `8` cores, `32768 MB`) | `4` / `512 MB` / `8G` | `48` (`2G`) | `4G` / `400` |
+
+Any auto-selected value can be overridden at `docker run` time via environment variables:
+
+* **PM2 workers & threads:** `PANDORA_ANALYSIS_WORKERS`, `PANDORA_PLOTS_FAST_WORKERS`, `PANDORA_PLOTS_HEAVY_WORKERS`, `PANDORA_ANALYSIS_MAX_CORES`, `PANDORA_PLOTS_FAST_MAX_CORES`, `PANDORA_PLOTS_HEAVY_MAX_CORES`, `PANDORA_R_DB_POOL_MAX`, `PANDORA_R_LRU_MAX_MB`, `PANDORA_R_MAX_MEMORY_RESTART`, and `PANDORA_PM2_WATCH` (defaults to `false`).
+* **SIMON training slots:** `PANDORA_CRON_SLOTS`, `PANDORA_CRON_MAX_CORES`, and `PANDORA_CRON_MAX_MEM_MB`.
+* **PHP-FPM & MariaDB:** `PHP_FPM_MAX_CHILDREN`, `PHP_MEMORY_LIMIT`, `MARIADB_INNODB_BUFFER_POOL_SIZE`, and `MARIADB_MAX_CONNECTIONS` (automatically raised if lower than `PHP_FPM_MAX_CHILDREN + total_r_workers * PANDORA_R_DB_POOL_MAX + PANDORA_CRON_SLOTS * 4 + 32`).
 
 ## Configuring Your Docker Backend
 
@@ -121,7 +127,7 @@ docker stats --no-stream genular_latest
 # 2. Supervised process states (mariadb, php-fpm, nginx, pm2, cron should be RUNNING)
 docker exec genular_latest supervisorctl -c /etc/supervisor/conf.d/supervisord.conf status
 
-# 3. 6-worker PM2 R Plumber pool (2 analysis + 4 plots workers online)
+# 3. Auto-sized PM2 R Plumber pool (analysis, fast plots, and heavy plots workers online)
 docker exec genular_latest pm2 status
 
 # 4. Volume disk breakdown inside the container
@@ -132,7 +138,7 @@ docker exec genular_latest tail -n 30 /var/log/prepare_storage_log
 docker exec genular_latest tail -n 30 /var/log/pandora-cron.log
 ```
 
-In the web UI, Global Administrators can also confirm the **`R Pool: 6/6`** health indicator at the top of the [Administration Center](../../../administration/README.md), and every authenticated user can monitor live host saturation using the **Server Load** gauge at the bottom of the left sidebar.
+In the web UI, Global Administrators can also confirm the live **`R Pool: <online>/<total>`** health indicator (for example, `8/8` on the `11–32 GiB` tier or `16/16` on `> 32 GiB` hosts) at the top of the [Administration Center](../../../administration/README.md), and every authenticated user can monitor live host saturation using the **Server Load** gauge at the bottom of the left sidebar.
 
 {% hint style="tip" %}
 Seeing sustained memory spikes during a single heavy algorithm run? On Step 2 of Stage 2 SIMON setup, lower the **Per-model time limit** (default tunable `1–1000` min), switch from a heavy tree suite to a regularized [Regime Advisor preset](../../../data-analysis/predictive/simon/regime-advisor-and-presets.md), or reduce the number of CV repeats under **Cross-Validation Strategy**.

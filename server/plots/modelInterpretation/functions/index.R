@@ -109,7 +109,7 @@ pandora_interp_save_svg <- function(plot_obj, st, tmp_hash, width_mult = 1.0, he
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = cache_dir, fileext = ".svg")
     w_in <- max(5, min(36, st$plotSize * st$aspectRatio * width_mult))
     h_in <- max(4.5, min(36, st$plotSize * height_mult))
-    grDevices::svg(tmp_path, width = w_in, height = h_in, pointsize = 12, onefile = TRUE, family = "sans", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = w_in, height = h_in, pointsize = 12, family = "sans", bg = "white") else grDevices::svg(tmp_path, width = w_in, height = h_in, pointsize = 12, onefile = TRUE, family = "sans", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     suppressWarnings(print(plot_obj))
     grDevices::dev.off()

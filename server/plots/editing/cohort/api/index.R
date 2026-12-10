@@ -527,128 +527,174 @@ pandora$handle$plots$editing$cohort$inspect <- expression(
         volcano_points_list <- list()
         if (!is_underpowered) {
             missing_tokens <- c("na", "nan", "null", "n/a", ".")
-            num_col_idx <- integer(0)
-            num_col_vals <- list()
-            num_col_vars <- numeric(0)
             ab_rows <- c(idx_a, idx_b)
+            is_num_flags <- vapply(dataset, is.numeric, logical(1L))
+            is_chr_flags <- vapply(dataset, is.character, logical(1L))
+            num_positions <- which(is_num_flags)
+            chr_positions <- which(is_chr_flags)
+            cand_idx <- integer(length(num_positions) + length(chr_positions))
+            cand_cols <- vector("list", length(cand_idx))
+            n_raw <- 0L
 
-            for (j in seq_len(n_cols)) {
+            for (j in num_positions) {
+                n_raw <- n_raw + 1L
+                cand_idx[n_raw] <- j
                 col_v <- dataset[[j]]
-                vals <- NULL
-                if (is.numeric(col_v)) {
-                    vals <- as.numeric(col_v)
-                } else if (is.character(col_v)) {
-                    tr <- trimws(col_v)
-                    non_empty <- tr[!is.na(tr) & nzchar(tr)]
-                    if (length(non_empty) >= 4L && any(tolower(non_empty) %in% missing_tokens)) {
-                        non_miss <- non_empty[!(tolower(non_empty) %in% missing_tokens)]
-                        if (length(non_miss) >= 4L && !any(grepl("^0[0-9]+$", non_miss))) {
-                            parsed <- suppressWarnings(as.numeric(non_miss))
-                            if (all(is.finite(parsed))) {
-                                full_p <- suppressWarnings(as.numeric(tr))
-                                full_p[!is.finite(full_p)] <- NA_real_
-                                vals <- full_p
-                            }
+                cand_cols[[n_raw]] <- if (is.double(col_v)) col_v else as.numeric(col_v)
+            }
+            for (j in chr_positions) {
+                tr <- trimws(dataset[[j]])
+                non_empty <- tr[!is.na(tr) & nzchar(tr)]
+                if (length(non_empty) >= 4L && any(tolower(non_empty) %in% missing_tokens)) {
+                    non_miss <- non_empty[!(tolower(non_empty) %in% missing_tokens)]
+                    if (length(non_miss) >= 4L && !any(grepl("^0[0-9]+$", non_miss))) {
+                        parsed <- suppressWarnings(as.numeric(non_miss))
+                        if (all(is.finite(parsed))) {
+                            full_p <- suppressWarnings(as.numeric(tr))
+                            full_p[!is.finite(full_p)] <- NA_real_
+                            n_raw <- n_raw + 1L
+                            cand_idx[n_raw] <- j
+                            cand_cols[[n_raw]] <- full_p
                         }
                     }
                 }
-                if (is.null(vals)) next
-                v_ab <- vals[ab_rows]
-                v_ab_fin <- v_ab[is.finite(v_ab)]
-                if (length(v_ab_fin) < 4L || min(v_ab_fin) == max(v_ab_fin)) next
-                v_base <- vals[base_rows]
-                v_base_fin <- v_base[is.finite(v_base)]
-                ov_var <- if (length(v_base_fin) >= 2L) stats::var(v_base_fin) else stats::var(v_ab_fin)
-                if (!is.finite(ov_var) || ov_var <= 0) next
-                k_pos <- length(num_col_idx) + 1L
-                num_col_idx[k_pos] <- j
-                num_col_vars[k_pos] <- ov_var
-                num_col_vals[[k_pos]] <- vals
             }
 
-            if (length(num_col_idx) > 1500L) {
-                top_var_ord <- order(num_col_vars, decreasing = TRUE)[seq_len(1500L)]
-                num_col_idx <- num_col_idx[top_var_ord]
-                num_col_vals <- num_col_vals[top_var_ord]
-            }
+            num_col_idx <- integer(0)
+            mat_cand <- NULL
+            if (n_raw > 0L) {
+                cand_idx <- cand_idx[seq_len(n_raw)]
+                cand_cols <- cand_cols[seq_len(n_raw)]
+                if (n_raw > length(num_positions)) {
+                    ord_j <- order(cand_idx)
+                    cand_idx <- cand_idx[ord_j]
+                    cand_cols <- cand_cols[ord_j]
+                }
+                mat_all <- do.call(cbind, cand_cols)
+                if (!is.matrix(mat_all)) mat_all <- matrix(mat_all, ncol = n_raw)
+                if (!is.double(mat_all)) storage.mode(mat_all) <- "double"
+                mat_all[!is.finite(mat_all)] <- NA_real_
 
-            n_cand <- length(num_col_idx)
-            res_col <- integer(n_cand)
-            res_d <- numeric(n_cand)
-            res_ma <- numeric(n_cand)
-            res_mb <- numeric(n_cand)
-            res_mean_diff <- numeric(n_cand)
-            res_log2fc <- rep(NA_real_, n_cand)
-            res_meda <- numeric(n_cand)
-            res_medb <- numeric(n_cand)
-            res_meddiff <- numeric(n_cand)
-            res_p <- numeric(n_cand)
-            res_t_stat <- numeric(n_cand)
-            res_t_p <- numeric(n_cand)
-            res_na <- integer(n_cand)
-            res_nb <- integer(n_cand)
-
-            for (k in seq_len(n_cand)) {
-                vals <- num_col_vals[[k]]
-                va <- vals[idx_a]
-                va <- va[is.finite(va)]
-                vb <- vals[idx_b]
-                vb <- vb[is.finite(vb)]
-                na_len <- length(va)
-                nb_len <- length(vb)
-                if (na_len < 2L || nb_len < 2L) next
-                if (min(va, vb) == max(va, vb)) next
-
-                ma <- mean(va)
-                mb <- mean(vb)
-                mean_diff <- ma - mb
-                log2_fc <- if (is.finite(ma) && is.finite(mb) && ma > 0 && mb > 0) log2(ma / mb) else NA_real_
-                meda <- stats::median(va)
-                medb <- stats::median(vb)
-                var_a <- stats::var(va)
-                var_b <- stats::var(vb)
-                sd_a <- sqrt(var_a)
-                sd_b <- sqrt(var_b)
-                pooled_sd <- sqrt(((na_len - 1) * var_a + (nb_len - 1) * var_b) / (na_len + nb_len - 2))
-                cd <- if (is.finite(pooled_sd) && pooled_sd > 1e-12) mean_diff / pooled_sd else 0
-                pv <- tryCatch(
-                    suppressWarnings(as.numeric(stats::wilcox.test(va, vb, exact = FALSE)$p.value)[1L]),
-                    error = function(e) NA_real_
-                )
-                if (length(pv) != 1L || !is.finite(pv)) pv <- NA_real_
-
-                if ((!is.finite(sd_a) || sd_a == 0) && (!is.finite(sd_b) || sd_b == 0)) {
-                    t_stat <- 0
-                    t_pv <- 1
-                } else {
-                    tt <- tryCatch(
-                        suppressWarnings(stats::t.test(va, vb, var.equal = FALSE)),
-                        error = function(e) NULL
-                    )
-                    if (!is.null(tt) && length(tt$statistic) == 1L && is.finite(tt$statistic) && length(tt$p.value) == 1L && is.finite(tt$p.value)) {
-                        t_stat <- as.numeric(tt$statistic)[1L]
-                        t_pv <- as.numeric(tt$p.value)[1L]
-                    } else {
-                        t_stat <- 0
-                        t_pv <- 1
+                mat_ab_pre <- mat_all[ab_rows, , drop = FALSE]
+                n_ab_fin <- matrixStats::colSums2(!is.na(mat_ab_pre))
+                rng_ab <- suppressWarnings(matrixStats::colRanges(mat_ab_pre, na.rm = TRUE))
+                ok_ab <- (n_ab_fin >= 4L) & is.finite(rng_ab[, 1L]) & is.finite(rng_ab[, 2L]) & (rng_ab[, 1L] != rng_ab[, 2L])
+                if (any(ok_ab)) {
+                    keep_ab <- which(ok_ab)
+                    mat_base <- mat_all[base_rows, keep_ab, drop = FALSE]
+                    n_base_fin <- matrixStats::colSums2(!is.na(mat_base))
+                    ov_var <- matrixStats::colVars(mat_base, na.rm = TRUE)
+                    need_ab_var <- which(n_base_fin < 2L)
+                    if (length(need_ab_var) > 0L) {
+                        ov_var[need_ab_var] <- matrixStats::colVars(mat_ab_pre, cols = keep_ab[need_ab_var], na.rm = TRUE)
+                    }
+                    ok_var <- which(is.finite(ov_var) & (ov_var > 0))
+                    if (length(ok_var) > 0L) {
+                        sel_cols <- keep_ab[ok_var]
+                        ov_var <- ov_var[ok_var]
+                        if (length(sel_cols) > 1500L) {
+                            top_var_ord <- order(ov_var, decreasing = TRUE)[seq_len(1500L)]
+                            sel_cols <- sel_cols[top_var_ord]
+                        }
+                        num_col_idx <- cand_idx[sel_cols]
+                        mat_cand <- mat_all[, sel_cols, drop = FALSE]
                     }
                 }
+            }
 
-                n_tested <- n_tested + 1L
-                res_col[n_tested] <- num_col_idx[k]
-                res_d[n_tested] <- cd
-                res_ma[n_tested] <- ma
-                res_mb[n_tested] <- mb
-                res_mean_diff[n_tested] <- mean_diff
-                res_log2fc[n_tested] <- log2_fc
-                res_meda[n_tested] <- meda
-                res_medb[n_tested] <- medb
-                res_meddiff[n_tested] <- meda - medb
-                res_p[n_tested] <- pv
-                res_t_stat[n_tested] <- t_stat
-                res_t_p[n_tested] <- t_pv
-                res_na[n_tested] <- as.integer(na_len)
-                res_nb[n_tested] <- as.integer(nb_len)
+            res_col <- integer(0)
+            res_d <- numeric(0)
+            res_ma <- numeric(0)
+            res_mb <- numeric(0)
+            res_mean_diff <- numeric(0)
+            res_log2fc <- numeric(0)
+            res_meda <- numeric(0)
+            res_medb <- numeric(0)
+            res_meddiff <- numeric(0)
+            res_p <- numeric(0)
+            res_t_stat <- numeric(0)
+            res_t_p <- numeric(0)
+            res_na <- integer(0)
+            res_nb <- integer(0)
+
+            if (length(num_col_idx) > 0L && !is.null(mat_cand)) {
+                M_a <- mat_cand[idx_a, , drop = FALSE]
+                M_b <- mat_cand[idx_b, , drop = FALSE]
+                na_v <- matrixStats::colSums2(!is.na(M_a))
+                nb_v <- matrixStats::colSums2(!is.na(M_b))
+                M_ab <- rbind(M_a, M_b)
+                rng_2 <- suppressWarnings(matrixStats::colRanges(M_ab, na.rm = TRUE))
+                keep_t <- which((na_v >= 2L) & (nb_v >= 2L) & is.finite(rng_2[, 1L]) & is.finite(rng_2[, 2L]) & (rng_2[, 1L] != rng_2[, 2L]))
+                n_tested <- length(keep_t)
+                if (n_tested > 0L) {
+                    M_a <- M_a[, keep_t, drop = FALSE]
+                    M_b <- M_b[, keep_t, drop = FALSE]
+                    M_ab <- M_ab[, keep_t, drop = FALSE]
+                    na_d <- as.numeric(na_v[keep_t])
+                    nb_d <- as.numeric(nb_v[keep_t])
+
+                    ma <- matrixStats::colMeans2(M_a, na.rm = TRUE)
+                    mb <- matrixStats::colMeans2(M_b, na.rm = TRUE)
+                    mean_diff <- ma - mb
+                    log2_fc <- ifelse(is.finite(ma) & is.finite(mb) & (ma > 0) & (mb > 0), log2(ma / mb), NA_real_)
+                    meda <- matrixStats::colMedians(M_a, na.rm = TRUE)
+                    medb <- matrixStats::colMedians(M_b, na.rm = TRUE)
+                    var_a <- matrixStats::colVars(M_a, na.rm = TRUE)
+                    var_b <- matrixStats::colVars(M_b, na.rm = TRUE)
+                    pooled_sd <- sqrt(((na_d - 1) * var_a + (nb_d - 1) * var_b) / (na_d + nb_d - 2))
+                    cd <- ifelse(is.finite(pooled_sd) & (pooled_sd > 1e-12), mean_diff / pooled_sd, 0)
+
+                    # Exact vectorized Wilcoxon rank-sum (tie- and 0.5 continuity-corrected)
+                    R_mat <- matrixStats::colRanks(M_ab, ties.method = "average", na.last = "keep", preserveShape = TRUE)
+                    N_d <- na_d + nb_d
+                    W_stat <- matrixStats::colSums2(R_mat[seq_len(nrow(M_a)), , drop = FALSE], na.rm = TRUE) - na_d * (na_d + 1) / 2
+                    z_raw <- W_stat - na_d * nb_d / 2
+                    var_w <- matrixStats::colVars(R_mat, na.rm = TRUE) * na_d * nb_d / N_d
+                    res_p <- rep(NA_real_, n_tested)
+                    ok_w <- is.finite(var_w) & (var_w >= 1e-9)
+                    if (any(ok_w)) {
+                        zr <- z_raw[ok_w]
+                        corr <- sign(zr) * 0.5
+                        z_val <- (zr - corr) / sqrt(var_w[ok_w])
+                        res_p[ok_w] <- ifelse(zr == 0, 1.0, pmin(1.0, 2 * stats::pnorm(-abs(z_val))))
+                    }
+                    deg_w <- which(is.finite(var_w) & (var_w > 0) & (var_w < 1e-9))
+                    for (di in deg_w) {
+                        va_c <- M_a[!is.na(M_a[, di]), di]
+                        vb_c <- M_b[!is.na(M_b[, di]), di]
+                        pv_d <- tryCatch(
+                            suppressWarnings(as.numeric(stats::wilcox.test(va_c, vb_c, exact = FALSE)$p.value)[1L]),
+                            error = function(e) NA_real_
+                        )
+                        res_p[di] <- if (length(pv_d) == 1L && is.finite(pv_d)) pv_d else NA_real_
+                    }
+
+                    # Exact vectorized Welch two-sample t-test (matching stats::t.test guards)
+                    se_a <- var_a / na_d
+                    se_b <- var_b / nb_d
+                    se2 <- se_a + se_b
+                    se_w <- sqrt(se2)
+                    const_t <- !is.finite(se2) | (se2 <= 0) | (se_w < 10 * .Machine$double.eps * pmax(abs(ma), abs(mb)))
+                    denom_df <- (se_a^2) / (na_d - 1) + (se_b^2) / (nb_d - 1)
+                    df_w <- ifelse(const_t | !is.finite(denom_df) | (denom_df <= 0), NA_real_, (se2^2) / denom_df)
+                    t_raw <- ifelse(const_t, 0, mean_diff / se_w)
+                    tp_raw <- ifelse(const_t, 1, 2 * stats::pt(-abs(t_raw), df = df_w))
+                    bad_t <- !is.finite(t_raw) | !is.finite(tp_raw)
+
+                    res_col <- num_col_idx[keep_t]
+                    res_d <- cd
+                    res_ma <- ma
+                    res_mb <- mb
+                    res_mean_diff <- mean_diff
+                    res_log2fc <- log2_fc
+                    res_meda <- meda
+                    res_medb <- medb
+                    res_meddiff <- meda - medb
+                    res_t_stat <- ifelse(bad_t, 0, t_raw)
+                    res_t_p <- ifelse(bad_t, 1, tp_raw)
+                    res_na <- as.integer(na_d)
+                    res_nb <- as.integer(nb_d)
+                }
             }
 
             if (n_tested > 0L) {

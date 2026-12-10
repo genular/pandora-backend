@@ -33,16 +33,189 @@ if (!is.null(working_dir)){
     setwd(working_dir)
 }
 
+## Resolve multi-slot cron worker identity before sourcing header.R
+parse_cron_slot <- function(cli_args = commandArgs(trailingOnly = TRUE)) {
+    slot_val <- NA_integer_
+    for (arg_i in cli_args) {
+        if (grepl("^--slot=[0-9]+$", arg_i)) {
+            slot_val <- suppressWarnings(as.integer(sub("^--slot=", "", arg_i)))
+            break
+        }
+    }
+    if (is.na(slot_val) || slot_val < 1L) {
+        slot_val <- suppressWarnings(as.integer(Sys.getenv("PANDORA_CRON_SLOT", "1")))
+    }
+    if (is.na(slot_val) || slot_val < 1L) {
+        slot_val <- 1L
+    }
+    slot_val
+}
+CRON_SLOT <- parse_cron_slot()
+Sys.setenv(PANDORA_CRON_SLOT = as.character(CRON_SLOT))
+CRON_MASTER_PID <- as.integer(Sys.getpid())
+WORKER_ID <- sprintf("%s:slot%d:pid%d", as.character(Sys.info()[["nodename"]]), CRON_SLOT, CRON_MASTER_PID)
+
+# Set global CRON execution time limit in seconds, this is not model train time out limit
+# 604800 <- 7 days
+globalTimeLimit <- 604800
+
 source("server/includes/header.R")
 source("cron/functions/database.R")
 source("cron/functions/helpers.R")
 source("cron/functions/batchAdjust.R")
 
-close_cron_pool_and_quit <- function(status = 0L) {
-    if (exists("databasePool", inherits = TRUE)) {
-        try(pool::poolClose(base::get("databasePool", inherits = TRUE)), silent = TRUE)
+## Ensure UPTIME_PID is strictly slot-scoped regardless of header.R version
+slot_pid_suffix <- paste0("_slot_", CRON_SLOT, ".pid")
+if (!exists("UPTIME_PID", inherits = TRUE) || !base::endsWith(as.character(UPTIME_PID), slot_pid_suffix)) {
+    UPTIME_PID <- file.path(TEMP_DIR, paste0("uptime_", SERVER_NAME, slot_pid_suffix))
+}
+
+claimed_queue_id <- NULL
+owns_pid_file <- FALSE
+cron_cleanup_done <- FALSE
+
+slot_prefix <- function(qid = NULL) {
+    q_eff <- qid
+    if (is.null(q_eff) && !is.null(claimed_queue_id)) {
+        q_eff <- claimed_queue_id
+    } else if (is.null(q_eff) && exists("serverData", inherits = TRUE)) {
+        sd <- base::get("serverData", inherits = TRUE)
+        if (is.list(sd) && !is.null(sd$queueID)) {
+            q_eff <- sd$queueID
+        }
     }
+    q_lbl <- if (!is.null(q_eff) && length(q_eff) >= 1L && !is.na(q_eff[1L]) && nzchar(as.character(q_eff[1L]))) {
+        as.character(q_eff[1L])
+    } else {
+        "-"
+    }
+    sprintf("[slot%d:q%s] ", CRON_SLOT, q_lbl)
+}
+
+cron_pid_is_alive <- function(pid) {
+    p_i <- suppressWarnings(as.integer(pid)[1L])
+    if (is.na(p_i) || p_i <= 0L) return(FALSE)
+    if (dir.exists("/proc")) {
+        proc_dir <- paste0("/proc/", p_i)
+        if (!dir.exists(proc_dir)) return(FALSE)
+        stat_file <- file.path(proc_dir, "stat")
+        if (file.exists(stat_file)) {
+            st_line <- tryCatch(readLines(stat_file, n = 1L, warn = FALSE), error = function(e) "")
+            if (length(st_line) == 1L && nzchar(st_line)) {
+                after_comm <- sub("^.*\\)\\s*", "", st_line)
+                if (identical(substr(after_comm, 1L, 1L), "Z")) return(FALSE)
+            }
+        }
+        return(TRUE)
+    }
+    rc <- tryCatch(
+        suppressWarnings(system2("kill", c("-0", as.character(p_i)), stdout = FALSE, stderr = FALSE)),
+        error = function(e) 1L
+    )
+    identical(as.integer(rc), 0L)
+}
+
+cron_kill_own_children <- function() {
+    if (exists("pandora_kill_own_children", mode = "function")) {
+        return(invisible(pandora_kill_own_children()))
+    }
+    root_pid <- as.integer(Sys.getpid())
+    ps_lines <- tryCatch(
+        suppressWarnings(system2("ps", c("-eo", "pid=,ppid="), stdout = TRUE, stderr = FALSE)),
+        error = function(e) character(0)
+    )
+    if (length(ps_lines) == 0L) return(invisible(integer(0)))
+    pids <- integer(0)
+    ppids <- integer(0)
+    for (ln in ps_lines) {
+        tr <- trimws(ln)
+        if (!nzchar(tr)) next
+        parts <- strsplit(tr, "\\s+", perl = TRUE)[[1L]]
+        if (length(parts) >= 2L) {
+            p_i <- suppressWarnings(as.integer(parts[1L]))
+            pp_i <- suppressWarnings(as.integer(parts[2L]))
+            if (!is.na(p_i) && !is.na(pp_i) && p_i > 0L) {
+                pids <- c(pids, p_i)
+                ppids <- c(ppids, pp_i)
+            }
+        }
+    }
+    if (length(pids) == 0L) return(invisible(integer(0)))
+    descendants <- integer(0)
+    frontier <- root_pid
+    while (length(frontier) > 0L) {
+        kids <- setdiff(pids[ppids %in% frontier], c(root_pid, descendants))
+        if (length(kids) == 0L) break
+        descendants <- c(descendants, kids)
+        frontier <- kids
+    }
+    if (length(descendants) > 0L) {
+        targets <- rev(descendants)
+        cat(paste0(slot_prefix(), "===> INFO: Found ", length(targets), " orphaned descendant process(es) at end of analysis: ", paste(targets, collapse = ", "), "\r\n"))
+        for (kp in targets) {
+            try(tools::pskill(kp, signal = 15L), silent = TRUE)
+        }
+        Sys.sleep(0.2)
+        for (kp in targets) {
+            if (cron_pid_is_alive(kp)) {
+                try(tools::pskill(kp, signal = 9L), silent = TRUE)
+            }
+        }
+    }
+    invisible(descendants)
+}
+
+cron_release_and_cleanup <- function(close_pool = FALSE) {
+    # Guard so forked doMC worker children never release the parent lease or delete its PID file
+    if (!identical(as.integer(Sys.getpid()), CRON_MASTER_PID)) {
+        return(invisible(NULL))
+    }
+    if (!is.null(claimed_queue_id)) {
+        qid_rel <- claimed_queue_id
+        claimed_queue_id <<- NULL
+        try(db.apps.releaseQueueLease(qid_rel, WORKER_ID), silent = TRUE)
+    }
+    if (isTRUE(owns_pid_file) && exists("UPTIME_PID", inherits = TRUE) && file.exists(UPTIME_PID)) {
+        owns_pid_file <<- FALSE
+        try(invisible(file.remove(UPTIME_PID)), silent = TRUE)
+    }
+    if (isTRUE(close_pool) && !isTRUE(cron_cleanup_done)) {
+        cron_cleanup_done <<- TRUE
+        if (exists("databasePool", inherits = TRUE)) {
+            pool_obj <- base::get("databasePool", inherits = TRUE)
+            if (isTRUE(tryCatch(pool::dbIsValid(pool_obj), error = function(e) FALSE))) {
+                try(pool::poolClose(pool_obj), silent = TRUE)
+            }
+        }
+    }
+    invisible(NULL)
+}
+
+.cron_exit_sentinel <- new.env(parent = emptyenv())
+invisible(reg.finalizer(.cron_exit_sentinel, function(e) {
+    cron_release_and_cleanup(close_pool = TRUE)
+}, onexit = TRUE))
+
+options(error = function() {
+    if (identical(as.integer(Sys.getpid()), CRON_MASTER_PID)) {
+        cron_release_and_cleanup(close_pool = TRUE)
+        quit(save = "no", status = 1L)
+    }
+})
+
+close_cron_pool_and_quit <- function(status = 0L) {
+    cron_release_and_cleanup(close_pool = TRUE)
     quit(save = "no", status = status)
+}
+
+ensure_queue_lease_or_exit <- function(ttl = 900L) {
+    if (isTRUE(isStandAlone) && !is.null(claimed_queue_id)) {
+        if (!isTRUE(db.apps.renewQueueLease(claimed_queue_id, WORKER_ID, lease_sec = ttl))) {
+            cat(paste0(slot_prefix(), "Lease lost or queue paused/canceled; stopping slot cleanly\r\n"))
+            close_cron_pool_and_quit(0L)
+        }
+    }
+    invisible(TRUE)
 }
 
 script.dir <- dirname(thisFileLocation())
@@ -52,7 +225,8 @@ sourceFile <- paste0(script.dir, "/PANDORA_DATA")
 isStandAlone <- !file.exists(sourceFile)
 
 if (isStandAlone == FALSE) {
-    ## Check if some other R CRON process is already running and KILL it
+    ## Legacy single-tenant cloud-init mode (dedicated VM configured via PANDORA_DATA);
+    ## kept strictly behind !isStandAlone so standalone multi-slot cron workers never kill siblings.
     process_list <- is_process_running("cron_analysis")
     kill_process_pids(process_list)
 
@@ -61,15 +235,42 @@ if (isStandAlone == FALSE) {
     serverData <- RCurl::base64Decode(serverData)
     serverData <- jsonlite::fromJSON(serverData)
 } else {
-    ## Get queues that need processing (silent early exit on idle 60s tick)
-    serverData <- getProcessingEntries()
+    ## Secondary slot-scoped PID guard (flock on pandora_cron_slot_<N>.lock is primary exclusion);
+    ## checked BEFORE claiming from MariaDB so a duplicate tick never grabs a queue lease.
+    if (file.exists(UPTIME_PID)) {
+        pid_info <- file.info(UPTIME_PID)
+        pid_time_diff <- round(as.numeric(difftime(Sys.time(), pid_info$mtime, units = "secs")), digits = 0)
+        stored_line <- tryCatch(trimws(readLines(UPTIME_PID, n = 1L, warn = FALSE)[1L]), error = function(e) NA_character_)
+        stored_pid <- if (!is.na(stored_line) && grepl("^[0-9]+$", stored_line)) suppressWarnings(as.integer(stored_line)) else NA_integer_
+        if (!is.na(stored_pid) && stored_pid != CRON_MASTER_PID && cron_pid_is_alive(stored_pid)) {
+            if (is.finite(pid_time_diff) && pid_time_diff > globalTimeLimit) {
+                cat(paste0(slot_prefix(), "===> INFO: Deleting slot PID file (pid=", stored_pid, ") exceeded global time limit of ", globalTimeLimit, " sec\r\n"))
+                invisible(file.remove(UPTIME_PID))
+            } else {
+                cat(paste0(slot_prefix(), "===> INFO: Quitting, slot ", CRON_SLOT, " is already active under PID ", stored_pid, "\r\n"))
+                close_cron_pool_and_quit(0L)
+            }
+        } else {
+            cat(paste0(slot_prefix(), "===> INFO: Deleting stale slot PID file (age=", pid_time_diff, "s, pid=", ifelse(is.na(stored_pid), "none", stored_pid), ")\r\n"))
+            invisible(file.remove(UPTIME_PID))
+        }
+    }
+
+    ## Atomically claim next eligible queue with per-user fairness (silent early exit on idle tick)
+    serverData <- db.apps.claimNextQueue(WORKER_ID, initial_lease_sec = 900L)
+    if (length(serverData) >= 1) {
+        claimed_queue_id <- suppressWarnings(as.integer(serverData$queueID)[1L])
+    }
 }
 
 if (length(serverData) < 1) {
     close_cron_pool_and_quit(0L)
 }
 
-cat(paste0("======> SIMON CRON: Processing queueID: ", serverData$queueID, " <======\r\n"))
+writeLines(as.character(CRON_MASTER_PID), con = UPTIME_PID)
+owns_pid_file <- TRUE
+
+cat(paste0(slot_prefix(), "======> SIMON CRON: Processing queueID: ", serverData$queueID, " (worker=", WORKER_ID, ") <======\r\n"))
 pandora_ensure_telemetry_schema(databasePool)
 
 # for parallel CPU processing (loaded only when an active queue exists)
@@ -95,9 +296,6 @@ options(stringsAsFactors=FALSE)
 ##  Java - maximum size of memory allocation pool
 options(java.parameters=paste0("-Xmx",maximum_memory,"M"))
 
-# Set global CRON execution time limit in seconds, this is not model train time out limit
-# 604800 <- 7 days
-globalTimeLimit <- 604800
 ghost_process <- FALSE
 
 
@@ -118,43 +316,28 @@ if (!is.na(max_cores_env) && max_cores_env >= 1) {
     CORES <- min(CORES, as.integer(max_cores_env))
 }
 
-cat(paste0("===> INFO: Starting PANDORA analysis with ",CORES," CPU cores and ",maximum_memory," MB allocated \r\n"))
+cat(paste0(slot_prefix(), "===> INFO: Starting PANDORA analysis with ", CORES, " CPU cores and ", maximum_memory, " MB allocated (worker=", WORKER_ID, ")\r\n"))
 
 queue_start_time <- Sys.time()
+
+# Pin BLAS/OpenMP/data.table threads before forking doMC workers to avoid post-fork contention/deadlocks
+if (!is.na(CORES) && CORES > 1L) {
+    Sys.setenv(
+        OPENBLAS_NUM_THREADS = "1",
+        OMP_NUM_THREADS = "1",
+        MKL_NUM_THREADS = "1",
+        BLIS_NUM_THREADS = "1",
+        VECLIB_MAXIMUM_THREADS = "1"
+    )
+    if (requireNamespace("data.table", quietly = TRUE)) {
+        try(data.table::setDTthreads(1L), silent = TRUE)
+    }
+}
 
 # set up the parallel CPU processing
 registerDoMC(CORES)
 
-## Important: when processing is done delete PID file otherwise cron.R will not run next time
-if(!file.exists(UPTIME_PID)){
-    file.create(UPTIME_PID)
-}else{
-    pid_info <- file.info(UPTIME_PID)
-    pid_time_diff <- round(difftime(Sys.time(), pid_info$mtime, units="secs"), digits = 0)
-
-    cat(paste0("===> WARN: Found PID file Age: ", pid_time_diff," sec. Checking running cron_analysis process.\r\n"))
-
-    ## Maybe time limit did not exceeded by some else killed our cron process and its not running anymore!?
-    process_list <- is_process_running("cron_analysis")
-    ## There are no process running delete PID file so cron can continue on next call
-    if(length(process_list) == 0){
-        cat(paste0("===> INFO: Deleting stale PID file, no CRON process is detected as running \r\n"))
-        invisible(file.remove(UPTIME_PID))
-        file.create(UPTIME_PID)
-    }else{
-        if(pid_time_diff > globalTimeLimit){
-            cat(paste0("===> INFO: Deleting PID file since exceeded global time limit defined of ", globalTimeLimit ," sec \r\n"))
-            if(file.exists(UPTIME_PID)){
-                invisible(file.remove(UPTIME_PID))
-            }
-            file.create(UPTIME_PID)
-        }else{
-            # Another live cron_analysis process is running; quit safely without deleting its PID or killing it
-            cat(paste0("===> INFO: Quitting, found ", length(process_list), " running cron_analysis process(es) \r\n"))
-            close_cron_pool_and_quit(0L)
-        }
-    }
-}
+## Slot-scoped PID gate and UPTIME_PID write already executed around queue acquisition above.
 
 queue_uid <- suppressWarnings(as.integer(serverData$uid)[1L])
 if (is.na(queue_uid) || queue_uid <= 0L) {
@@ -190,8 +373,15 @@ pandora_log_user(
 
 ## Dataset queue status: 3 Marked for processing 
 queue_status <- 3
-## At this stage status og the queue should be changed to 3 - Marked for processing
-updateDatabaseField("dataset_queue", "status", queue_status, "id", serverData$queueID)
+## At this stage status of the queue should be changed to 3 - Marked for processing
+if (isTRUE(isStandAlone) && !is.null(claimed_queue_id)) {
+    if (!db.apps.updateQueueStatusIfOwned(serverData$queueID, WORKER_ID, queue_status, require_active = TRUE)) {
+        cat(paste0(slot_prefix(), "Lease lost or queue paused/canceled; stopping slot cleanly\r\n"))
+        close_cron_pool_and_quit(0L)
+    }
+} else {
+    updateDatabaseField("dataset_queue", "status", queue_status, "id", serverData$queueID)
+}
 db.apps.pandora.recoverOrphanedRunningModels(serverData$queueID)
 
 ## If more than 1 server is started for specific dataset one must wait while 
@@ -204,11 +394,10 @@ generateData <- function(serverData, failed_ids = integer(0), max_wait_retries =
         datasets <- db.apps.getCronJobQueue(serverData)
 
         if(length(datasets) < 1){
-            cat(paste0("===> INFO: Nothing to analyze! No datasets found in database for queueID: ",serverData$queueID," \r\n"))
-            if (file.exists(UPTIME_PID)) invisible(file.remove(UPTIME_PID))
+            cat(paste0(slot_prefix(), "===> INFO: Nothing to analyze! No datasets found in database for queueID: ", serverData$queueID, " \r\n"))
             close_cron_pool_and_quit(0L)
         }else{
-            cat(paste0("===> INFO: generateData Found ",length(datasets)," resamples for queueID: ",serverData$queueID," \r\n"))
+            cat(paste0(slot_prefix(), "===> INFO: generateData Found ", length(datasets), " resamples for queueID: ", serverData$queueID, " \r\n"))
         }
 
         needs_reload <- FALSE
@@ -242,7 +431,10 @@ generateData <- function(serverData, failed_ids = integer(0), max_wait_retries =
                 break
             }
             if(serverData$internalServerID == 0 && (is.null(datasets[[d]]$remotePathTrain) || is.na(datasets[[d]]$remotePathTrain))){
-                cat(paste0("===> INFO: Generating Train and Test data resampleID: ",rid,"  \r\n"))
+                pp_raw_to <- suppressWarnings(as.integer(datasets[[d]]$modelProcessingTimeLimit %||% 300L)[1L])
+                pp_lease_ttl <- max(if (is.na(pp_raw_to) || pp_raw_to <= 0L) 600L else pp_raw_to + 300L, 900L)
+                ensure_queue_lease_or_exit(pp_lease_ttl)
+                cat(paste0(slot_prefix(), "===> INFO: Generating Train and Test data resampleID: ", rid, "  \r\n"))
                 pp_t0 <- proc.time()[["elapsed"]]
                 preProcessStatus <- tryCatch(
                     preProcessDataset(datasets[[d]]),
@@ -305,7 +497,14 @@ skipped_datasets <- 0
 if(total_datasets > 0){
     ## At this stage status of the queue should be changed to 4 - Processing
     queue_status <- 4
-    updateDatabaseField("dataset_queue", "status", queue_status, "id", serverData$queueID)
+    if (isTRUE(isStandAlone) && !is.null(claimed_queue_id)) {
+        if (!db.apps.updateQueueStatusIfOwned(serverData$queueID, WORKER_ID, queue_status, require_active = TRUE)) {
+            cat(paste0(slot_prefix(), "Lease lost or queue paused/canceled; stopping slot cleanly\r\n"))
+            close_cron_pool_and_quit(0L)
+        }
+    } else {
+        updateDatabaseField("dataset_queue", "status", queue_status, "id", serverData$queueID)
+    }
 }
 
 queue_started_at <- format(as.POSIXct(queue_start_time, tz = "UTC"), "%Y-%m-%dT%H:%M:%SZ")
@@ -330,7 +529,12 @@ compute_trimmed_eta_ms <- function(durations_ms, remaining_slots) {
     as.integer(round(stats::median(d) * rem))
 }
 
-emit_queue_progress <- function(active_info = NULL, final_override = FALSE) {
+emit_queue_progress <- function(active_info = NULL, final_override = FALSE, lease_sec = 900L, skip_lease_renew = FALSE) {
+    if (!isTRUE(final_override) && !isTRUE(skip_lease_renew) && isTRUE(isStandAlone) && !is.null(claimed_queue_id)) {
+        if (!isTRUE(db.apps.renewQueueLease(claimed_queue_id, WORKER_ID, lease_sec = lease_sec))) {
+            return(invisible(FALSE))
+        }
+    }
     counts_df <- tryCatch(
         dbGetQuery(
             databasePool,
@@ -401,7 +605,7 @@ for (dataset in datasets) {
     JOB_DIR <- initilizeDatasetDirectory(dataset)
     ## Development overwrite
     ## sink(paste0(JOB_DIR,"/logs/output.txt"))
-    cat(paste0("+++> INFO: Started resampleID: ",dataset$resampleID," outcome: ",dataset$outcome," at: ", resample_time_start," Local-path: ",JOB_DIR," <+++\r\n"))
+    cat(paste0(slot_prefix(), "+++> INFO: Started resampleID: ", dataset$resampleID, " outcome: ", dataset$outcome, " at: ", resample_time_start, " Local-path: ", JOB_DIR, " <+++\r\n"))
 
     ## Mark re-sample in database that is currently processing
     updateDatabaseField("dataset_resamples", "status", 4, "id", dataset$resampleID)
@@ -645,24 +849,34 @@ for (dataset in datasets) {
             create_directory(locks_dir)
             stop_flag_file <- file.path(locks_dir, paste0("stop_cron_analysis_", as.integer(serverData$queueID)))
             if(file.exists(stop_flag_file)){ 
-                cat(paste0("======> INFO: Stopping current running task (stop flag detected) \r\n"))
+                cat(paste0(slot_prefix(), "======> INFO: Stopping current running task (stop flag detected) \r\n"))
                 ## At this stage status of the queue should be changed to 7 - User paused
                 queue_status <- 7
-                updateDatabaseField("dataset_queue", "status", queue_status, "id", serverData$queueID)
+                paused_ok <- if (!is.null(claimed_queue_id)) {
+                    db.apps.updateQueueStatusIfOwned(serverData$queueID, WORKER_ID, queue_status, require_active = TRUE)
+                } else {
+                    updateDatabaseField("dataset_queue", "status", queue_status, "id", serverData$queueID)
+                    TRUE
+                }
                 invisible(file.remove(stop_flag_file))
-                pandora_log_user(
-                    uid = dataset$userID,
-                    channel = "simon",
-                    level = "WARN",
-                    scope = paste0("Queue #", serverData$queueID),
-                    event = "simon.worker.paused",
-                    message = paste0("Paused SIMON Task #", serverData$queueID, " after completing in-flight step"),
-                    meta = list(queueID = as.integer(serverData$queueID))
-                )
+                if (isTRUE(paused_ok)) {
+                    pandora_log_user(
+                        uid = dataset$userID,
+                        channel = "simon",
+                        level = "WARN",
+                        scope = paste0("Queue #", serverData$queueID),
+                        event = "simon.worker.paused",
+                        message = paste0("Paused SIMON Task #", serverData$queueID, " after completing in-flight step"),
+                        meta = list(queueID = as.integer(serverData$queueID))
+                    )
+                    emit_queue_progress(NULL, skip_lease_renew = TRUE)
+                }
+                if (!is.null(claimed_queue_id)) {
+                    db.apps.releaseQueueLease(claimed_queue_id, WORKER_ID)
+                    claimed_queue_id <- NULL
+                }
 
-                cat(paste0("======> INFO: Deleting UPTIME_PID file and exiting \r\n"))
-                emit_queue_progress(NULL)
-                if (file.exists(UPTIME_PID)) invisible(file.remove(UPTIME_PID))
+                cat(paste0(slot_prefix(), "======> INFO: Deleting UPTIME_PID file and exiting \r\n"))
                 close_cron_pool_and_quit(0L)
             }
         }
@@ -703,7 +917,9 @@ for (dataset in datasets) {
         } else {
             model_details$process_timeout <- min(3600, max(10, raw_timeout))
         }
-        cat(paste0("===> INFO: Setting model processing timeout limit to: ",model_details$process_timeout," seconds \r\n"))
+        cat(paste0(slot_prefix(), "===> INFO: Setting model processing timeout limit to: ", model_details$process_timeout, " seconds \r\n"))
+        model_lease_ttl <- max(as.integer(model_details$process_timeout %||% 300L) + 300L, 900L)
+        ensure_queue_lease_or_exit(model_lease_ttl)
 
         model_details$model_specific_args <- NULL
         ## Interface can be formula or matrix
@@ -739,7 +955,7 @@ for (dataset in datasets) {
             next()
         }
 
-        cat(paste0("===> INFO: STARTING Model: ",paste0(model_details$internal_id, " " ,model_details$id," S: ",dataset$samples_total," F: ",length(pred_cols))," analysis at: ",model_time_start,"\r\n"))
+        cat(paste0(slot_prefix(), "===> INFO: STARTING Model: ", paste0(model_details$internal_id, " ", model_details$id, " S: ", dataset$samples_total, " F: ", length(pred_cols)), " analysis at: ", model_time_start, "\r\n"))
         is_loaded <- TRUE
         failed_package <- NULL
         model_info <- NULL
@@ -897,8 +1113,9 @@ for (dataset in datasets) {
                 elapsedMs = as.integer(calculateTimeDifference(model_time_start, unit = "ms"))
             )
         }
+        ensure_queue_lease_or_exit(model_lease_ttl)
         db.apps.pandora.markModelStage(dataset$resampleID, model_details$id[1L], status = 2L, stage = "training")
-        emit_queue_progress(make_active_info("training"))
+        emit_queue_progress(make_active_info("training"), lease_sec = model_lease_ttl)
 
         if (problemType == "survival") {
             trainModel <- trainSurvivalModel(
@@ -1216,8 +1433,8 @@ for (dataset in datasets) {
             saveDataPaths = list(path_initial = "", renamed_path = "", gzipped_path = "", file_path = "")
             ## JOB_DIR is temporarily directory on our local file-system
             saveDataPaths$path_initial <- paste0(JOB_DIR,"/models/modelID_",model_details$internal_id,"_", methodDetails$modelID, ".RData")
-            ## Save data in .RData since write_feather supports only data-frames
-            save(pandoraData, file = saveDataPaths$path_initial)
+            ## Save uncompressed .RData to avoid double-gzip overhead right before compressPath() (tar -zcf)
+            save(pandoraData, file = saveDataPaths$path_initial, compress = FALSE)
             path_details = compressPath(saveDataPaths$path_initial)
             
             saveDataPaths$renamed_path = path_details$renamed_path
@@ -1329,11 +1546,11 @@ for (dataset in datasets) {
     } ## END caret model/algorithm loop
 
     if (isTRUE(queue_deleted)) {
-        cat(paste0("===> INFO: Queue ", serverData$queueID, " deleted; breaking out of resample loop.\r\n"))
+        cat(paste0(slot_prefix(), "===> INFO: Queue ", serverData$queueID, " deleted; breaking out of resample loop.\r\n"))
         break()
     }
 
-    cat(paste0("===> INFO: Processing of resample ID: ",dataset$resampleID," END \r\n"))
+    cat(paste0(slot_prefix(), "===> INFO: Processing of resample ID: ", dataset$resampleID, " END \r\n"))
 
     resample_total_time <- calculateTimeDifference(resample_time_start, unit = "ms")
     incrementDatabaseFiled("dataset_resamples", "processing_time", resample_total_time, "id", dataset$resampleID)
@@ -1343,73 +1560,81 @@ for (dataset in datasets) {
 } ## MAIN RESAMPLE DATASET LOOP END
 
 queue_total_time <- calculateTimeDifference(queue_start_time, unit = "ms")
-incrementDatabaseFiled("dataset_queue", "processing_time", queue_total_time, "id", serverData$queueID)
+final_owned <- !isTRUE(queue_deleted)
 
-## If we skipped all resamples mark queue as failed
-if(skipped_datasets >= total_datasets){
-    queue_status <- 6 # Finished - Errors
-}else{
-    queue_status <- 5 # Finished - Success
+if (!isTRUE(queue_deleted)) {
+    ## If we skipped all resamples mark queue as failed
+    if (skipped_datasets >= total_datasets) {
+        queue_status <- 6 # Finished - Errors
+    } else {
+        queue_status <- 5 # Finished - Success
+    }
+
+    if (isTRUE(isStandAlone) && !is.null(claimed_queue_id)) {
+        final_owned <- db.apps.updateQueueStatusIfOwned(serverData$queueID, WORKER_ID, queue_status, require_active = TRUE)
+        if (isTRUE(final_owned)) {
+            incrementDatabaseFiled("dataset_queue", "processing_time", queue_total_time, "id", serverData$queueID)
+            emit_queue_progress(NULL, final_override = TRUE)
+        } else {
+            cat(paste0(slot_prefix(), "Lease lost or queue paused/canceled before completion; leaving queue status unchanged\r\n"))
+        }
+        db.apps.releaseQueueLease(claimed_queue_id, WORKER_ID)
+        claimed_queue_id <- NULL
+    } else {
+        incrementDatabaseFiled("dataset_queue", "processing_time", queue_total_time, "id", serverData$queueID)
+        updateDatabaseField("dataset_queue", "status", queue_status, "id", serverData$queueID)
+        emit_queue_progress(NULL, final_override = TRUE)
+    }
+} else {
+    claimed_queue_id <- NULL
 }
 
-updateDatabaseField("dataset_queue", "status", queue_status, "id", serverData$queueID)
-emit_queue_progress(NULL, final_override = TRUE)
-
-## Summarize final queue results for the user's activity stream
-q_summary_df <- tryCatch(
-    dbGetQuery(
-        databasePool,
-        sqlInterpolate(
+if (isTRUE(final_owned)) {
+    ## Summarize final queue results for the user's activity stream
+    q_summary_df <- tryCatch(
+        dbGetQuery(
             databasePool,
-            "SELECT COUNT(m.id) AS total_models,
-                    SUM(CASE WHEN m.status = 1 THEN 1 ELSE 0 END) AS ok_models
-             FROM dataset_resamples dr
-             LEFT JOIN models m ON m.drid = dr.id
-             WHERE dr.dqid = ?qid AND dr.data_source != 3;",
-            qid = as.integer(serverData$queueID)
-        )
-    ),
-    error = function(e) NULL
-)
-tot_m <- if (!is.null(q_summary_df) && nrow(q_summary_df) > 0L && !is.na(q_summary_df$total_models[1L])) as.integer(q_summary_df$total_models[1L]) else 0L
-ok_m <- if (!is.null(q_summary_df) && nrow(q_summary_df) > 0L && !is.na(q_summary_df$ok_models[1L])) as.integer(q_summary_df$ok_models[1L]) else 0L
-pandora_log_user(
-    uid = queue_uid,
-    channel = "simon",
-    level = if (queue_status == 5 && ok_m > 0L) "SUCCESS" else "WARN",
-    scope = paste0("Queue #", serverData$queueID),
-    event = "simon.worker.done",
-    message = sprintf(
-        "Finished SIMON Task #%s \"%s\" - %d/%d primary model(s) succeeded",
-        as.character(serverData$queueID),
-        queue_title,
-        ok_m,
-        tot_m
-    ),
-    duration_ms = queue_total_time,
-    meta = list(queueID = as.integer(serverData$queueID))
-)
-
-cat(paste0("======> INFO: PROCESSING END (",queue_total_time," ms)  \r\n"))
-
-## Remove PID file
-if(file.exists(UPTIME_PID)){
-    cat(paste0("======> INFO: Deleting UPTIME_PID file \r\n"))
-    invisible(file.remove(UPTIME_PID))
+            sqlInterpolate(
+                databasePool,
+                "SELECT COUNT(m.id) AS total_models,
+                        SUM(CASE WHEN m.status = 1 THEN 1 ELSE 0 END) AS ok_models
+                 FROM dataset_resamples dr
+                 LEFT JOIN models m ON m.drid = dr.id
+                 WHERE dr.dqid = ?qid AND dr.data_source != 3;",
+                qid = as.integer(serverData$queueID)
+            )
+        ),
+        error = function(e) NULL
+    )
+    tot_m <- if (!is.null(q_summary_df) && nrow(q_summary_df) > 0L && !is.na(q_summary_df$total_models[1L])) as.integer(q_summary_df$total_models[1L]) else 0L
+    ok_m <- if (!is.null(q_summary_df) && nrow(q_summary_df) > 0L && !is.na(q_summary_df$ok_models[1L])) as.integer(q_summary_df$ok_models[1L]) else 0L
+    pandora_log_user(
+        uid = queue_uid,
+        channel = "simon",
+        level = if (queue_status == 5 && ok_m > 0L) "SUCCESS" else "WARN",
+        scope = paste0("Queue #", serverData$queueID),
+        event = "simon.worker.done",
+        message = sprintf(
+            "Finished SIMON Task #%s \"%s\" - %d/%d primary model(s) succeeded",
+            as.character(serverData$queueID),
+            queue_title,
+            ok_m,
+            tot_m
+        ),
+        duration_ms = queue_total_time,
+        meta = list(queueID = as.integer(serverData$queueID))
+    )
 }
 
-## Close DB pool cleanly so finalizer never emits <pool> Checked-out object warning
-if (exists("databasePool", inherits = TRUE)) {
-    try(pool::poolClose(databasePool), silent = TRUE)
-}
+cat(paste0(slot_prefix(), "======> INFO: PROCESSING END (", queue_total_time, " ms)  \r\n"))
 
-## Make sure there aren't any cron_analysis child processes from parallel:: package_version still running
-process_list <- is_process_running("cron_analysis")
-## If there are process still running
-if(length(process_list) > 0){
-    cat(paste0("===> INFO: Found abandoned process at end of analysis \r\n"))
-    # kill $(ps aux | grep 'cron_analysis' | awk '{print $2}') 
-    kill_process_pids(process_list)
+## Release any remaining lease, unlink slot UPTIME_PID, and close DB pool cleanly
+if (isTRUE(owns_pid_file) && file.exists(UPTIME_PID)) {
+    cat(paste0(slot_prefix(), "======> INFO: Deleting UPTIME_PID file \r\n"))
 }
+cron_release_and_cleanup(close_pool = TRUE)
 
-cat(paste0("======> DONE \r\n"))
+## Reap only orphaned descendant processes of this cron slot (never sibling slots)
+cron_kill_own_children()
+
+cat(paste0(slot_prefix(), "======> DONE \r\n"))

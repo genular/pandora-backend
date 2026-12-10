@@ -254,7 +254,27 @@ calculate_umap <- function(dataset, groupingVariable = NULL, settings, fileHeade
 
     if (n_features > pca_clusters && n_samples > pca_clusters) {
         message("==> Reducing dimensions with PCA (", n_features, " -> ", pca_clusters, ")")
-        pca_result <- stats::prcomp(umap_data, center = TRUE, scale. = pca_scale, rank. = pca_clusters)
+        if (requireNamespace("irlba", quietly = TRUE) && min(n_samples, n_features) >= max(3L * pca_clusters, 60L)) {
+            pca_result <- tryCatch(local({
+                has_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+                old_seed <- if (has_seed) base::get(".Random.seed", envir = .GlobalEnv, inherits = FALSE) else NULL
+                on.exit({
+                    if (has_seed) assign(".Random.seed", old_seed, envir = .GlobalEnv)
+                    else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) rm(".Random.seed", envir = .GlobalEnv)
+                }, add = TRUE)
+                set.seed(1337L)
+                fit_irlba <- irlba::prcomp_irlba(umap_data, n = pca_clusters, center = TRUE, scale. = pca_scale)
+                cn_umap <- colnames(umap_data)
+                if (!is.null(cn_umap) && !is.null(fit_irlba$rotation) && length(cn_umap) == nrow(fit_irlba$rotation)) {
+                    rownames(fit_irlba$rotation) <- cn_umap
+                }
+                fit_irlba
+            }), error = function(e) {
+                stats::prcomp(umap_data, center = TRUE, scale. = pca_scale, rank. = pca_clusters)
+            })
+        } else {
+            pca_result <- stats::prcomp(umap_data, center = TRUE, scale. = pca_scale, rank. = pca_clusters)
+        }
         umap_data <- as.data.frame(pca_result$x)
         high_dim_matrix <- as.matrix(pca_result$x)
     } else {
@@ -497,7 +517,7 @@ plot_umap <- function(umap_data, pca_result = NULL, umap_dataset, type = "train"
 
     # Save plot to SVG
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()

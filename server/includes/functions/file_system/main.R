@@ -170,6 +170,30 @@ downloadDataset <- function(file_from, useCache = TRUE, uid = NULL) {
         }
     }
 
+    if (requireNamespace("filelock", quietly = TRUE)) {
+        dl_locks_dir <- file.path(TEMP_DIR, "locks")
+        if (exists("pandora_ensure_private_dir", mode = "function")) {
+            pandora_ensure_private_dir(dl_locks_dir, mode = "2770", fallback_mode = "0770")
+        } else if (!dir.exists(dl_locks_dir)) {
+            create_directory(dl_locks_dir)
+        }
+        safe_owner_bucket <- gsub("[^A-Za-z0-9_.-]", "_", as.character(owner_bucket)[1L])
+        dl_lock_path <- file.path(dl_locks_dir, paste0("dl_", safe_owner_bucket, "_", path_digest, ".lock"))
+        dl_lock <- tryCatch(filelock::lock(dl_lock_path, timeout = 60000L), error = function(e) NULL)
+        if (!is.null(dl_lock)) {
+            invisible(try(suppressWarnings(Sys.chmod(dl_lock_path, mode = "0660", use_umask = FALSE)), silent = TRUE))
+            on.exit(try(filelock::unlock(dl_lock), silent = TRUE), add = TRUE)
+        }
+        if (useCache) {
+            if (file.exists(file_path_local)) {
+                return(file_path_local)
+            }
+            if (file.exists(file_path_local_dup)) {
+                return(file_path_local_dup)
+            }
+        }
+    }
+
     ## Check if file exists in local or S3 compatible object storage
     if (!checkFileExists(remote_path)) {
         cat("===> ERROR: Cannot locate remote file\r\n")
@@ -186,14 +210,30 @@ downloadDataset <- function(file_from, useCache = TRUE, uid = NULL) {
     stage_token <- paste0(path_digest, ".pid", Sys.getpid(), ".", rand_suffix)
     archive_tmp <- file.path(extract_root, paste0(stage_token, ".tar.gz"))
     stage_dir <- file.path(extract_root, paste0(stage_token, ".dir"))
+    cleanup_archive <- TRUE
     on.exit({
-        if (file.exists(archive_tmp)) invisible(unlink(archive_tmp))
+        if (isTRUE(cleanup_archive) && file.exists(archive_tmp)) invisible(unlink(archive_tmp))
         if (dir.exists(stage_dir)) invisible(unlink(stage_dir, recursive = TRUE))
     }, add = TRUE)
 
-    downloadFile(remote_path, archive_tmp)
-    if (!file.exists(archive_tmp)) {
-        Sys.sleep(1)
+    if (base::exists("WORKING_MODE", inherits = TRUE) &&
+        identical(base::get("WORKING_MODE", inherits = TRUE), "local") &&
+        base::exists("pandora_local_resolve_safe_path", mode = "function")) {
+        src_safe <- tryCatch(pandora_local_resolve_safe_path(remote_path, must_exist = TRUE), error = function(e) NULL)
+        if (!is.null(src_safe) && file.exists(src_safe) && !dir.exists(src_safe)) {
+            lnk <- tryCatch(Sys.readlink(src_safe), error = function(e) NA_character_)
+            if (!is.na(lnk) && !nzchar(lnk)) {
+                cleanup_archive <- FALSE
+                archive_tmp <- src_safe
+            }
+        }
+    }
+
+    if (isTRUE(cleanup_archive)) {
+        downloadFile(remote_path, archive_tmp)
+        if (!file.exists(archive_tmp)) {
+            Sys.sleep(1)
+        }
     }
 
     if (!file.exists(archive_tmp)) {
@@ -219,7 +259,7 @@ downloadDataset <- function(file_from, useCache = TRUE, uid = NULL) {
         cat("===> ERROR: Unsafe or invalid archive rejected: ", conditionMessage(e), "\r\n", sep = "")
         FALSE
     })
-    if (file.exists(archive_tmp)) {
+    if (isTRUE(cleanup_archive) && file.exists(archive_tmp)) {
         invisible(file.remove(archive_tmp))  # Remove the tar file after extraction
     }
     if (!isTRUE(untar_ok)) {
@@ -320,7 +360,7 @@ saveAndUploadObject <- function(saveObject, userID, saveToPath, uploadToPath, sa
 
     if(saveObjectType == "RData"){
         cat(paste0("===> INFO: Saving object as Rdata file to: ",saveDataPaths$path_initial," \r\n"))
-        save(saveObject, file = saveDataPaths$path_initial)
+        save(saveObject, file = saveDataPaths$path_initial, compress = FALSE)
     }else{
         cat(paste0("===> INFO: Saving object as csv file to: ",saveDataPaths$path_initial," \r\n"))
         data.table::fwrite(saveObject, file = saveDataPaths$path_initial, showProgress = TRUE)

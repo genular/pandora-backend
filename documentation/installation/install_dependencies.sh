@@ -261,6 +261,11 @@ if [ "${MODS[pandora_cron]}" == y ] ; then
     
 fi
 
+if [ "${MODS[pandora_cron]}" == y ] || [ "${MODS[pandora_plots]}" == y ] || [ "${MODS[pandora_analysis]}" == y ] ; then
+    ## System libraries for svglite, systemfonts, ragg, curl, and SVG rasterization
+    sudo apt-get install libfontconfig1-dev libfreetype-dev libfribidi-dev libharfbuzz-dev libcairo2-dev libcurl4-openssl-dev librsvg2-bin
+fi
+
 echo "${clear}"
 
 if [ "$deps_missing" == y ] ; then
@@ -358,7 +363,7 @@ if [ "${MODS[pandora_cron]}" == y ] || [ "${MODS[pandora_plots]}" == y ] || [ "$
             # Configure and make
             cd R-${R_VERSION} || exit 1
             ./configure --prefix=/usr/local/R/${R_VERSION} --enable-R-shlib --with-blas --with-lapack
-            make
+            make -j"$(nproc)"
             sudo make install
 
             # Cleanup
@@ -464,11 +469,16 @@ if [ "${MODS[pandora_cron]}" == y ] || [ "${MODS[pandora_plots]}" == y ] || [ "$
     if [ "$install_rdep" == y ] ; then
         echo "${green}}==========> Installing shared dependencies${clear}"
 
-        if [ "${R_VERSION}" == "4.4.1" ] ; then
-            sudo Rscript -e "install.packages('stringi', configure.args='--disable-pkg-config')"
+        R_HOME_DIR="$(sudo R RHOME)"
+        if [ -n "$R_HOME_DIR" ] && [ -d "$R_HOME_DIR/etc" ] && ! grep -q 'PANDORA_NCPUS_DEFAULT' "$R_HOME_DIR/etc/Rprofile.site" 2>/dev/null; then
+            echo 'options(Ncpus = max(1L, parallel::detectCores() - 1L)) # PANDORA_NCPUS_DEFAULT' | sudo tee -a "$R_HOME_DIR/etc/Rprofile.site" >/dev/null
         fi
 
-        sudo Rscript -e "install.packages('remotes', repo = 'https://cloud.r-project.org/')"
+        if [ "${R_VERSION}" == "4.4.1" ] ; then
+            sudo Rscript -e "options(Ncpus = max(1L, parallel::detectCores() - 1L)); install.packages('stringi', configure.args='--disable-pkg-config', repos='https://cloud.r-project.org')"
+        fi
+
+        sudo Rscript -e "install.packages('remotes', repos = 'https://cloud.r-project.org/')"
 
         sudo Rscript -e "remotes::install_github('r-lib/usethis')"
         sudo Rscript -e "remotes::install_github('r-lib/devtools')"
@@ -499,26 +509,27 @@ if [ "${MODS[pandora_cron]}" == y ] || [ "${MODS[pandora_plots]}" == y ] || [ "$
             sudo Rscript -e "devtools::install_github('husson/FactoMineR')"  
         fi
         ## Markdown package
-        sudo Rscript -e "install.packages('markdown', repos='http://cran.us.r-project.org')"
+        sudo Rscript -e "install.packages('markdown', repos='https://cloud.r-project.org')"
 
         ## server/backend/public/assets/datasets/Rdatasets.R
         sudo Rscript -e "devtools::install_github('trinker/pacman')"
 
         ## This package is not yet on CRAN. To install the latest development version you can install from the cloudyr drat repository:
         sudo Rscript -e "install.packages('aws.s3', repos = c('cloudyr' = 'http://cloudyr.github.io/drat'))"
-        sudo Rscript -e "install.packages(c('BiocManager', 'plumber', 'config', 'DBI', 'pool', 'urltools', 'RMySQL', 'RMariaDB', 'PKI', 'data.table', 'RCurl', 'mime', 'reshape2', 'plyr', 'hablar'), repos='http://cran.us.r-project.org')"
+        sudo Rscript -e "install.packages(c('BiocManager', 'plumber', 'config', 'DBI', 'pool', 'urltools', 'RMySQL', 'RMariaDB', 'PKI', 'data.table', 'RCurl', 'mime', 'reshape2', 'plyr', 'hablar'), repos='https://cloud.r-project.org')"
+        sudo Rscript -e "options(Ncpus = max(1L, parallel::detectCores() - 1L)); pkgs <- c('svglite', 'systemfonts', 'ragg', 'vegan', 'filelock', 'irlba', 'RSpectra', 'matrixStats'); missing <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]; if (length(missing) > 0L) install.packages(missing, repos = 'https://cloud.r-project.org')"
         
 
         ## Check some shared deps
         if [ "${MODS[pandora_plots]}" == y ] || [ "${MODS[pandora_cron]}" == y ] ; then
-            sudo Rscript -e "install.packages(c('R.utils'), repos='http://cran.us.r-project.org')"
-            sudo Rscript -e "install.packages(c('tidyverse'), repo = 'https://cloud.r-project.org/')"
+            sudo Rscript -e "install.packages(c('R.utils'), repos='https://cloud.r-project.org')"
+            sudo Rscript -e "install.packages(c('tidyverse'), repos = 'https://cloud.r-project.org/')"
         fi
 
         if [ "${MODS[pandora_analysis]}" == y ] ; then
             echo "${green}==========> Installing ANALYSIS server dependencies${clear}"
             sudo Rscript -e "BiocManager::install('impute', update = FALSE, ask = FALSE)"
-            sudo Rscript -e "install.packages(c('samr'), repos='http://cran.us.r-project.org')"
+            sudo Rscript -e "install.packages(c('samr'), repos='https://cloud.r-project.org')"
             # sudo Rscript -e "devtools::install_github('catboost/catboost', subdir = 'catboost/R-package', args=c('--no-multiarch', '--no-test-load'))"
             sudo Rscript -e "devtools::install_url('https://github.com/catboost/catboost/releases/download/v0.22/catboost-R-Linux-0.22.tgz', INSTALL_opts = c('--no-multiarch', '--no-test-load'))"
 
@@ -527,14 +538,14 @@ if [ "${MODS[pandora_cron]}" == y ] || [ "${MODS[pandora_plots]}" == y ] || [ "$
         if [ "${MODS[pandora_plots]}" == y ] ; then
             echo "${green}==========> Installing PLOTS server dependencies${clear}"
             ## We need caret package to calculate resamples and display some of the plots in plots API
-            sudo Rscript -e "install.packages('caret', dependencies=TRUE, repos='http://cran.us.r-project.org')"
+            sudo Rscript -e "install.packages('caret', dependencies=TRUE, repos='https://cloud.r-project.org')"
             
             ## Make sure we have Pandoc, prettydoc and seriation for vignettes
-            sudo Rscript -e "install.packages('prettydoc', repos='http://cran.us.r-project.org')"
-            sudo Rscript -e "install.packages('seriation', repos='http://cran.us.r-project.org')"
+            sudo Rscript -e "install.packages('prettydoc', repos='https://cloud.r-project.org')"
+            sudo Rscript -e "install.packages('seriation', repos='https://cloud.r-project.org')"
             
             sudo Rscript -e "devtools::install_github('raivokolde/pheatmap')"
-            sudo Rscript -e "install.packages(c('ggplot2', 'lattice', 'RColorBrewer', 'dbscan'), repos='http://cran.us.r-project.org')"
+            sudo Rscript -e "install.packages(c('ggplot2', 'lattice', 'RColorBrewer', 'dbscan'), repos='https://cloud.r-project.org')"
             
             if [ "${R_VERSION}" == "3.6.3" ] ; then
                 ## New XML package is only available for R > 4
@@ -552,13 +563,13 @@ if [ "${MODS[pandora_cron]}" == y ] || [ "${MODS[pandora_plots]}" == y ] || [ "$
             sudo Rscript -e "devtools::install_github('rapporter/pander')"  
             sudo Rscript -e "devtools::install_github('dcomtois/summarytools')"
 
-            sudo Rscript -e "install.packages(c('psych'), repo = 'https://cloud.r-project.org/')"
+            sudo Rscript -e "install.packages(c('psych'), repos = 'https://cloud.r-project.org/')"
 
             if [ "${R_VERSION}" == "3.6.3" ] ; then
                 ## New XML package is only available for R > 4
                 sudo Rscript -e "remotes::install_github('cran/FNN@341686cc1bfcff529c6192b4145b6e6fcbf98f70')"
             else
-                sudo Rscript -e "install.packages(c('FNN'), repo = 'https://cloud.r-project.org/')"
+                sudo Rscript -e "install.packages(c('FNN'), repos = 'https://cloud.r-project.org/')"
             fi
 
             if [ "${R_VERSION}" == "3.6.3" ] ; then
@@ -573,20 +584,20 @@ if [ "${MODS[pandora_cron]}" == y ] || [ "${MODS[pandora_plots]}" == y ] || [ "$
 
             sudo Rscript -e "devtools::install_github('kassambara/factoextra')"
 
-            sudo Rscript -e "install.packages(c('mclust', 'fpc', 'Rtsne', 'igraph', 'summarytools'), repo = 'https://cloud.r-project.org/')" 
+            sudo Rscript -e "install.packages(c('mclust', 'fpc', 'Rtsne', 'igraph', 'summarytools'), repos = 'https://cloud.r-project.org/')" 
             
             ## Install ffbase tabplot dep
             sudo Rscript -e "devtools::install_github('edwindj/ffbase', subdir='pkg')"
             sudo Rscript -e "devtools::install_github('mtennekes/tabplot')"
 
             sudo Rscript -e "devtools::install_github('ggobi/ggally')"
-            sudo Rscript -e "install.packages(c('iml', 'pdp', 'lime', 'import', 'yaImpute', 'partykit', 'viridis', 'viridisLite', 'ggrepel', 'patchwork'), repo = 'https://cloud.r-project.org/')"
+            sudo Rscript -e "install.packages(c('iml', 'pdp', 'lime', 'import', 'yaImpute', 'partykit', 'viridis', 'viridisLite', 'ggrepel', 'patchwork'), repos = 'https://cloud.r-project.org/')"
         fi
 
         if [ "${MODS[pandora_cron]}" == y ] ; then
             echo "${green}==========> Installing CRON server dependencies${clear}"
             ## Shared cron deps
-            sudo Rscript -e "install.packages(c('doMC'), repos='http://cran.us.r-project.org')"
+            sudo Rscript -e "install.packages(c('doMC'), repos='https://cloud.r-project.org')"
             ## For R version 3.5.1
             if [ "${R_VERSION}" == "3.5.1" ] ; then
                 sudo Rscript -e "install.packages('https://cran.r-project.org/src/contrib/Archive/caTools/caTools_1.17.1.4.tar.gz', repos=NULL, type='source')"
@@ -609,7 +620,7 @@ if [ "${MODS[pandora_cron]}" == y ] || [ "${MODS[pandora_plots]}" == y ] || [ "$
             else
                 sudo Rscript -e "remotes::install_github('cran/randomForest')"
             fi
-            sudo Rscript -e "install.packages(c('car', 'missForest'), repos='http://cran.us.r-project.org')"
+            sudo Rscript -e "install.packages(c('car', 'missForest'), repos='https://cloud.r-project.org')"
             
 
             ## Install plsRglm from github
@@ -623,10 +634,10 @@ if [ "${MODS[pandora_cron]}" == y ] || [ "${MODS[pandora_plots]}" == y ] || [ "$
             else
                 sudo Rscript -e "remotes::install_github('cran/fastICA')"
             fi
-            sudo Rscript -e "install.packages('caret', dependencies=TRUE, repos='http://cran.us.r-project.org')"
+            sudo Rscript -e "install.packages('caret', dependencies=TRUE, repos='https://cloud.r-project.org')"
 
             ## Classification algorithms
-            sudo Rscript -e "install.packages(c('PRROC', 'ada', 'adabag', 'fastAdaboost', 'bnclassify', 'kohonen', 'bartMachine', 'arm', 'binda', 'bst', 'C50', 'rrcov', 'deepboost', 'deepnet', 'kerndwd', 'evtree', 'extraTrees', 'frbs', 'mboost', 'xgboost', 'wsrf', 'VGAM', 'LiblineaR', 'sparseLDA', 'snn', 'sdwd', 'sda', 'rrcovHD', 'h2o', 'glmnet', 'hda', 'HDclassif', 'RWeka', 'kknn', 'HiDimDA', 'RSNNS', 'keras', 'monmlp', 'msaenet', 'rrlda', 'RRF', 'rpartScore', 'rotationForest', 'rocc', 'robustDA', 'rFerns', 'Rborist', 'randomGLM', 'protoclass', 'supervisedPRIM', 'stepPlr', 'penalizedLDA', 'partDSA', 'obliqueRF', 'ordinalNet', 'nodeHarvest', 'naivebayes'), repos='http://cran.us.r-project.org')"
+            sudo Rscript -e "install.packages(c('PRROC', 'ada', 'adabag', 'fastAdaboost', 'bnclassify', 'kohonen', 'bartMachine', 'arm', 'binda', 'bst', 'C50', 'rrcov', 'deepboost', 'deepnet', 'kerndwd', 'evtree', 'extraTrees', 'frbs', 'mboost', 'xgboost', 'wsrf', 'VGAM', 'LiblineaR', 'sparseLDA', 'snn', 'sdwd', 'sda', 'rrcovHD', 'h2o', 'glmnet', 'hda', 'HDclassif', 'RWeka', 'kknn', 'HiDimDA', 'RSNNS', 'keras', 'monmlp', 'msaenet', 'rrlda', 'RRF', 'rpartScore', 'rotationForest', 'rocc', 'robustDA', 'rFerns', 'Rborist', 'randomGLM', 'protoclass', 'supervisedPRIM', 'stepPlr', 'penalizedLDA', 'partDSA', 'obliqueRF', 'ordinalNet', 'nodeHarvest', 'naivebayes'), repos='https://cloud.r-project.org')"
             sudo Rscript -e "install.packages('CHAID', repos='http://R-Forge.R-project.org')"
             
             sudo Rscript -e "install.packages('mboost', repos='http://R-Forge.R-project.org')"
@@ -876,7 +887,7 @@ if [ "${MODS[pandora_api]}" == y ] || [ "${MODS[pandora_cron]}" == y ] || [ "${M
     echo "# Since you will run analysis here on shared server you need to create cron task that will check for any new queues to process"
     echo "# We suggest creating crontab task like this"
     echo "chmod 0750 /var/www/genular/pandora-backend/cron/main.R"
-    echo "*/2 * * * * /usr/bin/flock -n ${B_CONF[runtime_path]}/locks/pandora_cron.pid /var/www/genular/pandora-backend/cron/main.R > /var/log/pandora-cron.log 2>&1"
+    echo "* * * * * OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 R_DATATABLE_NUM_THREADS=1 /usr/bin/flock -n ${B_CONF[runtime_path]}/locks/pandora_cron_slot_1.lock /usr/bin/env PANDORA_CRON_SLOT=1 /usr/bin/Rscript --vanilla /var/www/genular/pandora-backend/cron/main.R cron_analysis --slot=1 >> /var/log/pandora-cron.log 2>&1"
     echo "${clear}"
 fi
 

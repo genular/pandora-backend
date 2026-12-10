@@ -54,7 +54,7 @@ plots_fviz_eig <- function(inputData, settings, tmp_hash){
         theme(text = element_text(size = settings$fontSize))
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
@@ -118,7 +118,7 @@ plots_fviz_ind_grouped <- function(inputData, dataset, settings, groupingVariabl
 
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     suppressWarnings(print(plotData))
     grDevices::dev.off()
@@ -139,9 +139,12 @@ plots_fviz_biplot_grouped <- function(inputData, dataset, settings, groupingVari
     use_repel <- requireNamespace("ggrepel", quietly = TRUE)
 
     if(settings$analysis_method == "PCA"){
+        n_pca_vars <- tryCatch(nrow(inputData$var$coord), error = function(e) 0L)
+        sel_var_arg <- if (is.numeric(n_pca_vars) && length(n_pca_vars) == 1L && !is.na(n_pca_vars) && n_pca_vars > 150L) list(contrib = 50) else NULL
         plotData <- fviz_pca_biplot(inputData,
                                     axes = pca_axes,
                                     invisible = invis_arg,
+                                    select.var = sel_var_arg,
                                     # Individuals
                                     geom.ind = "point",
                                     fill.ind = grp_vec,
@@ -197,7 +200,7 @@ plots_fviz_biplot_grouped <- function(inputData, dataset, settings, groupingVari
     }
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     suppressWarnings(print(plotData))
     grDevices::dev.off()
@@ -213,6 +216,8 @@ plots_fviz_ind_vars <- function(inputData, choice = "cos2", type = "var", settin
     use_repel <- requireNamespace("ggrepel", quietly = TRUE)
 
     if(type == "var"){
+        n_pca_vars <- tryCatch(nrow(inputData$var$coord), error = function(e) 0L)
+        sel_var_arg <- if (is.numeric(n_pca_vars) && length(n_pca_vars) == 1L && !is.na(n_pca_vars) && n_pca_vars > 150L) list(contrib = 50) else NULL
         if(cluster == TRUE){
             # Color variables by groups (expand palette safely if > 8 clusters)
             n_var_clusters <- length(unique(choice[!is.na(choice)]))
@@ -222,6 +227,7 @@ plots_fviz_ind_vars <- function(inputData, choice = "cos2", type = "var", settin
                                 axes = pca_axes,
                                 col.var = choice, 
                                 palette = var_pal_vec,
+                                select.var = sel_var_arg,
                                 labelsize = settings$labelSize,
                                 repel = use_repel,
                                 legend.title = "Cluster")
@@ -240,6 +246,7 @@ plots_fviz_ind_vars <- function(inputData, choice = "cos2", type = "var", settin
                 plotData <- fviz_pca_var(inputData,
                                 axes = pca_axes,
                                 col.var = choice,
+                                select.var = sel_var_arg,
                                 labelsize = settings$labelSize,
                                 gradient.cols = c("#00AFBB", "#E7B800", "#FC4E07"), 
                                 repel = use_repel)
@@ -280,7 +287,7 @@ plots_fviz_ind_vars <- function(inputData, choice = "cos2", type = "var", settin
         theme(text = element_text(size = settings$fontSize), plot.margin = margin(12, 18, 12, 12, "pt"))
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     suppressWarnings(print(plotData))
     grDevices::dev.off()
@@ -308,7 +315,7 @@ plots_corrplot <- function(inputData, settings, tmp_hash, max_rows = NULL){
     tl_cex <- min(1.0, max(0.38, min(18 / max(nrow(mat), 14), 18 / max(max_lbl, 14))))
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     corrplot::corrplot(mat, 
             is.corr = FALSE,
@@ -349,7 +356,7 @@ plots_fviz_cos2 <- function(inputData, choice = "var", settings, tmp_hash, axes 
         coord_flip()
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()
@@ -373,7 +380,7 @@ plots_fviz_contrib <- function(inputData, choice, axes, top, settings, tmp_hash)
         coord_flip()
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(plotData)
     grDevices::dev.off()

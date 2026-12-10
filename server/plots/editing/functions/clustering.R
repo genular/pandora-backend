@@ -928,7 +928,7 @@ plot_clustered_embedding <- function(info_df, cluster_data, dim1_col, dim2_col, 
         )
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     print(p)
     grDevices::dev.off()
@@ -1041,7 +1041,7 @@ plot_cluster_features_means_shared <- function(data, settings, tmp_hash, fileHea
     if (!hide_legend && n_feats > 10L) p <- p + guides(fill = guide_legend(ncol = 4, byrow = TRUE))
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     suppressWarnings(print(p))
     grDevices::dev.off()
@@ -1105,7 +1105,7 @@ plot_cluster_features_means_separated_shared <- function(data, settings, tmp_has
     if (!hide_legend && n_feats > 10L) p <- p + guides(fill = guide_legend(ncol = 4, byrow = TRUE))
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     suppressWarnings(print(p))
     grDevices::dev.off()
@@ -1200,7 +1200,7 @@ cluster_heatmap_shared <- function(cluster_data, settings, tmp_hash, fileHeader 
     }
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     grid::grid.newpage()
     grid::grid.draw(clustering_out$gtable)
@@ -1235,72 +1235,139 @@ compute_cluster_marker_differential <- function(feature_df, cluster_vec, feat_co
     avail_feats <- avail_feats[vapply(feature_df[, avail_feats, drop = FALSE], is.numeric, logical(1))]
     if (length(avail_feats) < 1L) return(empty_res)
 
-    kruskal_p <- stats::setNames(rep(NA_real_, length(avail_feats)), avail_feats)
-    for (fn in avail_feats) {
-        vals <- suppressWarnings(as.numeric(feature_df[[fn]]))
-        ok <- is.finite(vals)
-        if (sum(ok) >= 4L && length(unique(cl_chr[ok])) >= 2L) {
-            kp <- tryCatch(stats::kruskal.test(vals[ok], factor(cl_chr[ok]))$p.value, error = function(e) NA_real_)
-            kruskal_p[[fn]] <- as.numeric(kp)
-        }
+    n_obs <- nrow(feature_df)
+    n_feat <- length(avail_feats)
+    n_cl <- length(clusters)
+    X <- do.call(cbind, lapply(avail_feats, function(fn) {
+        col_v <- feature_df[[fn]]
+        if (is.double(col_v)) col_v else suppressWarnings(as.numeric(col_v))
+    }))
+    if (!is.matrix(X)) X <- matrix(X, nrow = n_obs, ncol = n_feat)
+    if (!is.double(X)) storage.mode(X) <- "double"
+    X[!is.finite(X)] <- NA_real_
+
+    is_fin <- (!is.na(X)) * 1.0
+    N_vec <- matrixStats::colSums2(is_fin)
+    R <- matrixStats::colRanks(X, ties.method = "average", na.last = "keep", preserveShape = TRUE)
+    r_var <- matrixStats::colVars(R, na.rm = TRUE)
+    R0 <- R
+    R0[is.na(R0)] <- 0
+    X0 <- X
+    X0[is.na(X0)] <- 0
+
+    G <- outer(cl_chr, clusters, "==") * 1.0
+    n_kg <- crossprod(G, is_fin)
+    sum_r_kg <- crossprod(G, R0)
+    sum_x_kg <- crossprod(G, X0)
+    sum_x_all <- matrixStats::colSums2(X0)
+
+    # Omnibus Kruskal-Wallis across all K clusters (exact tie- and NA-adjusted match to stats::kruskal.test)
+    mean_r <- (N_vec + 1) / 2
+    diff_r <- sum_r_kg - sweep(n_kg, 2L, mean_r, "*")
+    ssb <- colSums(ifelse(n_kg > 0, (diff_r^2) / pmax(n_kg, 1), 0))
+    k_active <- colSums(n_kg > 0)
+    kruskal_p <- stats::setNames(rep(NA_real_, n_feat), avail_feats)
+    ok_kw <- (N_vec >= 4) & (k_active >= 2) & is.finite(r_var) & (r_var >= 1e-9)
+    if (any(ok_kw)) {
+        H_stat <- ssb[ok_kw] / r_var[ok_kw]
+        kruskal_p[ok_kw] <- stats::pchisq(pmax(H_stat, 0), df = k_active[ok_kw] - 1, lower.tail = FALSE)
     }
-    kruskal_fdr <- rep(NA_real_, length(avail_feats))
-    names(kruskal_fdr) <- avail_feats
+    deg_kw <- which((N_vec >= 4) & (k_active >= 2) & is.finite(r_var) & (r_var > 0) & (r_var < 1e-9))
+    for (fj in deg_kw) {
+        xv <- X[, fj]
+        ok <- !is.na(xv)
+        kp <- tryCatch(stats::kruskal.test(xv[ok], factor(cl_chr[ok]))$p.value, error = function(e) NA_real_)
+        kruskal_p[fj] <- as.numeric(kp)
+    }
+    kruskal_fdr <- stats::setNames(rep(NA_real_, n_feat), avail_feats)
     fin_k <- is.finite(kruskal_p)
     if (any(fin_k)) {
         kruskal_fdr[fin_k] <- stats::p.adjust(kruskal_p[fin_k], method = "BH")
     }
 
-    rows_list <- vector("list", length(clusters) * length(avail_feats))
-    r_idx <- 0L
-    for (cl in clusters) {
-        in_mask <- cl_chr == cl
-        for (fn in avail_feats) {
-            vals <- suppressWarnings(as.numeric(feature_df[[fn]]))
-            in_vals <- vals[in_mask & is.finite(vals)]
-            out_vals <- vals[!in_mask & is.finite(vals)]
-            if (length(in_vals) < 1L || length(out_vals) < 1L) next
+    # One-vs-rest Wilcoxon rank-sum reusing the exact same rank matrix R
+    cl_chunks <- vector("list", n_cl)
+    for (ki in seq_len(n_cl)) {
+        n_in <- n_kg[ki, ]
+        n_out <- N_vec - n_in
+        keep_f <- which((n_in >= 1) & (n_out >= 1))
+        if (length(keep_f) == 0L) next
+        in_idx <- which(cl_chr == clusters[ki])
+        out_idx <- which(cl_chr != clusters[ki])
+        ni_k <- n_in[keep_f]
+        no_k <- n_out[keep_f]
+        mu_in <- sum_x_kg[ki, keep_f] / ni_k
+        mu_out <- (sum_x_all[keep_f] - sum_x_kg[ki, keep_f]) / no_k
+        med_in <- matrixStats::colMedians(X, rows = in_idx, cols = keep_f, na.rm = TRUE)
+        med_out <- matrixStats::colMedians(X, rows = out_idx, cols = keep_f, na.rm = TRUE)
+        mdiff <- mu_in - mu_out
+        l2fc <- ifelse((mu_in >= 0) & (mu_out >= 0), log2((mu_in + 1e-6) / (mu_out + 1e-6)), mdiff)
 
-            mu_in <- mean(in_vals)
-            mu_out <- mean(out_vals)
-            med_in <- stats::median(in_vals)
-            med_out <- stats::median(out_vals)
-            mdiff <- mu_in - mu_out
-            l2fc <- if (mu_in >= 0 && mu_out >= 0) {
-                log2((mu_in + 1e-6) / (mu_out + 1e-6))
-            } else {
-                mdiff
-            }
-            pval <- tryCatch(
-                suppressWarnings(stats::wilcox.test(in_vals, out_vals, exact = FALSE)$p.value),
+        W_stat <- sum_r_kg[ki, keep_f] - ni_k * (ni_k + 1) / 2
+        z_raw <- W_stat - ni_k * no_k / 2
+        var_w <- r_var[keep_f] * ni_k * no_k / N_vec[keep_f]
+        pvals <- rep(NA_real_, length(keep_f))
+        ok_w <- is.finite(var_w) & (var_w >= 1e-9)
+        if (any(ok_w)) {
+            zr <- z_raw[ok_w]
+            corr <- sign(zr) * 0.5
+            z_val <- (zr - corr) / sqrt(var_w[ok_w])
+            pvals[ok_w] <- ifelse(zr == 0, 1.0, pmin(1.0, 2 * stats::pnorm(-abs(z_val))))
+        }
+        deg_w <- which(is.finite(var_w) & (var_w > 0) & (var_w < 1e-9))
+        for (di in deg_w) {
+            fj <- keep_f[di]
+            xv <- X[, fj]
+            in_vals <- xv[in_idx]
+            in_vals <- in_vals[!is.na(in_vals)]
+            out_vals <- xv[out_idx]
+            out_vals <- out_vals[!is.na(out_vals)]
+            pvals[di] <- tryCatch(
+                suppressWarnings(as.numeric(stats::wilcox.test(in_vals, out_vals, exact = FALSE)$p.value)[1L]),
                 error = function(e) NA_real_
             )
-
-            r_idx <- r_idx + 1L
-            rows_list[[r_idx]] <- data.frame(
-                cluster = cl,
-                feature = fn,
-                nCluster = as.integer(length(in_vals)),
-                nRest = as.integer(length(out_vals)),
-                meanCluster = as.numeric(mu_in),
-                meanRest = as.numeric(mu_out),
-                medianCluster = as.numeric(med_in),
-                medianRest = as.numeric(med_out),
-                meanDiff = as.numeric(mdiff),
-                log2FC = as.numeric(l2fc),
-                direction = if (mdiff >= 0) "up" else "down",
-                pValue = as.numeric(pval),
-                fdr = NA_real_,
-                kruskalPValue = as.numeric(kruskal_p[[fn]]),
-                kruskalFdr = as.numeric(kruskal_fdr[[fn]]),
-                stringsAsFactors = FALSE
-            )
         }
+
+        cl_chunks[[ki]] <- list(
+            cluster = rep.int(clusters[ki], length(keep_f)),
+            feature = avail_feats[keep_f],
+            nCluster = as.integer(ni_k),
+            nRest = as.integer(no_k),
+            meanCluster = as.numeric(mu_in),
+            meanRest = as.numeric(mu_out),
+            medianCluster = as.numeric(med_in),
+            medianRest = as.numeric(med_out),
+            meanDiff = as.numeric(mdiff),
+            log2FC = as.numeric(l2fc),
+            direction = ifelse(mdiff >= 0, "up", "down"),
+            pValue = as.numeric(pvals),
+            kruskalPValue = as.numeric(kruskal_p[keep_f]),
+            kruskalFdr = as.numeric(kruskal_fdr[keep_f])
+        )
     }
 
-    rows_list <- rows_list[seq_len(r_idx)]
-    if (length(rows_list) == 0L) return(empty_res)
-    full_df <- do.call(rbind, rows_list)
+    cl_chunks <- Filter(Negate(is.null), cl_chunks)
+    if (length(cl_chunks) == 0L) return(empty_res)
+    col_cat <- function(nm) unlist(lapply(cl_chunks, `[[`, nm), use.names = FALSE)
+    p_all <- col_cat("pValue")
+    full_df <- data.frame(
+        cluster = col_cat("cluster"),
+        feature = col_cat("feature"),
+        nCluster = col_cat("nCluster"),
+        nRest = col_cat("nRest"),
+        meanCluster = col_cat("meanCluster"),
+        meanRest = col_cat("meanRest"),
+        medianCluster = col_cat("medianCluster"),
+        medianRest = col_cat("medianRest"),
+        meanDiff = col_cat("meanDiff"),
+        log2FC = col_cat("log2FC"),
+        direction = col_cat("direction"),
+        pValue = p_all,
+        fdr = rep(NA_real_, length(p_all)),
+        kruskalPValue = col_cat("kruskalPValue"),
+        kruskalFdr = col_cat("kruskalFdr"),
+        stringsAsFactors = FALSE
+    )
     fin_p <- is.finite(full_df$pValue)
     if (any(fin_p)) {
         full_df$fdr[fin_p] <- stats::p.adjust(full_df$pValue[fin_p], method = "BH")
@@ -1446,7 +1513,7 @@ plot_cluster_marker_heatmap <- function(feature_df, cluster_vec, marker_table, f
     if (is.null(hm_obj) || is.null(hm_obj$gtable)) return(FALSE)
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    svg(tmp_path, width = (settings$plot_size %||% 12) * (settings$aspect_ratio %||% 1), height = settings$plot_size %||% 12, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = (settings$plot_size %||% 12) * (settings$aspect_ratio %||% 1), height = settings$plot_size %||% 12, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = (settings$plot_size %||% 12) * (settings$aspect_ratio %||% 1), height = settings$plot_size %||% 12, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
     on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
     grid::grid.newpage()
     grid::grid.draw(hm_obj$gtable)

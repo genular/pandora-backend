@@ -1,4 +1,15 @@
 #!/usr/bin/Rscript
+## Pin BLAS/OpenMP thread pools to 1 by default (only if unset) to prevent oversubscription
+for (.thr_var in c("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")) {
+    if (!nzchar(Sys.getenv(.thr_var, unset = ""))) {
+        .thr_val <- list("1")
+        names(.thr_val) <- .thr_var
+        do.call(Sys.setenv, .thr_val)
+        rm(.thr_val)
+    }
+}
+rm(.thr_var)
+
 suppressPackageStartupMessages(require(pacman, quietly = TRUE))
 
 ## Variables defined in this file should be always globally accessible in any other R file/script
@@ -10,8 +21,20 @@ args <- commandArgs(TRUE)
 SERVER_NAME <- args[1]
 SERVER_TYPES <- c("analysis", "plots")
 
-if(is.na(SERVER_NAME) || is.null(SERVER_NAME)){
+if(is.na(SERVER_NAME) || is.null(SERVER_NAME) || grepl("^--slot=[0-9]+$", SERVER_NAME)){
     SERVER_NAME <- "cron_analysis"
+}
+
+if (requireNamespace("data.table", quietly = TRUE)) {
+    .dt_env <- trimws(Sys.getenv("R_DATATABLE_NUM_THREADS", unset = ""))
+    if (!nzchar(.dt_env)) {
+        .dt_env <- trimws(Sys.getenv("PANDORA_DT_THREADS", unset = ""))
+    }
+    .dt_default <- if (identical(SERVER_NAME, "cron_analysis")) 1L else 2L
+    .dt_parsed <- suppressWarnings(as.integer(.dt_env))
+    .dt_threads <- if (length(.dt_parsed) == 1L && !is.na(.dt_parsed) && .dt_parsed >= 1L) .dt_parsed else .dt_default
+    data.table::setDTthreads(.dt_threads)
+    rm(.dt_env, .dt_default, .dt_parsed, .dt_threads)
 }
 
 pandoraConfig <- config::get(file = "config.yml")
@@ -100,6 +123,21 @@ pandora_cache_secret <- function() {
 TEMP_DIR <- pandora_resolve_runtime_dir()
 PLOTS_CACHE_DIR <- file.path(TEMP_DIR, "plots_cache")
 UPTIME_PID <- file.path(TEMP_DIR, paste0("uptime_", SERVER_NAME, ".pid"))
+if (identical(SERVER_NAME, "cron_analysis")) {
+    .cron_slot_raw <- trimws(Sys.getenv("PANDORA_CRON_SLOT", unset = ""))
+    if (!nzchar(.cron_slot_raw)) {
+        .cron_slot_arg <- grep("^--slot=[0-9]+$", args, value = TRUE)
+        if (length(.cron_slot_arg) >= 1L) {
+            .cron_slot_raw <- sub("^--slot=", "", .cron_slot_arg[1L])
+        }
+        rm(.cron_slot_arg)
+    }
+    .cron_slot_int <- suppressWarnings(as.integer(.cron_slot_raw))
+    if (length(.cron_slot_int) == 1L && !is.na(.cron_slot_int) && .cron_slot_int > 0L) {
+        UPTIME_PID <- file.path(TEMP_DIR, sprintf("uptime_cron_analysis_slot_%d.pid", .cron_slot_int))
+    }
+    rm(.cron_slot_raw, .cron_slot_int)
+}
 
 get_plots_cache_dir <- function(uid = NULL) {
     eff_uid <- if (!is.null(uid)) uid else getOption("pandora.current_uid", NULL)
@@ -130,6 +168,14 @@ p_load(DBI)
 p_load(pool)
 p_load(urltools)
 
+.db_pool_max_raw <- suppressWarnings(as.integer(trimws(Sys.getenv("PANDORA_R_DB_POOL_MAX", unset = ""))))
+.db_pool_max <- if (length(.db_pool_max_raw) == 1L && !is.na(.db_pool_max_raw)) {
+    as.integer(max(2L, min(16L, .db_pool_max_raw)))
+} else {
+    4L
+}
+rm(.db_pool_max_raw)
+
 databasePool <- pool::dbPool(
         drv = RMySQL::MySQL(), ## RMySQL::MySQL() --- RMariaDB::MariaDB()
         dbname = pandoraConfig$database$dbname,
@@ -137,7 +183,7 @@ databasePool <- pool::dbPool(
         port = pandoraConfig$database$port,
         username = pandoraConfig$database$user,
         password = pandoraConfig$database$password,
-        maxSize = if (SERVER_NAME %in% c("plots", "analysis")) 12L else 12L,
+        maxSize = .db_pool_max,
         idleTimeout = 3600000
 )
 

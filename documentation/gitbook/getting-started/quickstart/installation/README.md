@@ -5,7 +5,7 @@ description: "Install and run a persistent self-hosted PANDORA v2.1.0 instance w
 
 # Installation
 
-The supported way to self-host **PANDORA v2.1.0** is via the official all-in-one Docker image (`genular/pandora:latest`), built on `genular/base_image:master` (`Debian GNU/Linux 12 (bookworm)`). The image bundles Nginx, PHP 8.2, MariaDB 10.11, R 4.5.3, the 6-worker PM2 R Plumber pool, `cron`, and the compiled Vue 2 frontend inside a single container supervised by `supervisord`.
+The supported way to self-host **PANDORA v2.1.0** is via the official all-in-one Docker image (`genular/pandora:latest`), built on `genular/base_image:master` (`Debian GNU/Linux 12 (bookworm)`). The image bundles Nginx, PHP 8.2 (with OPcache), MariaDB 10.11, R 4.5.3, a cgroup-aware PM2 R Plumber pool (split across analysis, fast plots, and heavy plots), multi-slot `cron`, and the compiled Vue 2 frontend inside a single container supervised by `supervisord`.
 
 {% hint style="info" %}
 Only looking to try PANDORA without managing infrastructure? Use the hosted deployment at [https://pandora.atomic-lab.org](https://pandora.atomic-lab.org) and follow the [5-minute first analysis](../first-analysis-walkthrough.md).
@@ -25,8 +25,8 @@ By default, PANDORA exposes four HTTP ports (`3010–3013`) while keeping MariaD
 | :--- | :--- | :--- | :--- |
 | `3010` | `http://localhost:3010` | Frontend Web UI (`genular/pandora`) | Static Vue 2 bundle served by Nginx (`/var/www/genular/pandora/compiled/web`) |
 | `3011` | `http://localhost:3011` | Main REST API (`pandora-backend`) | PHP 8.2 / Slim API via Nginx → `unix:/run/php/php8.2-fpm.sock` |
-| `3012` | `http://localhost:3012` | Statistical Analysis API (`pandora-analysis`) | Nginx → `127.0.0.1:8181` (PM2 analysis pool: `8181–8182`) |
-| `3013` | `http://localhost:3013` | Plots & Diagnostics API (`pandora-plots`) | Nginx → `127.0.0.1:8184` (PM2 plots pool: `8184–8187`) |
+| `3012` | `http://localhost:3012` | Statistical Analysis API (`pandora-analysis`) | Nginx `pandora_analysis_pool` (`8181–8182`, overflow `8201+`) |
+| `3013` | `http://localhost:3013` | Plots & Diagnostics API (`pandora-plots`) | Nginx `pandora_plots_fast_pool` (`8184–8187`, overflow `8221+`) & `pandora_plots_heavy_pool` (`8251+`) |
 
 Three named Docker volumes persist code, backend configuration, database files, uploads, and private runtime scratch space across container restarts:
 
@@ -78,7 +78,7 @@ Omit `--env PANDORA_APP_KEY=...` on quick single-machine tests if you prefer PAN
 {% endtab %}
 
 {% tab title="Custom host ports (example: 4010–4013)" %}
-To bind PANDORA to alternate ports or hostnames, pass the matching `SERVER_*_URL` variables and `--publish` mappings. On startup, `entrypoint.sh` detects `SERVER_FRONTEND_URL`, `SERVER_BACKEND_URL`, and `SERVER_HOMEPAGE_URL`, rebuilds the frontend static bundle via Webpack, and updates `config.yml` and Nginx ports automatically (allow an extra 1–2 minutes on that launch):
+To bind PANDORA to alternate ports or hostnames, pass the matching `SERVER_*_URL` variables and `--publish` mappings. On startup, `entrypoint.sh` detects changes in `SERVER_*_URL` against its `.pandora_build_urls` stamp file, rebuilds the frontend static bundle via Webpack only when the URLs have changed (skipping redundant rebuilds on subsequent restarts), and updates `config.yml` and Nginx ports automatically (allow an extra 1–2 minutes when URLs change):
 
 {% code overflow="wrap" %}
 ```bash
@@ -136,7 +136,9 @@ No extra security environment variables are required for a standalone `http://lo
 | `PANDORA_APP_KEY` | Auto-generated in `config.yml` | Runtime | 32-byte symmetric key (`base64:...` or 64-character hex) for `AES-256-GCM` at-rest encryption (`enc:v1:...`) of stored per-user API keys (`users_details.llm_api_key` and personal API keys). Preserve this exact value across container recreations reusing `/mnt/usrdata/mysql`. |
 | `PANDORA_TRUSTED_PROXIES` | `127.0.0.1,::1` | Runtime | Comma-separated reverse-proxy IPs or CIDR ranges trusted to pass `X-Forwarded-For`, `X-Real-IP` (and `CF-Connecting-IP` when enabled). Example: `127.0.0.1,::1,172.18.0.0/16`. |
 | `PANDORA_TRUST_CLOUDFLARE_HEADERS` | `false` | Runtime | Boolean (`true` / `false`). Enable **only** when traffic is strictly terminated by Cloudflare Tunnel or a Cloudflare reverse proxy. |
-| `PANDORA_RUNTIME_PATH` | `/mnt/usrdata/runtime` (if mounted) else `/mnt/runtime` | Runtime | Private scratch/runtime root outside `/tmp` (created with `genular:www-data`, mode `2770`) holding `downloads`, `plots_cache`, `php_cache`, `php_sessions`, `uploads`, `locks`, and `extract`. |
+| `PANDORA_RUNTIME_PATH` | `/mnt/usrdata/runtime` (if mounted) else `/mnt/runtime` | Runtime | Private scratch/runtime root outside `/tmp` (created with `genular:www-data`, mode `2770`) holding `downloads`, `plots_cache`, `php_cache`, `php_sessions`, `uploads`, `locks`, `extract`, and the generated `worker_pool.json` manifest. |
+| `PANDORA_ANALYSIS_WORKERS`, `PANDORA_PLOTS_FAST_WORKERS`, `PANDORA_PLOTS_HEAVY_WORKERS`, `PANDORA_CRON_SLOTS` | Auto-sized from cgroup RAM/CPU | Runtime | Optional worker-count and concurrent SIMON training-slot overrides for `configure_runtime_pool.sh` and `ecosystem.config.js`. See [Docker configuration](docker-configuration.md) (and `documentation/docker_images/README_DOCKER.md`) for the three automatic resource tiers and per-pool core, DB pool, LRU cache, PHP-FPM, and MariaDB overrides. |
+| `PHP_FPM_MAX_CHILDREN`, `MARIADB_INNODB_BUFFER_POOL_SIZE`, `MARIADB_MAX_CONNECTIONS` | Auto-sized from cgroup RAM/CPU | Runtime | Optional PHP 8.2-FPM worker ceiling and MariaDB memory/connection overrides (`MARIADB_MAX_CONNECTIONS` is automatically raised when needed to stay above PHP-FPM, all R `dbPool` connections, cron slots, and headroom). |
 | `PANDORA_AGY_API_URL`, `PANDORA_AGY_API_SOCKET`, `PANDORA_AGY_API_BIN`, `PANDORA_AGY_API_KEY`, `PANDORA_AGY_API_ACCESS` | Unset (hidden in UI); access defaults to `all` | Runtime | Optional server-only bridge to a host `agy-api` daemon for the embedded AI Assistant (also reads `AGY_API_*` fallbacks or `default.security.agy_api_*` in `config.yml`). Example container bridge: `PANDORA_AGY_API_URL="http://host.docker.internal:8787"` with an appropriate `--add-host` route, or a mounted Unix socket via `PANDORA_AGY_API_SOCKET`. Set `PANDORA_AGY_API_ACCESS` to `all`, `admin` (Global Admins only), or `disabled`. When absent, the local provider stays hidden and users supply their own OpenAI-compatible HTTPS key. |
 | `MYSQL_ROOT_PASSWORD`, `MYSQL_APP_PASSWORD` | Random 48-char hex | **Base-image build only** | Optional overrides consumed only while running `documentation/docker_images/base_image/make_image.sh` / `debootstrap`. When unset, `debootstrap` writes random credentials into `/root/.my.cnf` and `/root/.my-app.cnf` (mode `0600`), restricts `root` and `genular` to `localhost`, and binds MariaDB to `127.0.0.1`. |
 
@@ -148,7 +150,7 @@ Each time the container starts, `/entrypoint.sh` and `supervisord`'s priority-1 
 2. **MariaDB initialization & loopback pinning:** Enforces `bind-address = 127.0.0.1` in `/etc/mysql/mariadb.conf.d/50-server.cnf`. When `/mnt/usrdata` is mounted for the first time, it copies `/var/lib/mysql` to `/mnt/usrdata/mysql` preserving ownership (`mysql:mysql`); on subsequent launches it reuses `/mnt/usrdata/mysql` untouched.
 3. **Configuration repair:** Calls `composer post-install` automatically whenever `config.yml` is absent, still contains placeholder secrets, or receives URL/security env overrides.
 4. **Automatic idempotent SQL migrations:** Starts `mariadb:mariadb_00`, waits up to 30 seconds for `mysqladmin ping`, and applies every `*.sql` file inside `documentation/installation/migrations/` in sorted lexical order (idempotent across fresh installs and upgrades reusing `/mnt/usrdata/mysql`).
-5. **R worker startup:** Once migrations finish, starts `pm2:pm2_00` (2 `pandora-analysis` workers + 4 `pandora-plots` workers). No extra R/Bioconductor, PHP, or Node packages are needed beyond the base image.
+5. **Dynamic pool sizing & R worker startup:** Runs `configure_runtime_pool.sh` to auto-size Nginx upstream pools (`/etc/nginx/conf.d/pandora-upstreams.conf`), PHP-FPM children and OPcache, MariaDB tuning drop-ins, multi-slot `/etc/cron.d/genular`, `/etc/pandora-pool.env`, and `<runtime_path>/worker_pool.json` from the container's cgroup v2/v1 CPU and memory limits, and starts `pm2:pm2_00` once migrations finish. No extra R/Bioconductor, PHP, or Node packages are needed beyond the base image.
 
 ## 7. Verify Services & Bootstrap the First Global Admin
 

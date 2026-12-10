@@ -32,14 +32,16 @@ bind-address		= 127.0.0.1
 #
 # * Fine Tuning
 #
-key_buffer_size		= 128M
+key_buffer_size		= 16M
 max_allowed_packet	= 512M
 thread_stack		= 192K
-thread_cache_size       = 8
+thread_cache_size       = 32
 # This replaces the startup script and checks MyISAM tables if needed
 # the first time they are touched
 myisam_recover_options  = BACKUP
-#max_connections        = 100
+max_connections         = 200
+tmp_table_size          = 64M
+max_heap_table_size     = 64M
 #table_cache            = 64
 #thread_concurrency     = 10
 
@@ -54,8 +56,9 @@ connect_timeout = 600
 #
 # * Query Cache Configuration
 #
+query_cache_type	= 0
 query_cache_limit	= 8M
-query_cache_size    = 128M
+query_cache_size	= 0
 
 #
 # * Logging and Replication
@@ -64,7 +67,7 @@ query_cache_size    = 128M
 # Be aware that this log type is a performance killer.
 # As of 5.1 you can enable the log at runtime!
 
-general_log = 1
+general_log = 0
 general_log_file        = /var/log/mysql/mysql.log
 
 #
@@ -94,6 +97,9 @@ max_binlog_size   = 100M
 #
 # InnoDB is enabled by default with a 10MB datafile in /var/lib/mysql/.
 # Read the manual for more InnoDB related options. There are many!
+# Overridden dynamically on container boot via /etc/mysql/mariadb.conf.d/99-pandora-tuning.cnf
+innodb_buffer_pool_size        = 512M
+innodb_flush_log_at_trx_commit = 2
 
 #
 # * Security Features

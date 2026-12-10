@@ -325,7 +325,9 @@ echo "Installation of basic dependencies END"
 mkdir -p "$rootfsDir/var/www/html"
 rm -f "$rootfsDir/var/www/html/genular-info.php"
 
+mkdir -p "$rootfsDir/etc/nginx/conf.d"
 cp "$rootfsDir/../../configs/etc/nginx/nginx.conf" "$rootfsDir/etc/nginx/nginx.conf"
+cp "$rootfsDir/../../configs/etc/nginx/conf.d/pandora-upstreams.conf" "$rootfsDir/etc/nginx/conf.d/pandora-upstreams.conf"
 cp "$rootfsDir/../../configs/etc/nginx/sites-available/default" "$rootfsDir/etc/nginx/sites-available/default"
 cp "$rootfsDir/../../configs/etc/nginx/sites-available/genular.conf" "$rootfsDir/etc/nginx/sites-available/genular.conf"
 
@@ -379,6 +381,9 @@ echo "Installation of advanced dependencies START"
 	apt-get install tk tcl tcl-dev libxml2-dev unzip zip
 
 	apt-get install libmagick++-dev
+
+	## System libraries for svglite, systemfonts, ragg, curl, and SVG rasterization
+	apt-get install libfontconfig1-dev libfreetype-dev libfribidi-dev libharfbuzz-dev libcairo2-dev libcurl4-openssl-dev librsvg2-bin
 
 	apt-get install cmake
 
@@ -437,13 +442,13 @@ echo "Installation of advanced dependencies START"
 	echo 'www-data ALL=(genular) NOPASSWD: /usr/bin/git, /usr/bin/yarn, /usr/bin/php8.2, /usr/local/bin/composer, /usr/bin/pm2' | sudo tee /etc/sudoers.d/www-data-genular
 	sudo chmod 440 /etc/sudoers.d/www-data-genular
 
-	echo 'www-data ALL=(root) NOPASSWD: /usr/local/bin/pm2' | sudo tee /etc/sudoers.d/www-data-pm2
+	echo 'www-data ALL=(root) NOPASSWD: /usr/local/bin/pm2 *' | sudo tee /etc/sudoers.d/www-data-pm2
 	sudo chmod 440 /etc/sudoers.d/www-data-pm2
 
 	echo 'www-data ALL=(root) NOPASSWD: /usr/sbin/nginx *' | sudo tee /etc/sudoers.d/www-data-nginx
 	sudo chmod 440 /etc/sudoers.d/www-data-nginx
 
-	echo 'www-data ALL=(root) NOPASSWD: /usr/bin/supervisorctl' | sudo tee /etc/sudoers.d/www-data-supervisorctl
+	echo 'www-data ALL=(root) NOPASSWD: /usr/bin/supervisorctl *' | sudo tee /etc/sudoers.d/www-data-supervisorctl
 	sudo chmod 440 /etc/sudoers.d/www-data-supervisorctl
 
 	## Socket location directory (inside chroot)
@@ -538,14 +543,18 @@ fi
 
 
 cp "$rootfsDir/../../configs/etc/php/8.2/fpm/php.ini" "$rootfsDir/etc/php/8.2/fpm/php.ini"
+mkdir -p "$rootfsDir/etc/php/8.2/fpm/pool.d"
+cp "$rootfsDir/../../configs/etc/php/8.2/pool.d/www.conf" "$rootfsDir/etc/php/8.2/fpm/pool.d/www.conf"
 
 mkdir -p "$rootfsDir/etc/php/8.2/fpm/conf.d"
 cat > "$rootfsDir/etc/php/8.2/fpm/conf.d/99-pandora.ini" <<'__PHP_INI__'
-; PANDORA hardened PHP-FPM defaults
+; PANDORA hardened PHP-FPM defaults & OPcache tuning
 display_errors = Off
 display_startup_errors = Off
 expose_php = Off
 cgi.fix_pathinfo = 0
+max_execution_time = 600
+memory_limit = 1G
 post_max_size = 128M
 upload_max_filesize = 128M
 session.cookie_httponly = 1
@@ -555,6 +564,13 @@ session.save_path = "/var/lib/php/sessions"
 ; Enable session.cookie_secure = 1 when serving strictly over HTTPS/TLS
 ; (left disabled by default because standalone Docker listens on http://localhost:3010)
 ; session.cookie_secure = 1
+
+opcache.enable = 1
+opcache.memory_consumption = 192
+opcache.interned_strings_buffer = 16
+opcache.max_accelerated_files = 20000
+opcache.revalidate_freq = 2
+opcache.validate_timestamps = 1
 __PHP_INI__
 chmod 0644 "$rootfsDir/etc/php/8.2/fpm/conf.d/99-pandora.ini"
 

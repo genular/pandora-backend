@@ -776,7 +776,7 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
             tmp_path <- tempfile(pattern = plot_unique_hash[["distribution_plot"]], tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
             message("==> Saving distribution plot to ", tmp_path)
             
-            svg(tmp_path, width = 12 * settings$aspect_ratio, height = 12, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+            pandora_open_svg(tmp_path, width = 12 * settings$aspect_ratio, height = 12, pointsize = 12, family = "Arial", bg = "white")
             tryCatch({
                 print(rendered_plot_matrix)
             }, finally = {

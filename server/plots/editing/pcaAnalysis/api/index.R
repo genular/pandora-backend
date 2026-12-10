@@ -49,7 +49,7 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
             dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0770")
             tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
             on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
-            saveRDS(obj, tmp_f)
+            saveRDS(obj, tmp_f, compress = FALSE)
             tryCatch(suppressWarnings(Sys.chmod(tmp_f, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             if (!file.rename(tmp_f, path)) {
                 file.copy(tmp_f, path, overwrite = TRUE)
@@ -63,7 +63,7 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
             dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0770")
             tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
             on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
-            save(data, file = tmp_f)
+            save(data, file = tmp_f, compress = FALSE)
             tryCatch(suppressWarnings(Sys.chmod(tmp_f, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             if (!file.rename(tmp_f, path)) {
                 file.copy(tmp_f, path, overwrite = TRUE)
@@ -362,7 +362,8 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
             }
         }
 
-        resp_cache_path <- file.path(cache_dir, paste0("pca_resp_v3_", digest::digest(cache_key_base, algo = "md5", serialize = FALSE), ".rds"))
+        pca_cache_hash <- digest::digest(cache_key_base, algo = "md5", serialize = FALSE)
+        resp_cache_path <- file.path(cache_dir, paste0("pca_resp_v3_", pca_cache_hash, ".rds"))
         if (isTRUE(force_refresh)) {
             if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
         } else if (file.exists(resp_cache_path)) {
@@ -372,6 +373,16 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
                 return(resp_check)
             }
         }
+
+        pca_lock_key <- paste0("pca_resp_v3_", pca_cache_hash)
+        run_pca_cold <- function() {
+            if (!isTRUE(force_refresh) && file.exists(resp_cache_path)) {
+                resp_check <- tryCatch(readRDS(resp_cache_path), error = function(e) NULL)
+                if (is.list(resp_check) && isTRUE(resp_check$success)) {
+                    print("==> Serving request response from cache (post-lock)")
+                    return(resp_check)
+                }
+            }
 
         selectedFilePath <- downloadDataset(selectedFileDetails[1,]$file_path)
         if (isFALSE(selectedFilePath) || is.na(selectedFilePath)) {
@@ -551,7 +562,7 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         ncp_safe <- max(2L, min(10L, ncol(input_data), nrow(input_data) - 1L))
 
         if(settings$analysis_method == "PCA"){
-            analysis_results <- PCA(input_data, scale.unit = scale.unit, ncp = ncp_safe, graph = FALSE)
+            analysis_results <- if (exists("pandora_fast_pca", mode = "function")) pandora_fast_pca(input_data, scale.unit = scale.unit, ncp = ncp_safe) else PCA(input_data, scale.unit = scale.unit, ncp = ncp_safe, graph = FALSE)
         }else if(settings$analysis_method == "MCA"){
             ## Convert to factors
             col_names <- names(input_data)
@@ -560,7 +571,7 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
             analysis_results <- MCA(input_data, ncp = ncp_safe, graph = FALSE)
         }else{
             settings$analysis_method <- "PCA"
-            analysis_results <- PCA(input_data, scale.unit = scale.unit, ncp = ncp_safe, graph = FALSE)
+            analysis_results <- if (exists("pandora_fast_pca", mode = "function")) pandora_fast_pca(input_data, scale.unit = scale.unit, ncp = ncp_safe) else PCA(input_data, scale.unit = scale.unit, ncp = ncp_safe, graph = FALSE)
         }
         print(paste("==> analysis completed"))
 
@@ -641,13 +652,47 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         }
         settings$axes <- c(pc_x, pc_y)
 
-        res.desc <- tryCatch(
-            dimdesc(analysis_results, axes = sort(unique(c(seq_len(min(2L, n_dims_avail)), settings$axes))), proba = 0.05),
-            error = function(e) {
-                cat("=====> WARNING: dimdesc failed:", conditionMessage(e), "\n")
-                NULL
+        axes_to_desc <- sort(unique(c(seq_len(min(2L, n_dims_avail)), settings$axes)))
+        res.desc <- tryCatch({
+            if (!identical(settings$analysis_method, "MCA") && ncol(input_data) > 250L &&
+                !is.null(analysis_results$call$X) && !is.null(analysis_results$ind$coord)) {
+                X_mat <- as.matrix(analysis_results$call$X)
+                if (!is.double(X_mat)) storage.mode(X_mat) <- "double"
+                if (nrow(X_mat) <= 2L) {
+                    NULL
+                } else {
+                    scores <- as.matrix(analysis_results$ind$coord[, axes_to_desc, drop = FALSE])
+                    r <- suppressWarnings(as.matrix(stats::cor(X_mat, scores, use = "pairwise.complete.obs")))
+                    df_t <- if (anyNA(X_mat)) {
+                        matrixStats::colSums2(is.finite(X_mat)) - 2L
+                    } else {
+                        rep.int(nrow(X_mat) - 2L, ncol(X_mat))
+                    }
+                    t_val <- r * sqrt(pmax(df_t, 0) / pmax(1 - r^2, 1e-300))
+                    p_val <- 2 * stats::pt(-abs(t_val), df = pmax(df_t, 1))
+                    feat_rn <- colnames(X_mat)
+                    desc_out <- list()
+                    for (k_ax in seq_along(axes_to_desc)) {
+                        r_col <- r[, k_ax]
+                        p_col <- p_val[, k_ax]
+                        keep <- which(df_t >= 1L & is.finite(r_col) & is.finite(p_col) & p_col < 0.05)
+                        if (length(keep) > 0L) {
+                            ord <- order(r_col[keep], decreasing = TRUE)
+                            sel <- keep[ord]
+                            mat <- cbind(correlation = r_col[sel], p.value = p_col[sel])
+                            rownames(mat) <- if (!is.null(feat_rn)) feat_rn[sel] else as.character(sel)
+                            desc_out[[paste0("Dim.", axes_to_desc[k_ax])]] <- list(quanti = mat)
+                        }
+                    }
+                    desc_out
+                }
+            } else {
+                dimdesc(analysis_results, axes = axes_to_desc, proba = 0.05)
             }
-        )
+        }, error = function(e) {
+            cat("=====> WARNING: dimdesc failed:", conditionMessage(e), "\n")
+            NULL
+        })
         print("=====> INFO: Dimension description DONE")
 
         if(settings$analysis_method == "PCA"){
@@ -988,7 +1033,7 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         final_response <- list(success = TRUE, message = res.data, details = res.info.response)
         tryCatch(safe_atomic_save_rds(final_response, resp_cache_path), error = function(e) NULL)
 
-        eig_pct <- tryCatch(as.numeric(res.info$eig[, 2]), error = function(e) numeric(0))
+        eig_pct <- tryCatch(as.numeric(eig.val[, 2]), error = function(e) numeric(0))
         var_txt <- if (length(eig_pct) >= 2L && all(is.finite(eig_pct[1:2]))) {
             sprintf(" (PC1: %.1f%%, PC2: %.1f%% variance)", eig_pct[1], eig_pct[2])
         } else {
@@ -1017,5 +1062,11 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         req$.pandora_logged_custom <- TRUE
 
         return(final_response)
+        }
+
+        if (exists("pandora_with_cache_lock", mode = "function")) {
+            return(pandora_with_cache_lock(lock_key = pca_lock_key, expr = run_pca_cold(), timeout_ms = 60000L))
+        }
+        return(run_pca_cold())
     }
 )

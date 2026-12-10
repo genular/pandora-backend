@@ -8,6 +8,55 @@
 #   - Searchable Holdout Sample Directory & Neutralized CSV Export
 # ==============================================================================
 
+pandora_interp_lapply <- function(items, fn, fork_safe = TRUE) {
+    n_items <- length(items)
+    if (n_items == 0L) {
+        return(list())
+    }
+    env_cores <- suppressWarnings(as.integer(Sys.getenv("PANDORA_MAX_CORES", "2"))[1L])
+    if (is.na(env_cores) || env_cores < 1L) env_cores <- 1L
+    max_c <- min(n_items, 4L, env_cores)
+    if (isTRUE(fork_safe) && !is.na(max_c) && max_c > 1L && n_items > 1L && identical(.Platform$OS.type, "unix")) {
+        res <- suppressWarnings(parallel::mclapply(
+            items,
+            function(it) {
+                tryCatch(
+                    list(ok = TRUE, val = fn(it)),
+                    error = function(e) list(ok = FALSE, err = conditionMessage(e))
+                )
+            },
+            mc.cores = max_c,
+            mc.set.seed = FALSE,
+            mc.preschedule = FALSE
+        ))
+        out <- vector("list", n_items)
+        for (i in seq_len(n_items)) {
+            el <- if (length(res) >= i) res[[i]] else NULL
+            if (is.null(el) || inherits(el, "try-error") || !is.list(el) || !identical(el$ok, TRUE)) {
+                val_i <- fn(items[[i]])
+            } else {
+                val_i <- el$val
+            }
+            if (is.null(val_i)) {
+                out[i] <- list(NULL)
+            } else {
+                out[[i]] <- val_i
+            }
+        }
+        return(out)
+    }
+    lapply(items, fn)
+}
+
+pandora_bundles_fork_safe <- function(bundles) {
+    if (length(bundles) == 0L || !exists("pandora_is_fork_safe_model", mode = "function")) {
+        return(FALSE)
+    }
+    all(vapply(bundles, function(b) {
+        pandora_is_fork_safe_model(b$rawFit %||% b$fit, b$method %||% b$methodId %||% "")
+    }, logical(1L)))
+}
+
 pandora_as_json_array <- function(x) {
     if (is.null(x) || length(x) == 0L) {
         return(list())
@@ -327,15 +376,24 @@ pandora_compute_1d_effects <- function(bundles, selected_features, settings = li
     if (max_ice > 120L) max_ice <- 120L
 
     by_model <- list()
-    csv_rows <- list()
+    tasks <- list()
 
-    for (b in bundles) {
+    for (bi in seq_along(bundles)) {
+        b <- bundles[[bi]]
         if (is.null(b$imlPredictor)) next
-        fr <- b$frames
-        model_feats <- intersect(selected_features, fr$modelInputCols)
-        feat_entries <- list()
-
+        by_model[[b$method]] <- list()
+        model_feats <- intersect(selected_features, b$frames$modelInputCols)
         for (feat_rem in model_feats) {
+            tasks[[length(tasks) + 1L]] <- list(b_idx = bi, feat_rem = feat_rem)
+        }
+    }
+
+    eval_1d_task <- function(task) {
+        b <- bundles[[task$b_idx]]
+        fr <- b$frames
+        feat_rem <- task$feat_rem
+        local_csv_rows <- list()
+
             disp_lbl <- unname(fr$renameDisplay[[feat_rem]])
             san_lbl <- unname(fr$renameSanitized[[feat_rem]])
             st <- fr$trainStats[[feat_rem]]
@@ -353,7 +411,7 @@ pandora_compute_1d_effects <- function(bundles, selected_features, settings = li
             )
 
             if (is.null(fe_pdp) || is.null(fe_pdp$results) || nrow(fe_pdp$results) == 0L) {
-                next
+                return(NULL)
             }
 
             res_df <- as.data.frame(fe_pdp$results, stringsAsFactors = FALSE)
@@ -520,7 +578,7 @@ pandora_compute_1d_effects <- function(bundles, selected_features, settings = li
                 )
             }))
 
-            feat_entries[[feat_rem]] <- list(
+            feat_entry <- list(
                 remapped = feat_rem,
                 original = san_lbl,
                 display = disp_lbl,
@@ -570,7 +628,7 @@ pandora_compute_1d_effects <- function(bundles, selected_features, settings = li
 
             # Append tidy CSV rows
             for (g_i in seq_len(n_grid)) {
-                csv_rows[[length(csv_rows) + 1L]] <- data.frame(
+                local_csv_rows[[g_i]] <- data.frame(
                     model = b$method,
                     feature = disp_lbl,
                     feature_id = feat_rem,
@@ -586,10 +644,19 @@ pandora_compute_1d_effects <- function(bundles, selected_features, settings = li
                     stringsAsFactors = FALSE
                 )
             }
-        }
-        by_model[[b$method]] <- feat_entries
+        list(method = b$method, feat_rem = feat_rem, entry = feat_entry, csv_rows = local_csv_rows)
     }
 
+    task_results <- pandora_interp_lapply(tasks, eval_1d_task, fork_safe = pandora_bundles_fork_safe(bundles))
+    csv_chunks <- list()
+    for (tr in task_results) {
+        if (is.null(tr)) next
+        by_model[[tr$method]][[tr$feat_rem]] <- tr$entry
+        if (length(tr$csv_rows) > 0L) {
+            csv_chunks[[length(csv_chunks) + 1L]] <- tr$csv_rows
+        }
+    }
+    csv_rows <- if (length(csv_chunks) > 0L) unlist(csv_chunks, recursive = FALSE) else list()
     csv_df <- if (length(csv_rows) > 0L) do.call(rbind, csv_rows) else data.frame()
     list(byModel = by_model, csvDf = csv_df)
 }
@@ -605,14 +672,12 @@ pandora_compute_2d_interactions <- function(bundles, selected_features, settings
     req_pair <- as.character(unlist(settings$interactionPair %||% character(0)))
     req_focal <- trimws(as.character(settings$focalFeature %||% "")[1L])
 
-    by_model <- list()
-    csv_rows <- list()
+    valid_bundles <- Filter(function(b) !is.null(b$imlPredictor) && length(b$frames$modelInputCols) >= 2L, bundles)
 
-    for (b in bundles) {
-        if (is.null(b$imlPredictor)) next
+    eval_2d_bundle <- function(b, parallelize_surfaces = FALSE) {
         fr <- b$frames
         cols <- fr$modelInputCols
-        if (length(cols) < 2L) next
+        local_csv_rows <- list()
 
         # Cap H-statistic screening predictor set to top 12 features so screening stays fast (<2s)
         cand_cols <- unique(c(intersect(selected_features, cols), head(b$rankedFeatures, 12L)))
@@ -785,8 +850,14 @@ pandora_compute_2d_interactions <- function(bundles, selected_features, settings
             )
         }
 
-        ale2_surf <- build_surface_payload("ale")
-        pdp2_surf <- build_surface_payload("pdp")
+        if (isTRUE(parallelize_surfaces)) {
+            surf_pair <- pandora_interp_lapply(c("ale", "pdp"), build_surface_payload, fork_safe = pandora_bundles_fork_safe(list(b)))
+            ale2_surf <- surf_pair[[1L]]
+            pdp2_surf <- surf_pair[[2L]]
+        } else {
+            ale2_surf <- build_surface_payload("ale")
+            pdp2_surf <- build_surface_payload("pdp")
+        }
 
         # Observed holdout sample coordinates for scatter overlay on 2D surface
         obs_idx <- seq_len(nrow(fr$evalX))
@@ -817,7 +888,7 @@ pandora_compute_2d_interactions <- function(bundles, selected_features, settings
 
         if (length(overall_h) > 0L) {
             for (oh in overall_h) {
-                csv_rows[[length(csv_rows) + 1L]] <- data.frame(
+                local_csv_rows[[length(local_csv_rows) + 1L]] <- data.frame(
                     model = b$method,
                     type = "overall_H",
                     feature_1 = oh$display,
@@ -829,7 +900,7 @@ pandora_compute_2d_interactions <- function(bundles, selected_features, settings
         }
         if (length(pairwise_h) > 0L) {
             for (ph in pairwise_h) {
-                csv_rows[[length(csv_rows) + 1L]] <- data.frame(
+                local_csv_rows[[length(local_csv_rows) + 1L]] <- data.frame(
                     model = b$method,
                     type = "pairwise_H",
                     feature_1 = ph$focalDisplay,
@@ -843,30 +914,56 @@ pandora_compute_2d_interactions <- function(bundles, selected_features, settings
         if (!is.null(ale2_surf)) ale2_surf$rawDf <- NULL
         if (!is.null(pdp2_surf)) pdp2_surf$rawDf <- NULL
 
-        by_model[[b$method]] <- list(
-            focalFeature = list(
-                remapped = feat1,
-                original = unname(fr$renameSanitized[[feat1]] %||% feat1),
-                display = unname(fr$renameDisplay[[feat1]] %||% feat1),
-                isNumeric = is_n1
+        list(
+            method = b$method,
+            entry = list(
+                focalFeature = list(
+                    remapped = feat1,
+                    original = unname(fr$renameSanitized[[feat1]] %||% feat1),
+                    display = unname(fr$renameDisplay[[feat1]] %||% feat1),
+                    isNumeric = is_n1
+                ),
+                partnerFeature = list(
+                    remapped = feat2,
+                    original = unname(fr$renameSanitized[[feat2]] %||% feat2),
+                    display = unname(fr$renameDisplay[[feat2]] %||% feat2),
+                    isNumeric = is_n2
+                ),
+                pairHScore = pair_h_val,
+                overallH = overall_h,
+                pairwiseH = pairwise_h,
+                surfaces = list(
+                    ale_2d = ale2_surf,
+                    pdp_2d = pdp2_surf
+                ),
+                observedPoints = obs_pts
             ),
-            partnerFeature = list(
-                remapped = feat2,
-                original = unname(fr$renameSanitized[[feat2]] %||% feat2),
-                display = unname(fr$renameDisplay[[feat2]] %||% feat2),
-                isNumeric = is_n2
-            ),
-            pairHScore = pair_h_val,
-            overallH = overall_h,
-            pairwiseH = pairwise_h,
-            surfaces = list(
-                ale_2d = ale2_surf,
-                pdp_2d = pdp2_surf
-            ),
-            observedPoints = obs_pts
+            csv_rows = local_csv_rows
         )
     }
 
+    bundle_results <- if (length(valid_bundles) > 1L) {
+        pandora_interp_lapply(
+            valid_bundles,
+            function(b) eval_2d_bundle(b, parallelize_surfaces = FALSE),
+            fork_safe = pandora_bundles_fork_safe(valid_bundles)
+        )
+    } else if (length(valid_bundles) == 1L) {
+        list(eval_2d_bundle(valid_bundles[[1L]], parallelize_surfaces = TRUE))
+    } else {
+        list()
+    }
+
+    by_model <- list()
+    csv_chunks <- list()
+    for (br in bundle_results) {
+        if (is.null(br)) next
+        by_model[[br$method]] <- br$entry
+        if (length(br$csv_rows) > 0L) {
+            csv_chunks[[length(csv_chunks) + 1L]] <- br$csv_rows
+        }
+    }
+    csv_rows <- if (length(csv_chunks) > 0L) unlist(csv_chunks, recursive = FALSE) else list()
     csv_df <- if (length(csv_rows) > 0L) do.call(rbind, csv_rows) else data.frame()
     list(byModel = by_model, csvDf = csv_df)
 }
@@ -953,12 +1050,11 @@ pandora_compute_global_attribution <- function(bundles, settings = list()) {
     if (is.na(tree_depth) || tree_depth < 2L) tree_depth <- 2L
     if (tree_depth > 4L) tree_depth <- 4L
 
-    by_model <- list()
-    csv_rows <- list()
+    valid_bundles <- Filter(function(b) !is.null(b$imlPredictor), bundles)
 
-    for (b in bundles) {
-        if (is.null(b$imlPredictor)) next
+    eval_global_bundle <- function(b, parallelize_surv = FALSE) {
         fr <- b$frames
+        local_csv_rows <- list()
 
         loss_name <- if (identical(b$outcomeMeta$outcomeMode, "classification")) {
             "Brier Score Loss Increase (MSE)"
@@ -980,7 +1076,16 @@ pandora_compute_global_attribution <- function(bundles, settings = list()) {
                 error = function(e) NA_real_
             )
             if (is.finite(base_cidx)) {
-                perm_rows <- lapply(fr$modelInputCols, function(cn) {
+                perm_fork_safe <- isTRUE(parallelize_surv) && pandora_bundles_fork_safe(list(b))
+                perm_rows <- pandora_interp_lapply(seq_along(fr$modelInputCols), function(fi) {
+                    cn <- fr$modelInputCols[fi]
+                    has_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+                    old_seed <- if (has_seed) base::get(".Random.seed", envir = .GlobalEnv, inherits = FALSE) else NULL
+                    on.exit({
+                        if (has_seed) assign(".Random.seed", old_seed, envir = .GlobalEnv)
+                        else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) rm(".Random.seed", envir = .GlobalEnv)
+                    }, add = TRUE)
+                    set.seed(3000L + as.integer(fi))
                     drops <- replicate(n_reps, {
                         x_p <- fr$evalX
                         x_p[[cn]] <- sample(x_p[[cn]])
@@ -999,7 +1104,7 @@ pandora_compute_global_attribution <- function(bundles, settings = list()) {
                         importance.95 = qs_d[3L],
                         stringsAsFactors = FALSE
                     )
-                })
+                }, fork_safe = perm_fork_safe)
                 fi_df <- do.call(rbind, perm_rows)
             }
         }
@@ -1048,7 +1153,7 @@ pandora_compute_global_attribution <- function(bundles, settings = list()) {
                     lossDropQ95 = pandora_safe_num(fi_df$importance.95[r_i], 5L),
                     normalizedScore = pandora_safe_num(norm_v, 2L)
                 )
-                csv_rows[[length(csv_rows) + 1L]] <- data.frame(
+                local_csv_rows[[length(local_csv_rows) + 1L]] <- data.frame(
                     model = b$method,
                     rank = r_i,
                     feature = disp_f,
@@ -1118,14 +1223,40 @@ pandora_compute_global_attribution <- function(bundles, settings = list()) {
             )
         }
 
-        by_model[[b$method]] <- list(
-            lossMetricLabel = loss_name,
-            effectiveFeatures80Pct = effective_k80,
-            permutationImportance = imp_rows,
-            surrogate = surrogate_payload
+        list(
+            method = b$method,
+            entry = list(
+                lossMetricLabel = loss_name,
+                effectiveFeatures80Pct = effective_k80,
+                permutationImportance = imp_rows,
+                surrogate = surrogate_payload
+            ),
+            csv_rows = local_csv_rows
         )
     }
 
+    bundle_results <- if (length(valid_bundles) > 1L) {
+        pandora_interp_lapply(
+            valid_bundles,
+            function(b) eval_global_bundle(b, parallelize_surv = FALSE),
+            fork_safe = pandora_bundles_fork_safe(valid_bundles)
+        )
+    } else if (length(valid_bundles) == 1L) {
+        list(eval_global_bundle(valid_bundles[[1L]], parallelize_surv = TRUE))
+    } else {
+        list()
+    }
+
+    by_model <- list()
+    csv_chunks <- list()
+    for (br in bundle_results) {
+        if (is.null(br)) next
+        by_model[[br$method]] <- br$entry
+        if (length(br$csv_rows) > 0L) {
+            csv_chunks[[length(csv_chunks) + 1L]] <- br$csv_rows
+        }
+    }
+    csv_rows <- if (length(csv_chunks) > 0L) unlist(csv_chunks, recursive = FALSE) else list()
     csv_df <- if (length(csv_rows) > 0L) do.call(rbind, csv_rows) else data.frame()
     list(byModel = by_model, csvDf = csv_df)
 }
@@ -1184,16 +1315,17 @@ pandora_compute_local_explanations <- function(bundles, settings = list()) {
     target_indices <- head(target_indices, 5L)
 
     by_model <- list()
-    csv_rows <- list()
+    explainers <- vector("list", length(bundles))
+    tasks <- list()
 
-    for (b in bundles) {
+    for (bi in seq_along(bundles)) {
+        b <- bundles[[bi]]
         if (is.null(b$imlPredictor)) next
         fr <- b$frames
 
         # Build LIME explainer once per model if needed
-        lime_explainer <- NULL
         if (run_lime) {
-            lime_explainer <- tryCatch(
+            explainers[[bi]] <- tryCatch(
                 suppressWarnings(lime::lime(fr$trainX, b$limeWrapped, bin_continuous = TRUE, n_bins = 4)),
                 error = function(e) {
                     tryCatch(suppressWarnings(lime::lime(fr$trainX, b$limeWrapped, bin_continuous = FALSE)), error = function(e2) NULL)
@@ -1201,8 +1333,22 @@ pandora_compute_local_explanations <- function(bundles, settings = list()) {
             )
         }
 
-        sample_explanations <- list()
+        by_model[[b$method]] <- list(
+            selectedSampleIds = pandora_as_json_array(fr$sampleIds[target_indices]),
+            samples = list()
+        )
         for (s_idx in target_indices) {
+            tasks[[length(tasks) + 1L]] <- list(b_idx = bi, s_idx = s_idx)
+        }
+    }
+
+    eval_local_task <- function(task) {
+        b <- bundles[[task$b_idx]]
+        fr <- b$frames
+        lime_explainer <- explainers[[task$b_idx]]
+        s_idx <- task$s_idx
+        local_csv_rows <- list()
+
             sid <- fr$sampleIds[s_idx]
             x_row <- fr$evalX[s_idx, , drop = FALSE]
             pred_val <- b$evalPreds[s_idx]
@@ -1246,7 +1392,8 @@ pandora_compute_local_explanations <- function(bundles, settings = list()) {
                     rem_count <- nrow(sh_df) - k_take
                     rem_phi <- if (rem_count > 0L) (target_delta - sum(top_sh$phi, na.rm = TRUE)) else 0
 
-                    contribs <- unname(lapply(seq_len(nrow(top_sh)), function(r_k) {
+                    contribs <- vector("list", nrow(top_sh))
+                    for (r_k in seq_len(nrow(top_sh))) {
                         f_rem <- as.character(top_sh$feature[r_k])
                         disp_f <- unname(fr$renameDisplay[[f_rem]] %||% f_rem)
                         raw_v <- x_row[[f_rem]][1L]
@@ -1256,7 +1403,7 @@ pandora_compute_local_explanations <- function(bundles, settings = list()) {
                             round(100 * mean(st$sortedValues <= as.numeric(raw_v)))
                         } else NULL
 
-                        csv_rows[[length(csv_rows) + 1L]] <<- data.frame(
+                        local_csv_rows[[length(local_csv_rows) + 1L]] <- data.frame(
                             model = b$method,
                             sample_id = sid,
                             method = "Shapley",
@@ -1269,7 +1416,7 @@ pandora_compute_local_explanations <- function(bundles, settings = list()) {
                             stringsAsFactors = FALSE
                         )
 
-                        list(
+                        contribs[[r_k]] <- list(
                             remapped = f_rem,
                             original = unname(fr$renameSanitized[[f_rem]] %||% f_rem),
                             display = disp_f,
@@ -1280,7 +1427,7 @@ pandora_compute_local_explanations <- function(bundles, settings = list()) {
                             phiSD = pandora_safe_num(sqrt(pmax(top_sh$phi.var[r_k] %||% 0, 0)), 6L),
                             isRemainder = FALSE
                         )
-                    }))
+                    }
 
                     if (rem_count > 0L) {
                         lbl_rem <- sprintf("Other %d features", rem_count)
@@ -1331,13 +1478,14 @@ pandora_compute_local_explanations <- function(bundles, settings = list()) {
                     icpt_l <- suppressWarnings(as.numeric(l_df$model_intercept[1L]))
                     mpred_l <- suppressWarnings(as.numeric(l_df$model_prediction[1L]))
 
-                    l_bars <- unname(lapply(seq_len(nrow(l_df)), function(r_k) {
+                    l_bars <- vector("list", nrow(l_df))
+                    for (r_k in seq_len(nrow(l_df))) {
                         f_rem <- as.character(l_df$feature[r_k])
                         disp_f <- unname(fr$renameDisplay[[f_rem]] %||% f_rem)
                         clean_desc <- pandora_replace_feature_tokens(l_df$feature_desc[r_k], fr$renameDisplay)
                         raw_v <- as.character(l_df$feature_value[r_k] %||% "")
 
-                        csv_rows[[length(csv_rows) + 1L]] <<- data.frame(
+                        local_csv_rows[[length(local_csv_rows) + 1L]] <- data.frame(
                             model = b$method,
                             sample_id = sid,
                             method = "LIME",
@@ -1350,7 +1498,7 @@ pandora_compute_local_explanations <- function(bundles, settings = list()) {
                             stringsAsFactors = FALSE
                         )
 
-                        list(
+                        l_bars[[r_k]] <- list(
                             remapped = f_rem,
                             original = unname(fr$renameSanitized[[f_rem]] %||% f_rem),
                             display = disp_f,
@@ -1358,7 +1506,7 @@ pandora_compute_local_explanations <- function(bundles, settings = list()) {
                             value = raw_v,
                             weight = pandora_safe_num(l_df$feature_weight[r_k], 6L)
                         )
-                    }))
+                    }
 
                     lime_payload <- list(
                         localR2 = pandora_safe_num(r2_l, 4L),
@@ -1370,23 +1518,32 @@ pandora_compute_local_explanations <- function(bundles, settings = list()) {
                 }
             }
 
-            sample_explanations[[sid]] <- list(
-                rowIndex = s_idx,
-                sampleId = sid,
-                trueOutcome = true_out,
-                prediction = pandora_safe_num(pred_val, 5L),
-                baselineMean = pandora_safe_num(b$predMean, 5L),
-                shapley = shap_payload,
-                lime = lime_payload
+            list(
+                method = b$method,
+                sid = sid,
+                entry = list(
+                    rowIndex = s_idx,
+                    sampleId = sid,
+                    trueOutcome = true_out,
+                    prediction = pandora_safe_num(pred_val, 5L),
+                    baselineMean = pandora_safe_num(b$predMean, 5L),
+                    shapley = shap_payload,
+                    lime = lime_payload
+                ),
+                csv_rows = local_csv_rows
             )
-        }
-
-        by_model[[b$method]] <- list(
-            selectedSampleIds = pandora_as_json_array(fr$sampleIds[target_indices]),
-            samples = sample_explanations
-        )
     }
 
+    task_results <- pandora_interp_lapply(tasks, eval_local_task, fork_safe = pandora_bundles_fork_safe(bundles))
+    csv_chunks <- list()
+    for (tr in task_results) {
+        if (is.null(tr)) next
+        by_model[[tr$method]]$samples[[tr$sid]] <- tr$entry
+        if (length(tr$csv_rows) > 0L) {
+            csv_chunks[[length(csv_chunks) + 1L]] <- tr$csv_rows
+        }
+    }
+    csv_rows <- if (length(csv_chunks) > 0L) unlist(csv_chunks, recursive = FALSE) else list()
     csv_df <- if (length(csv_rows) > 0L) do.call(rbind, csv_rows) else data.frame()
     list(byModel = by_model, csvDf = csv_df)
 }

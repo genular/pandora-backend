@@ -168,7 +168,10 @@ pandora$handle$plots$exploration$permutationChance <- expression(
         cache_dir <- get_plots_cache_dir(uid = req_uid)
         rds_path <- file.path(cache_dir, paste0("perm_chance_resp_v3_", cache_key, ".rds"))
 
-        if (!force_refresh && file.exists(rds_path)) {
+        try_read_cached <- function() {
+            if (isTRUE(force_refresh) || !file.exists(rds_path)) {
+                return(NULL)
+            }
             cached <- tryCatch(readRDS(rds_path), error = function(e) NULL)
             raw_csv_c <- if (is.list(cached) && is.character(cached$rawFoldsCsvHash) && nzchar(cached$rawFoldsCsvHash)) {
                 file.path(cache_dir, paste0(cached$rawFoldsCsvHash, ".csv"))
@@ -194,6 +197,17 @@ pandora$handle$plots$exploration$permutationChance <- expression(
                 }
                 return(list(success = TRUE, message = cached))
             }
+            NULL
+        }
+        cached_resp <- try_read_cached()
+        if (!is.null(cached_resp)) {
+            return(cached_resp)
+        }
+
+        pandora_with_cache_lock(paste0("perm_chance:", rds_path), {
+        cached_resp <- try_read_cached()
+        if (!is.null(cached_resp)) {
+            return(cached_resp)
         }
         if (force_refresh && file.exists(rds_path)) {
             try(unlink(rds_path), silent = TRUE)
@@ -458,5 +472,6 @@ pandora$handle$plots$exploration$permutationChance <- expression(
         )
         req$.pandora_logged_custom <- TRUE
         list(success = TRUE, message = out)
+        })
     }
 )

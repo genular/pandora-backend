@@ -7,7 +7,7 @@ description: "Administer users, invites, global SIMON queues, orphan storage, 24
 
 The **Administration Center** (`#/admin/index`) provides instance-wide governance, capacity diagnostics, and catalog management restricted strictly to **Global Administrators (`account_type = 1`)**. Standard users attempting to browse directly to `#/admin/index` are redirected automatically to `/401`.
 
-The page header displays a live **`R Pool: 6/6`** worker health pill (reporting `<online>/<total>` across the 2 analysis and 4 plots PM2 Plumber workers) and a global **`Refresh`** button. Six query-synced pill tabs organize administrative tasks (`?tab=overview|users|queues|storage|catalog|system`).
+The page header displays a live **`R Pool: <online>/<total>`** worker health pill (discovered dynamically from `<runtime_path>/worker_pool.json` and probed concurrently across all `analysis`, `plots · fast`, and `plots · heavy` PM2 Plumber workers) and a global **`Refresh`** button. Six query-synced pill tabs organize administrative tasks (`?tab=overview|users|queues|storage|catalog|system`).
 
 {% hint style="warning" %}
 Every privileged mutation performed inside the Administration Center — including user creation, role promotion, session revocation, password resets, orphan cleanup, catalog edits, and updates — is recorded in the persistent append-only audit log (`server/backend/source/logs/admin_audit.jsonl`).
@@ -24,14 +24,15 @@ The landing telemetry cockpit summarizes cluster health, storage consumption, an
   2. **`SIMON Tasks & Models`** — Instance-wide queue totals, active runs, and cumulative trained models.
   3. **`Workspace & Artifact Storage`** — Combined disk utilization bar spanning uploaded CSVs and serialized model artifacts.
   4. **`ML Packages & Catalog`** — Enabled versus registered SIMON learners and public catalog depth (for example, **`163 / 243`** — `Cls 129`, `Reg 94`, `Surv 4`, and **`24 Public DBs`**). *(Some caret engines support both classification and regression, so mode counts overlap.)*
-* **`R Compute & Visualization Worker Pool`:** Per-worker heartbeat cards for the PM2-managed R Plumber pool:
-  * **Analysis workers:** `pandora-analysis-1` and `pandora-analysis-2` on loopback ports `:8181–8182`.
-  * **Plots & Discovery workers:** `pandora-plots-1` through `pandora-plots-4` on loopback ports `:8184–8187`.
+* **`R Compute & Visualization Worker Pool`:** Responsive per-worker heartbeat cards discovered dynamically from `<runtime_path>/worker_pool.json` (showing each worker's tier label and per-worker `max_cores` tooltip):
+  * **`analysis` workers:** `pandora-analysis-*` starting on loopback ports `:8181–8182` (overflow `:8201+`).
+  * **`plots · fast` workers:** `pandora-plots-*` starting on loopback ports `:8184–8187` (overflow `:8221+`).
+  * **`plots · heavy` workers:** `pandora-plots-heavy-*` starting on loopback ports `:8251+` for isolated long-running compute plots.
 * **`User Storage & Compute Footprint`:** Ranked per-account breakdown of disk space and modeling footprint.
 * **`Recent SIMON Tasks Across Instance`:** Latest runs from all accounts with inline **`Inspect`** triggers and a jump to the full `SIMON Tasks` tab.
 * **`Recent Administrator Audit Trail`:** Most recent entries from `admin_audit.jsonl` with a shortcut to `System & Audit Log`.
 
-<figure><img src="../.gitbook/assets/admin-overview.png" alt="Administration Center Overview tab displaying four instance KPI cards, R Compute and Visualization Worker Pool health status, User Storage footprint, recent SIMON tasks, and recent audit trail"><figcaption><p>Administration Center → Overview showing cluster KPIs, the 6-worker R Plumber pool, user storage footprints, and recent activity.</p></figcaption></figure>
+<figure><img src="../.gitbook/assets/admin-overview.png" alt="Administration Center Overview tab displaying four instance KPI cards, R Compute and Visualization Worker Pool health status, User Storage footprint, recent SIMON tasks, and recent audit trail"><figcaption><p>Administration Center → Overview showing cluster KPIs, the dynamic R Plumber worker pool, user storage footprints, and recent activity.</p></figcaption></figure>
 
 ---
 
@@ -68,7 +69,7 @@ Monitor and govern modeling jobs submitted by every user inside the **`Global SI
 
 * **Search & filtering:** Filter cross-user runs by task ID, dataset/queue name, owner, task status (`0–8`), or outcome mode.
 * **`Permuted Null` tags:** Clearly identify queues carrying paired shuffled-label negative-control resamples.
-* **Stale stop-lock indicators & clearing:** Detects lingering `/tmp/stop_cron_analysis` cooperative stop locks left behind by interrupted jobs and exposes one-click lock removal so queued tasks resume cleanly.
+* **Stale stop-lock indicators & clearing:** Detects lingering cooperative stop locks in `<runtime_path>/locks/stop_cron_analysis_<id>` (and clears stale slot lease columns `claimed_by`, `claimed_at`, `heartbeat_at`, `lease_expires_at`) left behind by interrupted jobs, exposing one-click lock removal so queued tasks resume cleanly.
 * **`Inspect` (`SIMON Task Inspector` modal):** Opens a tabbed deep-inspection view containing **`Trained Models (N)`**, **`Dataset Splits (N)`**, **`Top Predictors (N)`**, and **`Execution Logs`**.
 * **`Explore` deep-link:** Jumps straight into Stage 3 Exploration for completed runs.
 * **Lifecycle controls:** Cooperatively **pause**, **resume**, or **cancel** active tasks, clear stale stop locks, or **delete** a task together with its serialized model artifacts.
