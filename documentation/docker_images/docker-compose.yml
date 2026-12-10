@@ -1,0 +1,47 @@
+# Standalone Docker Compose setup for PANDORA.
+#
+# Quick start:
+#   docker compose up -d
+#   # Open http://localhost:3010 (change ports/URLs via env vars or inline below)
+#
+# Custom port example (applied immediately at boot via runtime-config.js):
+#   PANDORA_FRONTEND_PORT=4310 PANDORA_BACKEND_PORT=4311 \
+#   PANDORA_ANALYSIS_PORT=4312 PANDORA_PLOTS_PORT=4313 \
+#   docker compose up -d
+#
+# Optional graceful backup while running:
+#   ./backup_pandora.sh pandora ./pandora-backups
+
+services:
+  pandora:
+    image: genular/pandora:latest
+    container_name: pandora
+    restart: unless-stopped
+    # Matches supervisord MariaDB stopwaitsecs=30 for clean InnoDB shutdown
+    stop_grace_period: 35s
+    ports:
+      - "${PANDORA_BIND_HOST:-127.0.0.1}:${PANDORA_FRONTEND_PORT:-3010}:${PANDORA_FRONTEND_PORT:-3010}"
+      - "${PANDORA_BIND_HOST:-127.0.0.1}:${PANDORA_BACKEND_PORT:-3011}:${PANDORA_BACKEND_PORT:-3011}"
+      - "${PANDORA_BIND_HOST:-127.0.0.1}:${PANDORA_ANALYSIS_PORT:-3012}:${PANDORA_ANALYSIS_PORT:-3012}"
+      - "${PANDORA_BIND_HOST:-127.0.0.1}:${PANDORA_PLOTS_PORT:-3013}:${PANDORA_PLOTS_PORT:-3013}"
+    environment:
+      IS_DOCKER: "true"
+      SERVER_FRONTEND_URL: "${SERVER_FRONTEND_URL:-http://localhost:${PANDORA_FRONTEND_PORT:-3010}}"
+      SERVER_HOMEPAGE_URL: "${SERVER_HOMEPAGE_URL:-http://localhost:${PANDORA_FRONTEND_PORT:-3010}}"
+      SERVER_BACKEND_URL: "${SERVER_BACKEND_URL:-http://localhost:${PANDORA_BACKEND_PORT:-3011}}"
+      SERVER_ANALYSIS_URL: "${SERVER_ANALYSIS_URL:-http://localhost:${PANDORA_ANALYSIS_PORT:-3012}}"
+      SERVER_PLOTS_URL: "${SERVER_PLOTS_URL:-http://localhost:${PANDORA_PLOTS_PORT:-3013}}"
+      # Uncomment to pin a specific timezone instead of inheriting /etc/localtime
+      # TZ: "UTC"
+    volumes:
+      - pandora_data:/mnt/usrdata
+      # Keep container timestamps aligned with the host OS
+      - /etc/localtime:/etc/localtime:ro
+      # Uncomment on Debian/Ubuntu Linux hosts that also provide /etc/timezone:
+      # - /etc/timezone:/etc/timezone:ro
+    # Recommended optional ceilings (PANDORA auto-sizes R workers, PHP-FPM, and MariaDB to match):
+    # mem_limit: 16g
+    # cpus: 8.0
+
+volumes:
+  pandora_data:

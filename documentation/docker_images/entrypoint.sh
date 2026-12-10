@@ -123,11 +123,19 @@ start_boot_page() {
 <title>Starting PANDORA...</title>
 <style>
   * { box-sizing: border-box; }
-  html, body {
+  html {
     margin: 0;
     min-height: 100%;
+    background: radial-gradient(circle at 50% 0%, #111827 0%, #000000 65%);
+    background-color: #000000;
+  }
+  body {
+    margin: 0;
+    width: 100%;
+    min-height: 100vh;
+    min-height: 100dvh;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
-    background: radial-gradient(circle at 20% 20%, #1e293b 0%, #0f172a 70%);
+    background: transparent;
     color: #0f172a;
     display: flex;
     align-items: center;
@@ -313,39 +321,96 @@ fi
 rm -f /var/www/html/genular-info.php
 rm -f "${BACKEND_DIR}/server/backend/public/downloads/"*.tar.gz
 
-# Rebuild frontend bundle only when specified SERVER_*_URL values differ from the baked stamp
+# Atomically write compiled/web/runtime-config.js so custom SERVER_*_URL overrides apply immediately without rebuilding Webpack
+write_runtime_frontend_config() {
+    local web_dir="${FRONTEND_DIR}/compiled/web"
+    local target_file="${web_dir}/runtime-config.js"
+    local tmp_file
+    [ -d "$web_dir" ] || return 0
+    tmp_file="$(mktemp "${web_dir}/.runtime-config.XXXXXX" 2>/dev/null)" || return 0
+    if [ -x /usr/bin/php8.2 ] && /usr/bin/php8.2 -r '
+        $entries = [
+            "frontend" => $argv[1] ?? "",
+            "backend" => $argv[2] ?? "",
+            "homepage" => $argv[3] ?? "",
+        ];
+        $server = [];
+        foreach ($entries as $key => $raw) {
+            $val = trim((string) $raw);
+            if ($val === "") {
+                continue;
+            }
+            if (preg_match("#\Ahttps?://[^\s<>\"\x27]+\z#i", $val) || (strpos($val, "/") === 0 && strpos($val, "//") !== 0 && !preg_match("/[\s<>\"\x27]/", $val))) {
+                $server[$key] = ($val === "/") ? "/" : rtrim($val, "/");
+            }
+        }
+        $payload = empty($server) ? new \stdClass() : ["server" => $server];
+        $json = json_encode(
+            $payload,
+            JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES
+        );
+        if (!is_string($json)) {
+            exit(1);
+        }
+        echo "window.__PANDORA_RUNTIME_CONFIG__ = " . $json . ";\n";
+    ' "${SERVER_FRONTEND_URL:-}" "${SERVER_BACKEND_URL:-}" "${SERVER_HOMEPAGE_URL:-}" > "$tmp_file"; then
+        chown genular:www-data "$tmp_file" 2>/dev/null || true
+        chmod 0644 "$tmp_file" 2>/dev/null || true
+        mv -f "$tmp_file" "$target_file" 2>/dev/null || rm -f "$tmp_file"
+        rm -f "${target_file}.gz" 2>/dev/null || true
+    else
+        rm -f "$tmp_file" 2>/dev/null || true
+    fi
+}
+
+# Inject custom SERVER_*_URL values via runtime-config.js whenever the baked bundle supports it;
+# only run yarn webpack:web:prod if the bundle is missing, predates runtime-config.js, or PANDORA_FORCE_FRONTEND_REBUILD=true.
 BUILD_URLS_STAMP="${FRONTEND_DIR}/compiled/web/.pandora_build_urls"
-if [ -n "$SERVER_FRONTEND_URL" ] && [ -n "$SERVER_BACKEND_URL" ] && [ -n "$SERVER_HOMEPAGE_URL" ]; then
+FRONTEND_INDEX="${FRONTEND_DIR}/compiled/web/index.html"
+FORCE_REBUILD="${PANDORA_FORCE_FRONTEND_REBUILD:-false}"
+NEED_WEBPACK_REBUILD=0
+if [ ! -f "$FRONTEND_INDEX" ]; then
+    NEED_WEBPACK_REBUILD=1
+elif [ "$FORCE_REBUILD" = "true" ] || [ "$FORCE_REBUILD" = "1" ]; then
+    NEED_WEBPACK_REBUILD=1
+elif [ -n "$SERVER_FRONTEND_URL" ] && [ -n "$SERVER_BACKEND_URL" ] && [ -n "$SERVER_HOMEPAGE_URL" ]; then
     DESIRED_BUILD_URLS="${SERVER_FRONTEND_URL}|${SERVER_BACKEND_URL}|${SERVER_HOMEPAGE_URL}"
     CURRENT_BUILD_URLS=""
     if [ -f "$BUILD_URLS_STAMP" ]; then
         CURRENT_BUILD_URLS="$(head -n 1 "$BUILD_URLS_STAMP" | tr -d '\r\n')"
     fi
-    if [ "$CURRENT_BUILD_URLS" = "$DESIRED_BUILD_URLS" ] && [ -f "${FRONTEND_DIR}/compiled/web/index.html" ]; then
-        echo "Frontend build URLs unchanged. Skipping yarn webpack rebuild."
-    else
-        echo "Running yarn with specified environment variables..."
-        write_startup_state "frontend_build" false false false false
-        start_boot_page "$SERVER_FRONTEND_URL"
+    if [ "$CURRENT_BUILD_URLS" != "$DESIRED_BUILD_URLS" ] && ! grep -q 'runtime-config\.js' "$FRONTEND_INDEX" 2>/dev/null; then
+        NEED_WEBPACK_REBUILD=1
+    fi
+fi
 
-        cd "$FRONTEND_DIR" || exit 1
-        if yarn run webpack:web:prod \
-            --isDemoServer=false \
-            --server_frontend="$SERVER_FRONTEND_URL" \
-            --server_backend="$SERVER_BACKEND_URL" \
-            --server_homepage="$SERVER_HOMEPAGE_URL"; then
-            mkdir -p "${FRONTEND_DIR}/compiled/web"
-            printf '%s\n' "$DESIRED_BUILD_URLS" > "$BUILD_URLS_STAMP"
-            chown -hR genular:www-data "/var/www/genular"
-            stop_boot_page
-        else
-            stop_boot_page
-            echo "ERROR: yarn webpack:web:prod failed." >&2
-            exit 1
-        fi
+if [ "$NEED_WEBPACK_REBUILD" -eq 1 ]; then
+    BUILD_FRONTEND_URL="${SERVER_FRONTEND_URL:-http://localhost:3010}"
+    BUILD_BACKEND_URL="${SERVER_BACKEND_URL:-http://localhost:3011}"
+    BUILD_HOMEPAGE_URL="${SERVER_HOMEPAGE_URL:-http://localhost:3010}"
+    echo "Running yarn webpack:web:prod to build frontend bundle..."
+    write_startup_state "frontend_build" false false false false
+    start_boot_page "$BUILD_FRONTEND_URL"
+
+    cd "$FRONTEND_DIR" || exit 1
+    if yarn run webpack:web:prod \
+        --isDemoServer=false \
+        --server_frontend="$BUILD_FRONTEND_URL" \
+        --server_backend="$BUILD_BACKEND_URL" \
+        --server_homepage="$BUILD_HOMEPAGE_URL"; then
+        mkdir -p "${FRONTEND_DIR}/compiled/web"
+        printf '%s|%s|%s\n' "$BUILD_FRONTEND_URL" "$BUILD_BACKEND_URL" "$BUILD_HOMEPAGE_URL" > "$BUILD_URLS_STAMP"
+        write_runtime_frontend_config
+        chown -hR genular:www-data "/var/www/genular"
+        stop_boot_page
+    else
+        stop_boot_page
+        echo "ERROR: yarn webpack:web:prod failed." >&2
+        exit 1
     fi
 else
-    echo "Environment variables for yarn not specified. Skipping yarn run."
+    write_runtime_frontend_config
+    echo "Applied frontend SERVER_*_URL via runtime-config.js (skipping yarn webpack rebuild)."
 fi
 
 # Ensure config.yml exists and contains generated non-placeholder salt, secret, app_key, and runtime_path

@@ -321,6 +321,69 @@ if [ "$DB_PING_OK" -eq 1 ] && [ -d "$MIGRATIONS_DIR" ] && [ -r "$CONFIG_FILE" ] 
 	' "$CONFIG_FILE" "${BACKEND_DIR}/server/backend/vendor/autoload.php" "$MIGRATIONS_DIR" || true
 fi
 
+# Release orphaned dataset_queue worker leases left behind by a prior container stop/crash (loopback DB only)
+if [ "$DB_PING_OK" -eq 1 ] && [ -x /usr/bin/php8.2 ] && [ -r "$CONFIG_FILE" ] && [ -r "${BACKEND_DIR}/server/backend/vendor/autoload.php" ]; then
+	/usr/bin/php8.2 -r '
+		$cfgFile = $argv[1];
+		$autoload = $argv[2];
+		require_once $autoload;
+		try {
+			$y = \Symfony\Component\Yaml\Yaml::parseFile($cfgFile);
+			$db = $y["default"]["database"] ?? [];
+			$host = trim((string)($db["host"] ?? "127.0.0.1"));
+			if (!in_array(strtolower($host), ["127.0.0.1", "localhost", "::1"], true)) {
+				exit(0);
+			}
+			$port = (int)($db["port"] ?? 3306);
+			$name = trim((string)($db["name"] ?? ($db["database"] ?? ($db["dbname"] ?? ""))));
+			$user = trim((string)($db["user"] ?? ($db["username"] ?? "")));
+			$pass = (string)($db["pass"] ?? ($db["password"] ?? ""));
+			if ($name === "" || $user === "") {
+				exit(0);
+			}
+			$dsn = strtolower($host) === "localhost"
+				? "mysql:host=localhost;dbname=" . $name . ";charset=utf8mb4"
+				: "mysql:host=" . $host . ";port=" . ($port > 0 ? $port : 3306) . ";dbname=" . $name . ";charset=utf8mb4";
+			$pdo = new \PDO($dsn, $user, $pass, [
+				\PDO::ATTR_TIMEOUT => 5,
+				\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
+				\PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_ASSOC,
+			]);
+			$colStmt = $pdo->query("SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '\''dataset_queue'\'' AND COLUMN_NAME = '\''claimed_by'\''");
+			$colRow = $colStmt ? $colStmt->fetch() : null;
+			if (!$colRow || (int)($colRow["cnt"] ?? 0) < 1) {
+				exit(0);
+			}
+			$myHost = (string)gethostname();
+			$rows = $pdo->query("SELECT id, claimed_by FROM dataset_queue WHERE status IN (1, 3, 4, 8) AND claimed_by IS NOT NULL")->fetchAll();
+			$releaseIds = [];
+			foreach ($rows as $row) {
+				$claim = trim((string)($row["claimed_by"] ?? ""));
+				$isAliveLocal = false;
+				if ($myHost !== "" && preg_match("/^(.+):slot[0-9]+:([0-9]+)$/", $claim, $m)) {
+					if ($m[1] === $myHost && (int)$m[2] > 0 && is_dir("/proc/" . (int)$m[2])) {
+						$isAliveLocal = true;
+					}
+				}
+				if (!$isAliveLocal) {
+					$releaseIds[] = (int)$row["id"];
+				}
+			}
+			if (!empty($releaseIds)) {
+				$upd = $pdo->prepare("UPDATE dataset_queue SET claimed_by = NULL, claimed_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL WHERE id = ? AND status IN (1, 3, 4, 8)");
+				$released = 0;
+				foreach ($releaseIds as $qid) {
+					$upd->execute([$qid]);
+					$released += $upd->rowCount();
+				}
+				fwrite(STDOUT, "[prepare_docker_storage] Released " . $released . " orphaned dataset_queue lease(s) from previous container run.\n");
+			}
+		} catch (\Throwable $e) {
+			fwrite(STDERR, "[prepare_docker_storage] Orphaned lease check skipped.\n");
+		}
+	' "$CONFIG_FILE" "${BACKEND_DIR}/server/backend/vendor/autoload.php" || true
+fi
+
 if [ "$DB_PING_OK" -eq 1 ]; then
 	write_startup_state "workers" true true true false
 else

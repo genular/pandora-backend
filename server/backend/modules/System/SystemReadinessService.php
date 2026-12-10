@@ -119,7 +119,7 @@ class SystemReadinessService
             $stage = $docker
                 ? self::pickStage($startupState, ['starting', 'frontend_build', 'storage', 'config'], 'config')
                 : 'config';
-            return self::buildResponse(false, $stage, false, false, false, false, 0, 0, 0, 0, 0, 0);
+            return self::buildResponse(false, $stage, false, false, false, false, false, 0, 0, 0, 0, 0, 0);
         }
 
         $dbCheck = self::probeDatabase($config);
@@ -137,6 +137,7 @@ class SystemReadinessService
         } else {
             $migrationsOk = true;
         }
+        $needsSetup = ($databaseOk && $migrationsOk) ? self::probeNeedsSetup($pdo) : false;
         $pdo = null;
 
         $targets = Helpers::resolveWorkerPoolTargets($config);
@@ -183,6 +184,7 @@ class SystemReadinessService
         return self::buildResponse(
             $ready,
             $stage,
+            $needsSetup,
             $databaseOk,
             $migrationsOk,
             $analysisOk,
@@ -202,6 +204,7 @@ class SystemReadinessService
     private static function buildResponse(
         bool $ready,
         string $stage,
+        bool $needsSetup,
         bool $databaseOk,
         bool $migrationsOk,
         bool $analysisOk,
@@ -220,6 +223,7 @@ class SystemReadinessService
                 'ready' => $ready,
                 'stage' => $safeStage,
                 'label' => self::STAGE_LABELS[$safeStage],
+                'needs_setup' => $needsSetup,
                 'services' => [
                     'database' => $databaseOk,
                     'migrations' => $migrationsOk,
@@ -350,6 +354,23 @@ class SystemReadinessService
                 . "OR (TABLE_NAME = 'models_packages' AND COLUMN_NAME = 'survival'))";
             $stmt = $pdo->query($sql);
             return $stmt !== false && (int) $stmt->fetchColumn() >= 2;
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * Return true only on a fresh installation with zero rows in `users`.
+     * Never exposes user counts or account metadata.
+     */
+    private static function probeNeedsSetup(?\PDO $pdo): bool
+    {
+        if ($pdo === null) {
+            return false;
+        }
+        try {
+            $stmt = $pdo->query('SELECT 1 FROM `users` LIMIT 1');
+            return $stmt !== false && $stmt->fetchColumn() === false;
         } catch (\Throwable $e) {
             return false;
         }
