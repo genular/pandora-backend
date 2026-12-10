@@ -293,8 +293,9 @@ if [ -z "$OUT_ROOT" ] && [ "$(id -u)" -eq 0 ] && [ -f "${ZONEINFO_DIR}/${RESOLVE
         fi
     fi
     # Remove legacy hardcoded image-build timezone entry if inherited from an older base image
-    for renv in /etc/R/Renviron /usr/local/lib/R/etc/Renviron /home/genular/.Renviron; do
-        if [ -f "$renv" ] && [ -w "$renv" ] && grep -qx 'TZ="Europe/Amsterdam"' "$renv" 2>/dev/null; then
+    r_home_dir="$(command -v R >/dev/null 2>&1 && R RHOME 2>/dev/null || true)"
+    for renv in /etc/R/Renviron /usr/local/lib/R/etc/Renviron "${r_home_dir:+${r_home_dir}/etc/Renviron}" /home/genular/.Renviron; do
+        if [ -n "$renv" ] && [ -f "$renv" ] && [ -w "$renv" ] && grep -qx 'TZ="Europe/Amsterdam"' "$renv" 2>/dev/null; then
             sed -i '/^TZ="Europe\/Amsterdam"$/d' "$renv" 2>/dev/null || true
         fi
     done
