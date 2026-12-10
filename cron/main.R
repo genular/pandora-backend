@@ -63,6 +63,16 @@ source("server/includes/header.R")
 source("cron/functions/database.R")
 source("cron/functions/helpers.R")
 source("cron/functions/batchAdjust.R")
+source("cron/functions/supervisor.R")
+
+BACKEND_ROOT_DIR <- normalizePath(getwd(), mustWork = TRUE)
+DEFAULT_LEASE_TTL_SEC <- 90L
+MAX_INTERRUPTED_ATTEMPTS <- suppressWarnings(as.integer(trimws(Sys.getenv("PANDORA_CRON_MAX_ATTEMPTS", "2")))[1L])
+if (is.na(MAX_INTERRUPTED_ATTEMPTS) || MAX_INTERRUPTED_ATTEMPTS < 1L) {
+    MAX_INTERRUPTED_ATTEMPTS <- 2L
+} else if (MAX_INTERRUPTED_ATTEMPTS > 5L) {
+    MAX_INTERRUPTED_ATTEMPTS <- 5L
+}
 
 ## Ensure UPTIME_PID is strictly slot-scoped regardless of header.R version
 slot_pid_suffix <- paste0("_slot_", CRON_SLOT, ".pid")
@@ -166,9 +176,12 @@ cron_kill_own_children <- function() {
 }
 
 cron_release_and_cleanup <- function(close_pool = FALSE) {
-    # Guard so forked doMC worker children never release the parent lease or delete its PID file
+    # Guard so child processes never release the parent lease or delete its PID file
     if (!identical(as.integer(Sys.getpid()), CRON_MASTER_PID)) {
         return(invisible(NULL))
+    }
+    if (exists("pandora_kill_active_isolated_worker", mode = "function")) {
+        try(pandora_kill_active_isolated_worker(grace_sec = 2), silent = TRUE)
     }
     if (!is.null(claimed_queue_id)) {
         qid_rel <- claimed_queue_id
@@ -208,14 +221,22 @@ close_cron_pool_and_quit <- function(status = 0L) {
     quit(save = "no", status = status)
 }
 
-ensure_queue_lease_or_exit <- function(ttl = 900L) {
+ensure_queue_lease_or_exit <- function(ttl = DEFAULT_LEASE_TTL_SEC) {
     if (isTRUE(isStandAlone) && !is.null(claimed_queue_id)) {
-        if (!isTRUE(db.apps.renewQueueLease(claimed_queue_id, WORKER_ID, lease_sec = ttl))) {
+        res <- db.apps.renewQueueLeaseDetailed(claimed_queue_id, WORKER_ID, lease_sec = ttl)
+        if (identical(res$state, "lost")) {
             cat(paste0(slot_prefix(), "Lease lost or queue paused/canceled; stopping slot cleanly\r\n"))
+            claimed_queue_id <<- NULL
             close_cron_pool_and_quit(0L)
         }
     }
     invisible(TRUE)
+}
+
+cron_global_deadline_exceeded <- function() {
+    if (!exists("queue_start_time", inherits = TRUE)) return(FALSE)
+    elapsed <- suppressWarnings(as.numeric(difftime(Sys.time(), queue_start_time, units = "secs")))
+    is.finite(elapsed) && elapsed >= globalTimeLimit
 }
 
 script.dir <- dirname(thisFileLocation())
@@ -257,7 +278,7 @@ if (isStandAlone == FALSE) {
     }
 
     ## Atomically claim next eligible queue with per-user fairness (silent early exit on idle tick)
-    serverData <- db.apps.claimNextQueue(WORKER_ID, initial_lease_sec = 900L)
+    serverData <- db.apps.claimNextQueue(WORKER_ID, initial_lease_sec = DEFAULT_LEASE_TTL_SEC)
     if (length(serverData) >= 1) {
         claimed_queue_id <- suppressWarnings(as.integer(serverData$queueID)[1L])
     }
@@ -273,42 +294,31 @@ owns_pid_file <- TRUE
 cat(paste0(slot_prefix(), "======> SIMON CRON: Processing queueID: ", serverData$queueID, " (worker=", WORKER_ID, ") <======\r\n"))
 pandora_ensure_telemetry_schema(databasePool)
 
-# for parallel CPU processing (loaded only when an active queue exists)
-p_load(doMC)
-p_load(caret)
-p_load(ggplot2)
-p_load(dplyr)
-
-source("cron/functions/resampleHelpers.R")
-source("cron/functions/caretPredict.R")
-source("cron/functions/postProcessModel.R")
-source("cron/functions/preProcessDataset.R")
-source("cron/functions/survivalModels.R")
-
+# Keep cron/main.R as a thin DB-only supervisor (zero ML packages, zero doMC forks).
+# Heavy modeling, survival fitting, and preprocessing/RFE run inside disposable isolated
+# child process groups via cron/functions/supervisor.R.
 maximum_memory <- getUseableFreeMemory(basePoint = 1000, systemReserved = 2000000)
 max_mem_env <- suppressWarnings(as.numeric(Sys.getenv("PANDORA_MAX_MEM_MB", "")))
 if (!is.na(max_mem_env) && max_mem_env > 0) {
     maximum_memory <- min(maximum_memory, max_mem_env)
 }
-## options(warn=0)
-options(max.print=1000000)
-options(stringsAsFactors=FALSE)
-##  Java - maximum size of memory allocation pool
-options(java.parameters=paste0("-Xmx",maximum_memory,"M"))
+options(max.print = 1000000)
+options(stringsAsFactors = FALSE)
+
+worker_mem_limit_mb <- pandora_resolve_worker_mem_limit_mb(max_mem_env_mb = if (is.finite(max_mem_env) && max_mem_env > 0) max_mem_env else NULL)
+java_child_mem_mb <- as.integer(max(256L, min(maximum_memory, if (worker_mem_limit_mb > 0L) floor(worker_mem_limit_mb * 0.75) else maximum_memory)))
 
 ghost_process <- FALSE
 
+cpu_cores <- parallel::detectCores(logical = FALSE)
+if (is.na(cpu_cores) || cpu_cores < 1) {
+    cpu_cores <- parallel::detectCores(logical = TRUE)
+}
+cpu_cores <- max(1L, as.integer(cpu_cores))
 
-setTimeLimit(cpu = globalTimeLimit, elapsed = globalTimeLimit, transient=FALSE)
-
-cpu_cores <- parallel::detectCores(logical=FALSE)
-cpu_cores <- as.numeric(cpu_cores)
-
-## Set max number of CPU cores to be used.
-## Note: if the underlying model also uses foreach, the## number of cores specified above will double (along with## the memory requirements)
-if(cpu_cores > 1 && cpu_cores <= 5){
-    CORES <- cpu_cores - 1
-}else{
+if (cpu_cores > 1L && cpu_cores <= 5L) {
+    CORES <- cpu_cores - 1L
+} else {
     CORES <- cpu_cores
 }
 max_cores_env <- suppressWarnings(as.numeric(Sys.getenv("PANDORA_MAX_CORES", "")))
@@ -316,26 +326,27 @@ if (!is.na(max_cores_env) && max_cores_env >= 1) {
     CORES <- min(CORES, as.integer(max_cores_env))
 }
 
-cat(paste0(slot_prefix(), "===> INFO: Starting PANDORA analysis with ", CORES, " CPU cores and ", maximum_memory, " MB allocated (worker=", WORKER_ID, ")\r\n"))
+cat(paste0(
+    slot_prefix(),
+    "===> INFO: Starting PANDORA isolated supervisor with ", CORES,
+    " worker core(s), child RAM ceiling ", ifelse(worker_mem_limit_mb > 0L, paste0(worker_mem_limit_mb, " MB"), "unlimited"),
+    ", max interrupted attempts=", MAX_INTERRUPTED_ATTEMPTS,
+    " (worker=", WORKER_ID, ")\r\n"
+))
 
 queue_start_time <- Sys.time()
+locks_dir_global <- file.path(TEMP_DIR, "locks")
+create_directory(locks_dir_global)
+queue_stop_flag_file <- file.path(locks_dir_global, paste0("stop_cron_analysis_", as.integer(serverData$queueID)))
+step_scratch_root <- file.path(TEMP_DIR, "cron_data")
+create_directory(step_scratch_root)
 
-# Pin BLAS/OpenMP/data.table threads before forking doMC workers to avoid post-fork contention/deadlocks
-if (!is.na(CORES) && CORES > 1L) {
-    Sys.setenv(
-        OPENBLAS_NUM_THREADS = "1",
-        OMP_NUM_THREADS = "1",
-        MKL_NUM_THREADS = "1",
-        BLIS_NUM_THREADS = "1",
-        VECLIB_MAXIMUM_THREADS = "1"
-    )
-    if (requireNamespace("data.table", quietly = TRUE)) {
-        try(data.table::setDTthreads(1L), silent = TRUE)
+check_active_queue_lease <- function() {
+    if (!isTRUE(isStandAlone) || is.null(claimed_queue_id)) {
+        return(list(state = "ok", queue_status = 4L, deleted = FALSE))
     }
+    db.apps.renewQueueLeaseDetailed(claimed_queue_id, WORKER_ID, lease_sec = DEFAULT_LEASE_TTL_SEC)
 }
-
-# set up the parallel CPU processing
-registerDoMC(CORES)
 
 ## Slot-scoped PID gate and UPTIME_PID write already executed around queue acquisition above.
 
@@ -382,7 +393,8 @@ if (isTRUE(isStandAlone) && !is.null(claimed_queue_id)) {
 } else {
     updateDatabaseField("dataset_queue", "status", queue_status, "id", serverData$queueID)
 }
-db.apps.pandora.recoverOrphanedRunningModels(serverData$queueID)
+db.apps.pandora.recoverOrphanedRunningResamples(serverData$queueID, max_attempts = MAX_INTERRUPTED_ATTEMPTS)
+db.apps.pandora.recoverOrphanedRunningModels(serverData$queueID, max_attempts = MAX_INTERRUPTED_ATTEMPTS)
 
 ## If more than 1 server is started for specific dataset one must wait while 
 ## 1st one makes train and test partitions and save them into database, 
@@ -431,32 +443,138 @@ generateData <- function(serverData, failed_ids = integer(0), max_wait_retries =
                 break
             }
             if(serverData$internalServerID == 0 && (is.null(datasets[[d]]$remotePathTrain) || is.na(datasets[[d]]$remotePathTrain))){
+                if (cron_global_deadline_exceeded()) {
+                    cat(paste0(slot_prefix(), "===> INFO: Global slot runtime window reached prior to preprocessing Split #", rid, "; yielding cleanly for next tick.\r\n"))
+                    close_cron_pool_and_quit(0L)
+                }
+                if (isTRUE(isStandAlone) && file.exists(queue_stop_flag_file)) {
+                    cat(paste0(slot_prefix(), "===> INFO: Stop flag detected before preprocessing Split #", rid, "; pausing cleanly.\r\n"))
+                    db.apps.updateQueueStatusIfOwned(serverData$queueID, WORKER_ID, 7L, require_active = TRUE)
+                    invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
+                    close_cron_pool_and_quit(0L)
+                }
                 pp_raw_to <- suppressWarnings(as.integer(datasets[[d]]$modelProcessingTimeLimit %||% 300L)[1L])
-                pp_lease_ttl <- max(if (is.na(pp_raw_to) || pp_raw_to <= 0L) 600L else pp_raw_to + 300L, 900L)
-                ensure_queue_lease_or_exit(pp_lease_ttl)
-                cat(paste0(slot_prefix(), "===> INFO: Generating Train and Test data resampleID: ", rid, "  \r\n"))
+                if (is.na(pp_raw_to) || pp_raw_to <= 0L) pp_raw_to <- 300L
+                is_rfe_split <- identical(suppressWarnings(as.integer(datasets[[d]]$resampleDataSource)[1L]), 0L)
+                pp_env_name <- if (is_rfe_split) "PANDORA_RFE_TIMEOUT_SEC" else "PANDORA_PREPROCESS_TIMEOUT_SEC"
+                pp_env_val <- suppressWarnings(as.integer(trimws(Sys.getenv(pp_env_name, "")))[1L])
+                pp_timeout_sec <- if (!is.na(pp_env_val) && pp_env_val >= 30L) {
+                    pp_env_val
+                } else if (is_rfe_split) {
+                    3600L
+                } else {
+                    max(600L, pp_raw_to * 2L)
+                }
+                ensure_queue_lease_or_exit(DEFAULT_LEASE_TTL_SEC)
+                pp_attempt <- db.apps.pandora.incrementResampleAttempt(rid)
+                cat(paste0(slot_prefix(), "===> INFO: Generating Train and Test data resampleID: ", rid, " (isolated, timeout=", pp_timeout_sec, "s, attempt=", pp_attempt, ")\r\n"))
                 pp_t0 <- proc.time()[["elapsed"]]
-                preProcessStatus <- tryCatch(
-                    preProcessDataset(datasets[[d]]),
-                    error = function(e) {
-                        cat(paste0("===> ERROR: preProcessDataset threw error for resampleID ", rid, ": ", conditionMessage(e), "\r\n"))
-                        updateDatabaseField("dataset_resamples", "status", 6, "id", rid)
-                        appendDatabaseFiled("dataset_resamples", "error", conditionMessage(e), "id", rid)
-                        pandora_log_user(
-                            uid = datasets[[d]]$userID,
-                            channel = "simon",
-                            level = "ERROR",
-                            scope = paste0("Queue #", serverData$queueID, " / Split #", rid),
-                            event = "simon.split.error",
-                            message = paste0("Failed to partition/preprocess Split #", rid, ": ", conditionMessage(e)),
-                            duration_ms = round((proc.time()[["elapsed"]] - pp_t0) * 1000),
-                            meta = list(queueID = as.integer(serverData$queueID), resampleID = as.integer(rid))
-                        )
-                        FALSE
-                    }
+                pp_started_iso <- format(as.POSIXct(Sys.time(), tz = "UTC"), "%Y-%m-%dT%H:%M:%SZ")
+                pp_stage_init <- if (is_rfe_split) "rfe" else "preprocessing"
+                pp_step_dir <- file.path(step_scratch_root, sprintf("cron_step_q%d_r%d_prep_p%d", as.integer(serverData$queueID), rid, CRON_MASTER_PID))
+                dir.create(pp_step_dir, recursive = TRUE, showWarnings = FALSE, mode = "0700")
+                pp_in_rds <- file.path(pp_step_dir, "step_in.rds")
+                pp_out_rds <- file.path(pp_step_dir, "step_out.rds")
+                pp_stage_file <- file.path(pp_step_dir, "stage.txt")
+                pp_log_file <- file.path(pp_step_dir, "worker.log")
+                saveRDS(list(dataset = datasets[[d]], cores = CORES, java_mem_mb = java_child_mem_mb), file = pp_in_rds, compress = FALSE)
+
+                pp_step_res <- pandora_run_isolated_step(
+                    worker_script = file.path(BACKEND_ROOT_DIR, "cron", "run_preprocess_worker.R"),
+                    worker_args = c(paste0("--slot=", CRON_SLOT), pp_in_rds, pp_out_rds, pp_stage_file),
+                    stage_file = pp_stage_file,
+                    log_file = pp_log_file,
+                    backend_dir = BACKEND_ROOT_DIR,
+                    runtime_dir = TEMP_DIR,
+                    timeout_sec = pp_timeout_sec,
+                    initial_stage = pp_stage_init,
+                    mem_limit_mb = worker_mem_limit_mb,
+                    stop_flag_file = if (isTRUE(isStandAlone)) queue_stop_flag_file else NULL,
+                    check_lease_fn = check_active_queue_lease,
+                    on_progress_fn = function(info) {
+                        now_iso <- format(as.POSIXct(Sys.time(), tz = "UTC"), "%Y-%m-%dT%H:%M:%SZ")
+                        db.apps.pandora.updateQueueProgress(serverData$queueID, list(
+                            queueID = as.integer(serverData$queueID),
+                            workerPid = CRON_MASTER_PID,
+                            updatedAt = now_iso,
+                            heartbeatAt = now_iso,
+                            active = list(
+                                resampleID = rid,
+                                label = if (is_rfe_split) "Feature selection (RFE)" else "Dataset preprocessing",
+                                internalId = pp_stage_init,
+                                stage = info$stage,
+                                startedAt = pp_started_iso,
+                                elapsedMs = info$elapsed_ms,
+                                rssMb = info$rss_mb,
+                                peakRssMb = info$peak_rss_mb,
+                                memoryLimitMb = info$memory_limit_mb,
+                                timeoutSec = as.integer(pp_timeout_sec),
+                                childPid = info$child_pid,
+                                attempt = as.integer(pp_attempt),
+                                isolated = TRUE
+                            )
+                        ))
+                    },
+                    extra_env = c(PANDORA_R_DB_POOL_MAX = "2")
                 )
-                if(isFALSE(preProcessStatus)){
-                    cat(paste0("===> ERROR: Cannot preProcess resample: ",rid,", removing it from processing..\r\n"))
+
+                pp_out <- if (isTRUE(pp_step_res$ok) && file.exists(pp_out_rds)) {
+                    tryCatch(readRDS(pp_out_rds), error = function(e) list(ok = FALSE, error = conditionMessage(e)))
+                } else {
+                    NULL
+                }
+                try(unlink(pp_step_dir, recursive = TRUE, force = TRUE), silent = TRUE)
+
+                if (!is.null(pp_step_res$kill_reason) && pp_step_res$kill_reason %in% c("paused", "canceled", "deleted", "lease_lost")) {
+                    kr <- pp_step_res$kill_reason
+                    cat(paste0(slot_prefix(), "===> INFO: Isolated preprocessing stopped for resampleID ", rid, " (reason=", kr, ")\r\n"))
+                    if (identical(kr, "paused")) {
+                        try(dbExecute(databasePool, sqlInterpolate(
+                            databasePool,
+                            if (isTRUE(.pandora_cron_db_state$attempt_cols_enabled)) {
+                                "UPDATE `dataset_resamples` SET `status` = 2, `attempt_count` = GREATEST(0, `attempt_count` - 1), `updated` = NOW() WHERE `id` = ?rid AND `ufid_train` IS NULL;"
+                            } else {
+                                "UPDATE `dataset_resamples` SET `status` = 2, `updated` = NOW() WHERE `id` = ?rid AND `ufid_train` IS NULL;"
+                            },
+                            rid = rid
+                        )), silent = TRUE)
+                        db.apps.updateQueueStatusIfOwned(serverData$queueID, WORKER_ID, 7L, require_active = TRUE)
+                        invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
+                    } else if (identical(kr, "lease_lost") || identical(kr, "deleted")) {
+                        claimed_queue_id <<- NULL
+                    }
+                    close_cron_pool_and_quit(0L)
+                }
+
+                preProcessStatus <- FALSE
+                pp_err_msg <- NULL
+                if (is.list(pp_out) && isTRUE(pp_out$ok)) {
+                    preProcessStatus <- TRUE
+                } else if (is.list(pp_out) && !is.null(pp_out$error) && nzchar(as.character(pp_out$error))) {
+                    pp_err_msg <- as.character(pp_out$error)
+                } else if (!isTRUE(pp_step_res$ok)) {
+                    pp_err_msg <- pp_step_res$error_message %||% "Isolated preprocessing worker terminated unexpectedly."
+                } else {
+                    pp_err_msg <- "Preprocessing did not generate valid train/test partitions."
+                }
+
+                if (isFALSE(preProcessStatus)) {
+                    if (nzchar(pp_step_res$log_tail %||% "")) {
+                        cat(paste0(slot_prefix(), "===> WORKER LOG TAIL (resampleID=", rid, "):\n", pp_step_res$log_tail, "\n"))
+                    }
+                    cat(paste0(slot_prefix(), "===> ERROR: Cannot preProcess resample: ", rid, " (", pp_err_msg, ")\r\n"))
+                    updateDatabaseField("dataset_resamples", "status", 6, "id", rid)
+                    appendDatabaseFiled("dataset_resamples", "error", pp_err_msg, "id", rid)
+                    pandora_log_user(
+                        uid = datasets[[d]]$userID,
+                        channel = "simon",
+                        level = "ERROR",
+                        scope = paste0("Queue #", serverData$queueID, " / Split #", rid),
+                        event = "simon.split.error",
+                        message = paste0("Failed to partition/preprocess Split #", rid, ": ", substr(pandora_sanitize_log(pp_err_msg), 1L, 300L)),
+                        duration_ms = round((proc.time()[["elapsed"]] - pp_t0) * 1000),
+                        meta = list(queueID = as.integer(serverData$queueID), resampleID = as.integer(rid), errorCode = pp_step_res$error_code %||% "PREPROCESS_FAILED")
+                    )
                     datasets[[d]]$status <- FALSE
                     failed_ids <- unique(c(failed_ids, rid))
                     next()
@@ -470,7 +588,7 @@ generateData <- function(serverData, failed_ids = integer(0), max_wait_retries =
                         message = sprintf(
                             "Created leak-free train/test partitions for Split #%d%s",
                             as.integer(rid),
-                            if (identical(as.integer(datasets[[d]]$resampleDataSource), 0L)) " (+ Recursive Feature Elimination)" else if (identical(as.integer(datasets[[d]]$resampleDataSource), 3L)) " [Permuted Null]" else ""
+                            if (is_rfe_split) " (+ Recursive Feature Elimination)" else if (identical(as.integer(datasets[[d]]$resampleDataSource), 3L)) " [Permuted Null]" else ""
                         ),
                         duration_ms = round((proc.time()[["elapsed"]] - pp_t0) * 1000),
                         meta = list(queueID = as.integer(serverData$queueID), resampleID = as.integer(rid))
@@ -529,9 +647,10 @@ compute_trimmed_eta_ms <- function(durations_ms, remaining_slots) {
     as.integer(round(stats::median(d) * rem))
 }
 
-emit_queue_progress <- function(active_info = NULL, final_override = FALSE, lease_sec = 900L, skip_lease_renew = FALSE) {
+emit_queue_progress <- function(active_info = NULL, final_override = FALSE, lease_sec = DEFAULT_LEASE_TTL_SEC, skip_lease_renew = FALSE) {
     if (!isTRUE(final_override) && !isTRUE(skip_lease_renew) && isTRUE(isStandAlone) && !is.null(claimed_queue_id)) {
-        if (!isTRUE(db.apps.renewQueueLease(claimed_queue_id, WORKER_ID, lease_sec = lease_sec))) {
+        lres <- db.apps.renewQueueLeaseDetailed(claimed_queue_id, WORKER_ID, lease_sec = lease_sec)
+        if (identical(lres$state, "lost")) {
             return(invisible(FALSE))
         }
     }
@@ -569,6 +688,7 @@ emit_queue_progress <- function(active_info = NULL, final_override = FALSE, leas
 
     payload <- list(
         queueID = as.integer(serverData$queueID),
+        workerPid = CRON_MASTER_PID,
         startedAt = queue_started_at,
         updatedAt = now_iso,
         heartbeatAt = now_iso,
@@ -829,28 +949,19 @@ for (dataset in datasets) {
 
     ## list of models that are completely unsupported
     models_restrict <- c("null", "mxnet")
-    core_protected_packages <- c(
-        "base", "stats", "utils", "methods", "graphics", "grDevices", "datasets",
-        "caret", "dplyr", "ggplot2", "doMC", "foreach", "iterators", "parallel",
-        "lattice", "DBI", "pool", "RMySQL", "pROC", "PRROC", "pacman", "config",
-        "urltools", "data.table", "jsonlite", "tibble", "tidyr", "reshape2",
-        "digest", "stringr", "rlang", "R.utils", "RCurl", "mime",
-        "glmnet", "survival", "RANN", "FNN", "pls"
-    )
-    loaded_libraries_for_model <- c()
     queue_deleted <- FALSE
 
-    cat(paste0("===> INFO: Starting to process models for the resample \n"))
-    ## Loop all user selected methods and make models
+    cat(paste0(slot_prefix(), "===> INFO: Starting to process models for the resample (isolated per-model workers)\n"))
+    ## Loop all user selected methods and run each inside a disposable OS-isolated child process group
     for (model in rev(models_to_process)) {
+        if (cron_global_deadline_exceeded()) {
+            cat(paste0(slot_prefix(), "===> INFO: Global slot runtime window reached; yielding remaining models for next tick.\r\n"))
+            close_cron_pool_and_quit(0L)
+        }
         ## Checks if user requested to stop current running task
         if(isStandAlone == TRUE){
-            locks_dir <- file.path(TEMP_DIR, "locks")
-            create_directory(locks_dir)
-            stop_flag_file <- file.path(locks_dir, paste0("stop_cron_analysis_", as.integer(serverData$queueID)))
-            if(file.exists(stop_flag_file)){ 
+            if(file.exists(queue_stop_flag_file)){ 
                 cat(paste0(slot_prefix(), "======> INFO: Stopping current running task (stop flag detected) \r\n"))
-                ## At this stage status of the queue should be changed to 7 - User paused
                 queue_status <- 7
                 paused_ok <- if (!is.null(claimed_queue_id)) {
                     db.apps.updateQueueStatusIfOwned(serverData$queueID, WORKER_ID, queue_status, require_active = TRUE)
@@ -858,7 +969,7 @@ for (dataset in datasets) {
                     updateDatabaseField("dataset_queue", "status", queue_status, "id", serverData$queueID)
                     TRUE
                 }
-                invisible(file.remove(stop_flag_file))
+                invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
                 if (isTRUE(paused_ok)) {
                     pandora_log_user(
                         uid = dataset$userID,
@@ -866,7 +977,7 @@ for (dataset in datasets) {
                         level = "WARN",
                         scope = paste0("Queue #", serverData$queueID),
                         event = "simon.worker.paused",
-                        message = paste0("Paused SIMON Task #", serverData$queueID, " after completing in-flight step"),
+                        message = paste0("Paused SIMON Task #", serverData$queueID),
                         meta = list(queueID = as.integer(serverData$queueID))
                     )
                     emit_queue_progress(NULL, skip_lease_renew = TRUE)
@@ -875,7 +986,6 @@ for (dataset in datasets) {
                     db.apps.releaseQueueLease(claimed_queue_id, WORKER_ID)
                     claimed_queue_id <- NULL
                 }
-
                 cat(paste0(slot_prefix(), "======> INFO: Deleting UPTIME_PID file and exiting \r\n"))
                 close_cron_pool_and_quit(0L)
             }
@@ -918,8 +1028,7 @@ for (dataset in datasets) {
             model_details$process_timeout <- min(3600, max(10, raw_timeout))
         }
         cat(paste0(slot_prefix(), "===> INFO: Setting model processing timeout limit to: ", model_details$process_timeout, " seconds \r\n"))
-        model_lease_ttl <- max(as.integer(model_details$process_timeout %||% 300L) + 300L, 900L)
-        ensure_queue_lease_or_exit(model_lease_ttl)
+        ensure_queue_lease_or_exit(DEFAULT_LEASE_TTL_SEC)
 
         model_details$model_specific_args <- NULL
         ## Interface can be formula or matrix
@@ -956,124 +1065,125 @@ for (dataset in datasets) {
         }
 
         cat(paste0(slot_prefix(), "===> INFO: STARTING Model: ", paste0(model_details$internal_id, " ", model_details$id, " S: ", dataset$samples_total, " F: ", length(pred_cols)), " analysis at: ", model_time_start, "\r\n"))
-        is_loaded <- TRUE
-        failed_package <- NULL
-        model_info <- NULL
-
-        if (is_survival) {
-            if (!isSurvivalEngine(model) || !isTRUE(suppressWarnings(as.integer(model_details$survival)) == 1L)) {
-                cat(paste0("===> WARNING: Skipping non-survival package in survival mode: ", model, "\r\n"))
-                mark_model_skipped("UNSUPPORTED", paste0("Model '", model, "' does not support survival analysis mode."))
-                next()
-            }
-            problemType <- "survival"
-            model_details$prob <- FALSE
-            model_details$interface <- "survival"
-        } else {
-            model_info_list <- caret::getModelInfo(model = model_details$internal_id, regex = FALSE)
-            if (is.null(model_info_list) || length(model_info_list) == 0 || is.null(model_info_list[[1]])) {
-                cat(paste0("===> ERROR: SKIPPING Unknown caret model: ", model_details$internal_id, "\r\n"))
-                mark_model_skipped("UNSUPPORTED", paste0("Unknown caret model: ", as.character(model_details$internal_id[1L])))
-                next()
-            }
-            model_info <- model_info_list[[1]]
-
-            if (is_regression) {
-                if (("Regression" %!in% model_info$type) || !isTRUE(suppressWarnings(as.integer(model_details$regression)) == 1L)) {
-                    cat(paste0("===> WARNING: Skipping non-regression package in regression mode: ", model, "\r\n"))
-                    mark_model_skipped("UNSUPPORTED", paste0("Model '", model, "' does not support regression analysis mode."))
-                    next()
-                }
-                problemType <- "regression"
-                model_details$prob <- FALSE
-                formula_reg_models <- c("lm", "lmStepAIC", "glm", "glmStepAIC", "rlm", "gam", "gamLoess", "gamSpline", "earth", "mars", "brnn")
-                model_details$interface <- if (model %in% formula_reg_models) "formula" else "matrix"
-            } else {
-                problemType <- "classification"
-                if("Classification" %!in% model_info$type){
-                    problemType <- "regression"
-                }
-                if(is.null(model_info$prob) || !is.function(model_info$prob)){
-                    model_details$prob <- FALSE
-                }
-                if(problemType == "regression"){
-                    model_details$interface <- "formula"
-                }
-            }
+        if (nrow(model_details) < 1L) {
+            cat(paste0(slot_prefix(), "===> WARNING: Missing package metadata for model '", model, "'; skipping.\r\n"))
+            next()
         }
 
         ## Check if specific model for current feature set is already processed
-        model_processed <- db.apps.checkIfModelProcessed(dataset$resampleID, model_details$id)
-        if(model_processed == TRUE){
-            cat(paste0("===> INFO: SKIPPING Model is already processed. Model: ", model_details$internal_id, "\r\n"))
+        model_processed <- db.apps.checkIfModelProcessed(dataset$resampleID, model_details$id[1L])
+        if (isTRUE(model_processed)) {
+            cat(paste0(slot_prefix(), "===> INFO: SKIPPING Model is already processed. Model: ", model_details$internal_id[1L], "\r\n"))
             next()
         }
+
         ## Check if Queue Task still exists (if user deleted a queue while processing was running stop immediately)
         queue_exsist <- db.apps.checkIfQueueExsist(serverData$queueID)
-        if(queue_exsist == FALSE){
-            cat(paste0("===> INFO: Queue not found in database. Stopping model processing\r\n"))
+        if (isFALSE(queue_exsist)) {
+            cat(paste0(slot_prefix(), "===> INFO: Queue not found in database. Stopping model processing\r\n"))
             queue_deleted <- TRUE
             break()
         }
-        
-        ### Remove previously loaded model-specific libraries (never detach core framework packages)
-        if(length(loaded_libraries_for_model) > 0){
-            detachable <- setdiff(unique(loaded_libraries_for_model), core_protected_packages)
-            if (length(detachable) > 0) {
-                cat(paste0("===> INFO: Unloading packages of previous model: ", paste(detachable, collapse = ","), " \r\n"))
-                for (prev_package in detachable) {
-                    try(detach_package(prev_package, character.only = TRUE), silent = TRUE)
-                }
-            }
-            loaded_libraries_for_model <- c()
-        }
-        if(!is.null(model_info) && !is.null(model_info$library)){
-            ## Try to load ALL required model libraries; if ANY fails, mark is_loaded <- FALSE
-            for (package in unique(c(model_info$library))) {
-                if(package %!in% (.packages())){
-                    cat(paste0("===> WARNING: Package is not loaded: ",package," - trying to load it \r\n"))
 
-                    if (!is.character(package) || length(package) != 1L || is.na(package) || !grepl("^[A-Za-z0-9._-]+$", package)) {
-                        cat("===> ERROR: Rejected invalid R package identifier; skipping model \r\n")
-                        is_loaded <- FALSE
-                        failed_package <- as.character(package)[1L]
-                        break()
-                    }
-                    if (!require(package, character.only=TRUE, quietly=TRUE, warn.conflicts=FALSE)) {
-                        cat(paste0("===> ERROR: Required R package '", package, "' is not pre-installed. Runtime installation from GitHub is disabled for security; install the package offline/via image build.\r\n"))
-                        is_loaded <- FALSE
-                        failed_package <- package
-                        break()
-                    }else{
-                        cat(paste0("===> SUCCESS: Package is successfully loaded: ",package," \r\n"))
-                        if (package %!in% core_protected_packages) {
-                            loaded_libraries_for_model <- c(loaded_libraries_for_model, package)
-                        }
-                    }
-                }
-            }
-        }
-
-        if(isFALSE(is_loaded)){
-            cat(paste0("===> ERROR: SKIPPING Package libraries could not be loaded, skipping: ", failed_package, " \r\n"))
-            pkg_skip_msg <- sprintf("Skipped %s - R dependency '%s' is unavailable on this worker", as.character(model_details$internal_id[1L]), as.character(failed_package))
-            pandora_log_user(
-                uid = dataset$userID,
-                channel = "simon",
-                level = "WARN",
-                scope = paste0("Queue #", serverData$queueID, " / Split #", dataset$resampleID),
-                event = "simon.model.pkg_missing",
-                message = pkg_skip_msg,
-                meta = list(queueID = as.integer(serverData$queueID), resampleID = as.integer(dataset$resampleID))
-            )
-            mark_model_skipped("PKG_MISSING", pkg_skip_msg)
-            next()
-        }
         model_display_label <- if (!is.null(model_details$label) && nzchar(as.character(model_details$label[1L]))) {
             paste0(as.character(model_details$label[1L]), " (", as.character(model_details$internal_id[1L]), ")")
         } else {
             as.character(model_details$internal_id[1L])
         }
+
+        prev_attempts <- db.apps.pandora.getModelAttemptCount(dataset$resampleID, model_details$id[1L])
+        if (prev_attempts >= MAX_INTERRUPTED_ATTEMPTS) {
+            max_att_msg <- sprintf(
+                "Model exceeded maximum interrupted worker attempts (%d/%d) and was marked failed to prevent an infinite retry loop.",
+                as.integer(prev_attempts),
+                as.integer(MAX_INTERRUPTED_ATTEMPTS)
+            )
+            cat(paste0(slot_prefix(), "===> ERROR: ", model, " - ", max_att_msg, "\r\n"))
+            db.apps.pandora.markModelStage(
+                dataset$resampleID,
+                model_details$id[1L],
+                status = 0L,
+                stage = "failed",
+                error_code = "WORKER_CRASH",
+                error_msg = max_att_msg
+            )
+            pandora_log_user(
+                uid = dataset$userID,
+                channel = "simon",
+                level = "WARN",
+                scope = paste0("Queue #", serverData$queueID, " / Split #", dataset$resampleID),
+                event = "simon.model.failed",
+                message = sprintf("Model %s failed - %s", model_display_label, max_att_msg),
+                meta = list(
+                    queueID = as.integer(serverData$queueID),
+                    resampleID = as.integer(dataset$resampleID),
+                    errorCode = "WORKER_CRASH"
+                )
+            )
+            emit_queue_progress(NULL)
+            next()
+        }
+        current_attempt <- as.integer(prev_attempts) + 1L
+
+        ensure_queue_lease_or_exit(DEFAULT_LEASE_TTL_SEC)
+        ## Reserve models.id and atomically increment attempt_count BEFORE spawning the disposable worker
+        reserved_model_id <- db.apps.pandora.markModelStage(
+            dataset$resampleID,
+            model_details$id[1L],
+            status = 2L,
+            stage = "loading",
+            increment_attempt = TRUE
+        )
+
+        cleanup_partial_model_files <- function(mid, path_details_obj = NULL) {
+            candidates <- character(0)
+            if (!is.null(mid) && !is.na(mid) && suppressWarnings(as.integer(mid)) > 0L) {
+                models_dir <- file.path(JOB_DIR, "models")
+                base_rdata <- paste0("modelID_", model, "_", as.integer(mid), ".RData")
+                p_init <- file.path(models_dir, base_rdata)
+                md5_name <- digest::digest(base_rdata, algo = "md5", serialize = FALSE)
+                p_ren <- file.path(models_dir, md5_name)
+                p_gz <- paste0(p_ren, ".tar.gz")
+                candidates <- c(candidates, p_init, p_ren, p_gz)
+            }
+            if (is.list(path_details_obj)) {
+                for (k in c("path_initial", "renamed_path", "gzipped_path")) {
+                    v <- path_details_obj[[k]]
+                    if (is.character(v) && length(v) == 1L && nzchar(v)) {
+                        candidates <- c(candidates, v)
+                    }
+                }
+            }
+            for (fp in unique(candidates)) {
+                if (file.exists(fp)) {
+                    try(file.remove(fp), silent = TRUE)
+                }
+            }
+            invisible(TRUE)
+        }
+
+        make_active_info <- function(stage_name, rss_mb = NULL, peak_rss_mb = NULL, child_pid = NULL) {
+            info_obj <- list(
+                resampleID = as.integer(dataset$resampleID),
+                mpid = as.integer(model_details$id[1L]),
+                model = as.character(model_details$internal_id[1L]),
+                internalId = as.character(model_details$internal_id[1L]),
+                label = as.character(model_display_label),
+                stage = as.character(stage_name),
+                startedAt = format(as.POSIXct(model_time_start, tz = "UTC"), "%Y-%m-%dT%H:%M:%SZ"),
+                elapsedMs = as.integer(calculateTimeDifference(model_time_start, unit = "ms")),
+                memoryLimitMb = as.integer(worker_mem_limit_mb),
+                timeoutSec = as.integer(round(model_details$process_timeout)),
+                attempt = as.integer(current_attempt),
+                isolated = TRUE
+            )
+            if (!is.null(rss_mb) && !is.na(rss_mb)) info_obj$rssMb <- as.integer(rss_mb)
+            if (!is.null(peak_rss_mb) && !is.na(peak_rss_mb)) info_obj$peakRssMb <- as.integer(peak_rss_mb)
+            if (!is.null(child_pid) && !is.na(child_pid)) info_obj$childPid <- as.integer(child_pid)
+            info_obj
+        }
+
+        attempt_note <- if (current_attempt > 1L) sprintf(" [attempt %d/%d]", current_attempt, as.integer(MAX_INTERRUPTED_ATTEMPTS)) else ""
         pandora_log_user(
             uid = dataset$userID,
             channel = "simon",
@@ -1081,399 +1191,393 @@ for (dataset in datasets) {
             scope = paste0("Queue #", serverData$queueID, " / Split #", dataset$resampleID),
             event = "simon.model.start",
             message = sprintf(
-                "Training %s on %d samples x %d features (%s)",
+                "Training %s on %d samples x %d features (%s)%s",
                 model_display_label,
                 nrow(modelData$training),
                 length(pred_cols),
-                ds_tag
+                ds_tag,
+                attempt_note
             ),
             meta = list(queueID = as.integer(serverData$queueID), resampleID = as.integer(dataset$resampleID))
         )
-        cat(paste0("===> INFO: Model Training Start: ",model_details$internal_id," Interface: ",model_details$interface," problemType: ",problemType," <=== \r\n"))
+        emit_queue_progress(make_active_info("loading"), lease_sec = DEFAULT_LEASE_TTL_SEC)
 
-        ## Define results variables
-        trainingVariableImportance <- NULL
-        predictionObject <- NULL
-        predictionProcessed <- NULL
-        AUROC <- NULL
-        prAUC <- NULL
-
-        predictionPostResample <- NULL
-        predictionConfusionMatrix <- NULL
-        survEval <- NULL
-
-        make_active_info <- function(stage_name) {
-            list(
-                resampleID = as.integer(dataset$resampleID),
-                mpid = as.integer(model_details$id[1L]),
-                model = as.character(model_details$internal_id[1L]),
-                label = as.character(model_display_label),
-                stage = as.character(stage_name),
-                startedAt = format(as.POSIXct(model_time_start, tz = "UTC"), "%Y-%m-%dT%H:%M:%SZ"),
-                elapsedMs = as.integer(calculateTimeDifference(model_time_start, unit = "ms"))
-            )
+        step_dir <- file.path(
+            step_scratch_root,
+            sprintf("cron_step_q%d_r%d_m%d_p%d", as.integer(serverData$queueID), as.integer(dataset$resampleID), as.integer(model_details$id[1L]), CRON_MASTER_PID)
+        )
+        if (dir.exists(step_dir)) {
+            try(unlink(step_dir, recursive = TRUE, force = TRUE), silent = TRUE)
         }
-        ensure_queue_lease_or_exit(model_lease_ttl)
-        db.apps.pandora.markModelStage(dataset$resampleID, model_details$id[1L], status = 2L, stage = "training")
-        emit_queue_progress(make_active_info("training"), lease_sec = model_lease_ttl)
+        dir.create(step_dir, recursive = TRUE, showWarnings = FALSE, mode = "0700")
+        step_in_rds <- file.path(step_dir, "step_in.rds")
+        step_out_rds <- file.path(step_dir, "step_out.rds")
+        step_stage_file <- file.path(step_dir, "stage.txt")
+        step_log_file <- file.path(step_dir, "worker.log")
 
-        if (problemType == "survival") {
-            trainModel <- trainSurvivalModel(
-                modelData$training,
-                model_name = model_details$internal_id,
-                outcome_col = dataset$outcome,
-                time_col = dataset$survivalTime,
-                features = pred_cols,
-                preProcess = dataset$preProcess,
-                groupVec = train_groups,
-                timeout_sec = model_details$process_timeout,
-                batch_spec = batch_spec
+        step_input <- list(
+            java_mem_mb = java_child_mem_mb,
+            model_details = model_details,
+            is_survival = is_survival,
+            is_regression = is_regression,
+            modelData = modelData,
+            dataset = dataset,
+            pred_cols = pred_cols,
+            train_groups = train_groups,
+            train_levels = train_levels,
+            outcome_mapping = outcome_mapping,
+            batch_spec = batch_spec,
+            batch_meta_train = batch_meta_train,
+            batch_meta_test = batch_meta_test,
+            batch_method_eff = batch_method_eff,
+            batch_col_eff = batch_col_eff,
+            batch_cov_cols = batch_cov_cols,
+            train_orig_idx = train_orig_idx,
+            test_orig_idx = test_orig_idx,
+            server_selected_options = serverData$selectedOptions,
+            job_dir = JOB_DIR,
+            reserved_model_id = reserved_model_id,
+            cores = CORES
+        )
+        saveRDS(step_input, file = step_in_rds, compress = FALSE)
+
+        post_train_grace_sec <- min(300, max(120, round(model_details$process_timeout * 0.5)))
+        last_db_stage <- "loading"
+        cat(paste0(
+            slot_prefix(),
+            sprintf(
+                "===> INFO: Dispatching isolated worker for %s (modelID=%s, timeout=%ds, post_grace=%ds, mem_limit=%dMB, attempt=%d)\r\n",
+                model,
+                ifelse(is.na(reserved_model_id), "NA", as.character(reserved_model_id)),
+                as.integer(round(model_details$process_timeout)),
+                as.integer(post_train_grace_sec),
+                as.integer(worker_mem_limit_mb),
+                as.integer(current_attempt)
             )
-            if (isTRUE(trainModel$status)) {
-                db.apps.pandora.markModelStage(dataset$resampleID, model_details$id[1L], status = 2L, stage = "evaluating")
-                emit_queue_progress(make_active_info("evaluating"))
-                trainingVariableImportance <- extractSurvivalVarImportance(trainModel$data)
-                predictionObject <- predictSurvivalModel(trainModel$data, modelData$testing, batch_meta = batch_meta_test)
-                if (isTRUE(predictionObject$status)) {
-                    survEval <- computeSurvivalMetrics(
-                        trainModel$data,
-                        modelData$training,
-                        modelData$testing,
-                        dataset$outcome,
-                        dataset$survivalTime,
-                        train_batch_meta = batch_meta_train,
-                        test_batch_meta = batch_meta_test
-                    )
-                    predictionProcessed <- survEval$testRiskGroup
-                    predictionPostResample <- survEval$metrics
-                } else {
-                    error_models <- c(error_models, predictionObject$error %||% "Survival prediction failed")
-                }
-            } else {
-                error_models <- c(error_models, trainModel$data)
-            }
-        } else {
-            ## Pass dataset$preProcess, train_groups, imbalanceSampling, and batch_spec into caretTrainModel() (zero leakage)
-            trainModel <- caretTrainModel(
-                modelData$training,
-                model_details,
-                problemType,
-                dataset$outcome,
-                dataset$preProcess,
-                dataset$resampleID,
-                JOB_DIR,
-                groupVec = train_groups,
-                imbalanceSampling = dataset$imbalanceSampling %||% "none",
-                batch_spec = batch_spec
-            )
+        ))
 
-            if(trainModel$status == TRUE){
-                db.apps.pandora.markModelStage(dataset$resampleID, model_details$id[1L], status = 2L, stage = "evaluating")
-                emit_queue_progress(make_active_info("evaluating"))
-                cat(paste0("===> INFO: Calculating variable importance for model: ",model," \r\n"))
-                trainingVariableImportance <- prepareVariableImportance(trainModel$data, outcome_mapping)
-                if (is.null(trainingVariableImportance)) {
-                    cat(paste0("===> WARNING: Variable importance unavailable for model: ", model, " (continuing)\r\n"))
-                }
-            }else{
-                error_models <- c(error_models, trainModel$data)
-            }
-            if(trainModel$status == TRUE){
-                cat(paste0("===> INFO: Training of ",model," finished at ", Sys.time(),". Starting with predictions \r\n"))
-                predictionObject <- caretPredict(trainModel$data, modelData$testing, dataset$outcome, model_details, batch_meta = batch_meta_test)
-
-                cat(paste0("===> INFO: Predictions of ",model," finished. Prediction TYPE: ",predictionObject$type," Interface: ",model_details$interface," \r\n"))
-
-                if (predictionObject$status == TRUE) {
-                    predictionProcessed <- NULL
-                    valuesProcessedCheck <- TRUE
-                    
-                    if(predictionObject$type == "prob"){
-                        outcomes <- colnames(predictionObject$predictions)
-                        if(!all(outcome_mapping$class_remapped %in% outcomes)){
-                            cat("===> ERROR: Not all outcomes found in predictions.\r\n")
-                            error_models <- c(error_models, paste0("===> ERROR: Not all outcomes found in predictions: ", paste(outcomes, collapse = ",")))
-                            valuesProcessedCheck <- FALSE
-                        }
-
-                        if(valuesProcessedCheck){
-                            prob_mat <- predictionObject$predictions[, as.character(outcome_mapping$class_remapped), drop = FALSE]
-                            predictionsTmpCutOff <- apply(prob_mat, 1, function(x) {
-                                if (all(is.na(x))) NA_character_ else names(x)[which.max(x)]
-                            })
-                            predictionProcessed <- factor(predictionsTmpCutOff, levels = train_levels)
-                        }
-                    } else if(predictionObject$type == "raw"){
-                        if (problemType == "classification") {
-                            predictionProcessed <- factor(as.character(predictionObject$predictions), levels = train_levels)
-                        } else {
-                            predictionProcessed <- suppressWarnings(as.numeric(predictionObject$predictions))
-                        }
-                    }
-
-                    if(!is.null(predictionProcessed)){
-                        if (problemType == "classification") {
-                            cat(paste0("===> INFO: Trying to calculate confusionMatrix \r\n"))
-                            predConfusionMatrix <- getConfusionMatrix(predictionProcessed, modelData$testing[[dataset$outcome]], model_details)
-                            if(predConfusionMatrix$status == TRUE){
-                                predictionConfusionMatrix <- predConfusionMatrix$data
-                            }else{
-                                cat(paste0("===> ERROR: Cannot calculate confusion matrix: ",predConfusionMatrix$data," \r\n"))
-                                error_models <- c(error_models, paste0("===> ERROR: Cannot calculate confusion matrix: ",predConfusionMatrix$data," \r\n"))
-                            }
-                        }
-
-                        if(predictionObject$type == "prob" && !is.null(predictionObject$predictions)){
-                            cat(paste0("===> INFO: Calculating AUROC \r\n"))
-                            AUROC <- list()
-                            num_classes <- nlevels(modelData$testing[[dataset$outcome]])
-                            cat(paste0("===> INFO: Number of classes: ", num_classes, "\r\n"))
-
-                            for(class in levels(modelData$testing[[dataset$outcome]])) {
-                                if(class %in% colnames(predictionObject$predictions)) {
-                                    cat(paste0("===> INFO: Compute AUC for: ",class, "\r\n"))
-                                    result <- compute_auc_for_class(class, predictionObject$predictions, modelData$testing[[dataset$outcome]])
-                                    if (result$status) {
-                                        AUROC[[class]] <- result$data
-                                    } else {
-                                        cat(paste0("===> ERROR computing AUC for class", class, ": ", result$message, "\r\n"))
-                                        error_models <- c(error_models, paste0("===> ERROR computing AUC for class", class, ": ", result$message, "\n"))
-                                    }
-                                } else {
-                                    cat(paste0("===> WARNING: Class ", class, " not found in predictions.\r\n"))
-                                }
-                            }
-                            
-                            if (num_classes > 2) {
-                                cat(paste0("===> INFO: Compute Multi-class  AUC\r\n"))
-                                multiclass_result <- compute_multiclass_auc(modelData$testing[[dataset$outcome]], predictionObject$predictions)
-                                if (multiclass_result$status) {
-                                    AUROC$Multiclass <- multiclass_result$data
-                                } else {
-                                    cat(paste0("===> ERROR computing multi-class AUC: ", multiclass_result$message, "\r\n"))
-                                    error_models <- c(error_models, paste0("===> ERROR computing multi-class AUC: ", multiclass_result$message, "\n"))
-                                }
-                            }
-
-                            predPrAUC <- getPrAUC(predictionObject$predictions, modelData$testing[[dataset$outcome]], dataset, outcome_mapping, model_details)
-                            if(predPrAUC$status == TRUE) {
-                                cat("===> PrAUC calculated successfully.\r\n")
-                                prAUC <- predPrAUC$data
-                            } else {
-                                cat(paste0("===> ERROR: Cannot calculate PrAUC: ", predPrAUC$data, "\r\n"))
-                                error_models <- c(error_models, "Cannot calculate PrAUC")
-                            }
-
-                        }else if(predictionObject$type == "raw" && !is.null(predictionObject$predictions)){
-                            cat(paste0("===> INFO: Calculating raw predictions - getPostResample \r\n"))
-                            predPostResample <- getPostResample(predictionProcessed, modelData$testing[[dataset$outcome]], model_details)
-                            if(predPostResample$status == TRUE){
-                                predictionPostResample <- predPostResample$data
-                                if (problemType == "regression") {
-                                    reg_corrs <- getRegressionCorrelations(predictionProcessed, modelData$testing[[dataset$outcome]])
-                                    predictionPostResample <- c(predictionPostResample, reg_corrs)
-                                }
-                            }else{
-                                cat(paste0("===> ERROR: Cannot calculate getPostResample \r\n"))
-                                error_models <- c(error_models, "Cannot calculate getPostResample")
-                            }
-                        }else{
-                            error_models <- c(error_models, paste0("Skipping AUC and potResample calculations. Type: ", predictionObject$type))
-                        }
-                    }else{
-                        error_models <- c(error_models, "Cannot calculate prediction probabilities")
-                    }
-                }else{
-                    error_models <- c(error_models, "Cannot make predictions on the trained model")
-                }
-            }
-        }
-
-        ## Refresh the list of exist performance variables from database
-        performanceVariables <- getAllPerformanceVariables()
-
-        ## Load dplyr since some packages overwrite it
-        p_load(dplyr)
-        ## Save failed model so we don't process it again
-        methodDetails <- db.apps.pandora.saveMethodAnalysisData(
-                                                                dataset$resampleID, 
-                                                                trainModel,
-                                                                predictionConfusionMatrix,
-                                                                model_details,
-                                                                performanceVariables,
-                                                                prAUC,
-                                                                AUROC,
-                                                                predictionPostResample,
-                                                                outcome_mapping,
-                                                                error_models,
-                                                                model_time_start
-                                                            )
-
-        if(trainModel$status == TRUE){
-            db.apps.pandora.markModelStage(dataset$resampleID, model_details$id[1L], status = 2L, stage = "saving")
-            emit_queue_progress(make_active_info("saving"))
-            if(!is.null(trainingVariableImportance)){
-                db.apps.pandora.saveVariableImportance(
-                    trainingVariableImportance,
-                    methodDetails$modelID
-                )
-            }
-            # Ensure zero transient training covariate metadata remains inside serialized wrapper closures or fold objects
-            if (!is.null(trainModel$data$modelInfo)) {
-                me_save <- attr(trainModel$data$modelInfo, "pandora_meta_env")
-                if (is.environment(me_save)) me_save$batch_spec <- NULL
-                if (is.function(trainModel$data$modelInfo$predict)) {
-                    pe_save <- environment(trainModel$data$modelInfo$predict)
-                    if (!is.null(pe_save) && exists("meta_env", envir = pe_save, inherits = FALSE)) {
-                        me_inner <- base::get("meta_env", envir = pe_save, inherits = FALSE)
-                        if (is.environment(me_inner)) me_inner$batch_spec <- NULL
-                    }
-                }
-            }
-            if ("batch_spec" %in% names(model_details)) {
-                model_details[["batch_spec"]] <- NULL
-            }
-            extracted_batch_fit <- if (problemType == "survival") {
-                if (!is.null(trainModel$data$foldPP)) {
-                    trainModel$data$foldPP$meta_lookup <- NULL
-                    trainModel$data$foldPP$batch_fit
-                } else {
-                    NULL
-                }
-            } else {
-                fpp_save <- if (!is.null(trainModel$data$finalModel)) attr(trainModel$data$finalModel, "pandora_fold_pp") else NULL
-                if (!is.null(fpp_save)) {
-                    fpp_save$meta_lookup <- NULL
-                    attr(trainModel$data$finalModel, "pandora_fold_pp") <- fpp_save
-                    fpp_save$batch_fit
-                } else {
-                    NULL
-                }
-            }
-            batch_adjust_summary <- if (exists("pandoraBatchAdjustSummary", mode = "function")) {
-                pandoraBatchAdjustSummary(extracted_batch_fit)
-            } else {
-                NULL
-            }
-            survival_meta_info <- NULL
-            survival_pred_info <- NULL
-            if (problemType == "survival") {
-                survival_meta_info <- list(
-                    timeCol = dataset$survivalTime,
-                    eventCol = dataset$outcome,
-                    riskMedianTrain = trainModel$data$riskMedianTrain,
-                    engine = model_details$internal_id,
-                    selectedLambda = trainModel$data$selectedLambda,
-                    activeFeatures = trainModel$data$activeFeatures,
-                    screenedFeatures = trainModel$data$screenedFeatures,
-                    coefTable = trainModel$data$coefTable
-                )
-                if (!is.null(survEval)) {
-                    survival_pred_info <- list(
-                        trainCIndex = unname(survEval$metrics["TrainCIndex"]),
-                        testCIndex = unname(survEval$metrics["CIndex"]),
-                        logRankPValue = unname(survEval$metrics["LogRankPValue"]),
-                        hazardRatio = unname(survEval$metrics["HazardRatio"]),
-                        hrCI = survEval$hrCI,
-                        riskMedianTrain = survEval$riskMedianTrain,
-                        train = survEval$trainData,
-                        test = survEval$testData,
-                        coefTable = trainModel$data$coefTable
+        step_res <- pandora_run_isolated_step(
+            worker_script = file.path(BACKEND_ROOT_DIR, "cron", "run_model_worker.R"),
+            worker_args = c(step_in_rds, step_out_rds, step_stage_file),
+            stage_file = step_stage_file,
+            log_file = step_log_file,
+            backend_dir = BACKEND_ROOT_DIR,
+            runtime_dir = TEMP_DIR,
+            timeout_sec = model_details$process_timeout,
+            post_train_grace_sec = post_train_grace_sec,
+            post_train_stages = c("evaluating", "saving"),
+            initial_stage = "loading",
+            mem_limit_mb = worker_mem_limit_mb,
+            stop_flag_file = if (isTRUE(isStandAlone)) queue_stop_flag_file else NULL,
+            check_lease_fn = check_active_queue_lease,
+            on_progress_fn = function(info) {
+                if (isTRUE(info$stage_changed) && !identical(info$stage, last_db_stage)) {
+                    last_db_stage <<- info$stage
+                    db.apps.pandora.markModelStage(
+                        dataset$resampleID,
+                        model_details$id[1L],
+                        status = 2L,
+                        stage = info$stage,
+                        peak_rss_mb = info$peak_rss_mb
                     )
                 }
-            }
-            ## All in one object for user to download
-            pandoraData <- list(
-                ## General processing info
-                info = list(
-                    resampleID = dataset$resampleID,
-                    problemType = problemType,
-                    outcomeMode = dataset$outcomeMode %||% problemType,
-                    survivalTime = dataset$survivalTime,
-                    groupColumn = dataset$groupColumn,
-                    timeColumn = dataset$timeColumn,
-                    batchAdjustConfig = list(
-                        method = batch_method_eff,
-                        batchColumn = batch_col_eff,
-                        residualizeCovariates = I(as.character(batch_cov_cols))
+                emit_queue_progress(
+                    make_active_info(
+                        info$stage,
+                        rss_mb = info$rss_mb,
+                        peak_rss_mb = info$peak_rss_mb,
+                        child_pid = info$child_pid
                     ),
-                    batchAdjustSummary = batch_adjust_summary,
-                    trainOrigRowIndices = train_orig_idx,
-                    testOrigRowIndices = test_orig_idx,
-                    imbalanceSampling = dataset$imbalanceSampling %||% "none",
-                    assayTransformFit = trainModel$data$pandora_assay_fit,
-                    survivalMeta = survival_meta_info,
-                    ## Lets put this here just because convenience
-                    data = modelData,
-                    ## String name of outcome column
-                    outcome = dataset$outcome,
-                    ## Mapping for outcome classes
-                    outcome_mapping = outcome_mapping,
-                    model_details = model_details,
-                    db_method_details = methodDetails,
-                    ## Data from getProcessingEntries()
-                    dataset_queue_options = serverData$selectedOptions
-                ),
-                ## Model FIT
-                training = list(
-                    raw = trainModel,
-                    varImportance = trainingVariableImportance
-                ),
-                ## Predictions
-                predictions = list(
-                    raw = predictionObject,
-                    processed = predictionProcessed,
-                    prAUC = prAUC, 
-                    AUROC = AUROC, 
-                    postResample = predictionPostResample,
-                    confusionMatrix = predictionConfusionMatrix,
-                    survival = survival_pred_info
+                    skip_lease_renew = TRUE
                 )
-            )
-            saveDataPaths = list(path_initial = "", renamed_path = "", gzipped_path = "", file_path = "")
-            ## JOB_DIR is temporarily directory on our local file-system
-            saveDataPaths$path_initial <- paste0(JOB_DIR,"/models/modelID_",model_details$internal_id,"_", methodDetails$modelID, ".RData")
-            ## Save uncompressed .RData to avoid double-gzip overhead right before compressPath() (tar -zcf)
-            save(pandoraData, file = saveDataPaths$path_initial, compress = FALSE)
-            path_details = compressPath(saveDataPaths$path_initial)
-            
-            saveDataPaths$renamed_path = path_details$renamed_path
-            saveDataPaths$gzipped_path = path_details$gzipped_path
-
-            saveDataPaths$file_path = uploadFile(dataset$userID, saveDataPaths$gzipped_path, paste0("analysis/",serverData$queueID,"/",dataset$resampleID,"/models"))
-            file_id <- db.apps.pandora.saveFileInfo(dataset$userID, saveDataPaths)
-
-            if(!is.null(file_id)){
-                updateDatabaseField("models", "ufid", file_id, "id", methodDetails$modelID)
-                if (length(error_models) > 0) {
-                    db.apps.pandora.markModelStage(
-                        dataset$resampleID,
-                        model_details$id[1L],
-                        status = 0L,
-                        stage = "failed",
-                        error_code = pandora_classify_model_error(error_models),
-                        error_msg = paste(error_models, collapse = "\n")
-                    )
-                } else {
-                    db.apps.pandora.markModelStage(
-                        dataset$resampleID,
-                        model_details$id[1L],
-                        status = 1L,
-                        stage = "done"
-                    )
-                }
-            }else{
-                updateDatabaseField("models", "status", 0, "id", methodDetails$modelID)
-                updateDatabaseField("models", "stage", "failed", "id", methodDetails$modelID)
-                updateDatabaseField("models", "error_code", "SAVE_FAILED", "id", methodDetails$modelID)
-                message <- paste0("Error saving model information file")
-                appendDatabaseFiled("models", "error", message, "id", methodDetails$modelID)
-
-                error_models <- c(error_models, message)
             }
-            
-            if(file.exists(saveDataPaths$gzipped_path)){ file.remove(saveDataPaths$gzipped_path) }
-            if(file.exists(saveDataPaths$renamed_path)){ file.remove(saveDataPaths$renamed_path) }
+        )
+
+        step_out <- if (isTRUE(step_res$ok) && file.exists(step_out_rds)) {
+            tryCatch(readRDS(step_out_rds), error = function(e) {
+                cat(paste0(slot_prefix(), "===> ERROR: Failed to deserialize worker output RDS for ", model, ": ", conditionMessage(e), "\r\n"))
+                NULL
+            })
+        } else {
+            NULL
+        }
+        try(unlink(step_dir, recursive = TRUE, force = TRUE), silent = TRUE)
+
+        if (!is.null(step_res$kill_reason) && step_res$kill_reason %in% c("paused", "canceled", "deleted", "lease_lost")) {
+            kr <- step_res$kill_reason
+            cleanup_partial_model_files(reserved_model_id, if (is.list(step_out)) step_out$path_details else NULL)
+            cat(paste0(slot_prefix(), "===> INFO: Isolated worker for ", model, " stopped cleanly (reason=", kr, ", peak_rss=", step_res$peak_rss_mb, "MB)\r\n"))
+            if (identical(kr, "paused")) {
+                db.apps.pandora.clearPausedModelStub(reserved_model_id)
+                paused_ok <- if (!is.null(claimed_queue_id)) {
+                    db.apps.updateQueueStatusIfOwned(serverData$queueID, WORKER_ID, 7L, require_active = TRUE)
+                } else {
+                    updateDatabaseField("dataset_queue", "status", 7L, "id", serverData$queueID)
+                    TRUE
+                }
+                invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
+                if (isTRUE(paused_ok)) {
+                    pandora_log_user(
+                        uid = dataset$userID,
+                        channel = "simon",
+                        level = "WARN",
+                        scope = paste0("Queue #", serverData$queueID),
+                        event = "simon.worker.paused",
+                        message = paste0("Paused SIMON Task #", serverData$queueID),
+                        meta = list(queueID = as.integer(serverData$queueID))
+                    )
+                    emit_queue_progress(NULL, skip_lease_renew = TRUE)
+                }
+                if (!is.null(claimed_queue_id)) {
+                    db.apps.releaseQueueLease(claimed_queue_id, WORKER_ID)
+                    claimed_queue_id <- NULL
+                }
+                close_cron_pool_and_quit(0L)
+            } else if (identical(kr, "deleted")) {
+                queue_deleted <- TRUE
+                claimed_queue_id <- NULL
+                break()
+            } else if (identical(kr, "canceled")) {
+                db.apps.pandora.clearPausedModelStub(reserved_model_id)
+                if (!is.null(claimed_queue_id)) {
+                    db.apps.releaseQueueLease(claimed_queue_id, WORKER_ID)
+                    claimed_queue_id <- NULL
+                }
+                close_cron_pool_and_quit(0L)
+            } else {
+                claimed_queue_id <- NULL
+                close_cron_pool_and_quit(0L)
+            }
+        }
+
+        if (isFALSE(db.apps.checkIfQueueExsist(serverData$queueID))) {
+            cleanup_partial_model_files(reserved_model_id, if (is.list(step_out)) step_out$path_details else NULL)
+            cat(paste0(slot_prefix(), "===> INFO: Queue deleted while worker finished ", model, "; stopping.\r\n"))
+            queue_deleted <- TRUE
+            claimed_queue_id <- NULL
+            break()
+        }
+        ensure_queue_lease_or_exit(DEFAULT_LEASE_TTL_SEC)
+
+        if (is.list(step_out) && isTRUE(step_out$skipped)) {
+            cleanup_partial_model_files(reserved_model_id, step_out$path_details)
+            skip_code <- if (!is.null(step_out$error_code) && nzchar(as.character(step_out$error_code))) as.character(step_out$error_code)[1L] else "UNSUPPORTED"
+            skip_msg <- if (!is.null(step_out$skip_message) && nzchar(as.character(step_out$skip_message))) as.character(step_out$skip_message)[1L] else "Model skipped by isolated worker."
+            cat(paste0(slot_prefix(), "===> INFO: SKIPPING ", model, " [", skip_code, "]: ", skip_msg, "\r\n"))
+            if (identical(skip_code, "PKG_MISSING")) {
+                pandora_log_user(
+                    uid = dataset$userID,
+                    channel = "simon",
+                    level = "WARN",
+                    scope = paste0("Queue #", serverData$queueID, " / Split #", dataset$resampleID),
+                    event = "simon.model.pkg_missing",
+                    message = skip_msg,
+                    meta = list(queueID = as.integer(serverData$queueID), resampleID = as.integer(dataset$resampleID))
+                )
+            }
+            db.apps.pandora.markModelStage(
+                dataset$resampleID,
+                model_details$id[1L],
+                status = 3L,
+                stage = "skipped",
+                error_code = skip_code,
+                error_msg = skip_msg,
+                exit_code = step_res$exit_status,
+                peak_rss_mb = step_res$peak_rss_mb
+            )
+            emit_queue_progress(NULL)
+            next()
+        }
+
+        explicit_err_code <- NULL
+        metric_bits <- character(0)
+        methodDetails <- list(modelID = reserved_model_id)
+        problemType <- if (is_survival) "survival" else if (is_regression) "regression" else "classification"
+
+        if (!isTRUE(step_res$ok) || !is.list(step_out)) {
+            cleanup_partial_model_files(reserved_model_id, if (is.list(step_out)) step_out$path_details else NULL)
+            if (nzchar(step_res$log_tail %||% "")) {
+                cat(paste0(slot_prefix(), "===> WORKER LOG TAIL (", model, "):\n", step_res$log_tail, "\n"))
+            }
+            explicit_err_code <- step_res$error_code %||% "WORKER_CRASH"
+            error_models <- c(step_res$error_message %||% "Isolated worker exited unexpectedly without producing a result.")
+            fail_stub <- list(status = FALSE, data = error_models[1L])
+            tryCatch({
+                performanceVariables <- getAllPerformanceVariables()
+                methodDetails <- db.apps.pandora.saveMethodAnalysisData(
+                    dataset$resampleID,
+                    fail_stub,
+                    NULL,
+                    model_details,
+                    performanceVariables,
+                    NULL,
+                    NULL,
+                    NULL,
+                    outcome_mapping,
+                    error_models,
+                    model_time_start,
+                    training_time_ms = round(as.numeric(step_res$elapsed_sec) * 1000),
+                    explicit_error_code = explicit_err_code,
+                    exit_code = step_res$exit_status,
+                    peak_rss_mb = step_res$peak_rss_mb
+                )
+            }, error = function(e) {
+                cat(paste0(slot_prefix(), "===> WARNING: saveMethodAnalysisData failed after worker abort for ", model, ": ", conditionMessage(e), "\r\n"))
+                db.apps.pandora.markModelStage(
+                    dataset$resampleID,
+                    model_details$id[1L],
+                    status = 0L,
+                    stage = "failed",
+                    error_code = explicit_err_code,
+                    error_msg = paste(error_models, collapse = "\n"),
+                    exit_code = step_res$exit_status,
+                    peak_rss_mb = step_res$peak_rss_mb
+                )
+            })
+        } else {
+            problemType <- step_out$problem_type %||% problemType
+            if (!is.null(step_out$model_interface) && nzchar(as.character(step_out$model_interface)[1L])) {
+                model_details$interface <- as.character(step_out$model_interface)[1L]
+            }
+            error_models <- if (!is.null(step_out$error_models) && length(step_out$error_models) > 0L) {
+                as.character(step_out$error_models)
+            } else {
+                character(0)
+            }
+            metric_bits <- if (!is.null(step_out$metric_bits) && length(step_out$metric_bits) > 0L) {
+                as.character(step_out$metric_bits)
+            } else {
+                character(0)
+            }
+            cat(paste0(
+                slot_prefix(),
+                sprintf(
+                    "===> INFO: Isolated worker finished %s (train_status=%s, backend=%s, elapsed=%.1fs, peak_rss=%dMB)\r\n",
+                    model,
+                    as.character(isTRUE(step_out$train_status)),
+                    as.character(step_out$parallel_backend %||% "seq"),
+                    as.numeric(step_res$elapsed_sec),
+                    as.integer(step_res$peak_rss_mb)
+                )
+            ))
+
+            tryCatch({
+                performanceVariables <- getAllPerformanceVariables()
+                train_stub <- list(
+                    status = isTRUE(step_out$train_status),
+                    data = if (!isTRUE(step_out$train_status) && length(error_models) > 0L) error_models[1L] else NULL
+                )
+                methodDetails <- db.apps.pandora.saveMethodAnalysisData(
+                    dataset$resampleID,
+                    train_stub,
+                    step_out$confusion_matrix,
+                    model_details,
+                    performanceVariables,
+                    step_out$pr_auc,
+                    step_out$auroc,
+                    step_out$post_resample,
+                    outcome_mapping,
+                    error_models,
+                    model_time_start,
+                    train_perf = step_out$train_perf,
+                    training_time_ms = step_out$training_time_ms,
+                    exit_code = step_res$exit_status,
+                    peak_rss_mb = step_res$peak_rss_mb
+                )
+                target_model_id <- if (!is.null(methodDetails$modelID) && is.finite(suppressWarnings(as.integer(methodDetails$modelID)[1L]))) {
+                    as.integer(methodDetails$modelID)[1L]
+                } else {
+                    reserved_model_id
+                }
+                if (isTRUE(step_out$train_status)) {
+                    db.apps.pandora.markModelStage(
+                        dataset$resampleID,
+                        model_details$id[1L],
+                        status = 2L,
+                        stage = "saving",
+                        peak_rss_mb = step_res$peak_rss_mb
+                    )
+                    emit_queue_progress(make_active_info("saving", peak_rss_mb = step_res$peak_rss_mb))
+                    if (!is.null(step_out$var_importance)) {
+                        db.apps.pandora.saveVariableImportance(step_out$var_importance, target_model_id)
+                    }
+                    pd <- step_out$path_details
+                    gz_path <- if (is.list(pd) && is.character(pd$gzipped_path) && length(pd$gzipped_path) == 1L) pd$gzipped_path else ""
+                    ren_path <- if (is.list(pd) && is.character(pd$renamed_path) && length(pd$renamed_path) == 1L) pd$renamed_path else ""
+                    file_id <- NULL
+                    if (nzchar(gz_path) && file.exists(gz_path)) {
+                        saveDataPaths <- list(
+                            path_initial = file.path(JOB_DIR, "models", paste0("modelID_", model, "_", target_model_id, ".RData")),
+                            renamed_path = ren_path,
+                            gzipped_path = gz_path,
+                            file_path = ""
+                        )
+                        saveDataPaths$file_path <- uploadFile(
+                            dataset$userID,
+                            saveDataPaths$gzipped_path,
+                            paste0("analysis/", serverData$queueID, "/", dataset$resampleID, "/models")
+                        )
+                        file_id <- db.apps.pandora.saveFileInfo(dataset$userID, saveDataPaths)
+                    }
+                    if (!is.null(file_id)) {
+                        updateDatabaseField("models", "ufid", file_id, "id", target_model_id)
+                        if (length(error_models) > 0L) {
+                            explicit_err_code <<- pandora_classify_model_error(error_models)
+                            db.apps.pandora.markModelStage(
+                                dataset$resampleID,
+                                model_details$id[1L],
+                                status = 0L,
+                                stage = "failed",
+                                error_code = explicit_err_code,
+                                error_msg = paste(error_models, collapse = "\n"),
+                                exit_code = step_res$exit_status,
+                                peak_rss_mb = step_res$peak_rss_mb
+                            )
+                        } else {
+                            db.apps.pandora.markModelStage(
+                                dataset$resampleID,
+                                model_details$id[1L],
+                                status = 1L,
+                                stage = "done",
+                                exit_code = step_res$exit_status,
+                                peak_rss_mb = step_res$peak_rss_mb
+                            )
+                        }
+                    } else {
+                        save_err <- "Error saving model information file"
+                        explicit_err_code <<- "SAVE_FAILED"
+                        error_models <<- c(error_models, save_err)
+                        db.apps.pandora.markModelStage(
+                            dataset$resampleID,
+                            model_details$id[1L],
+                            status = 0L,
+                            stage = "failed",
+                            error_code = "SAVE_FAILED",
+                            error_msg = paste(error_models, collapse = "\n"),
+                            exit_code = step_res$exit_status,
+                            peak_rss_mb = step_res$peak_rss_mb
+                        )
+                    }
+                } else {
+                    explicit_err_code <- pandora_classify_model_error(error_models)
+                }
+            }, error = function(e) {
+                persist_err <- paste0("Error persisting isolated model results: ", conditionMessage(e))
+                cat(paste0(slot_prefix(), "===> ERROR: ", model, " - ", persist_err, "\r\n"))
+                explicit_err_code <<- "SAVE_FAILED"
+                error_models <<- c(error_models, persist_err)
+                db.apps.pandora.markModelStage(
+                    dataset$resampleID,
+                    model_details$id[1L],
+                    status = 0L,
+                    stage = "failed",
+                    error_code = "SAVE_FAILED",
+                    error_msg = paste(error_models, collapse = "\n"),
+                    exit_code = step_res$exit_status,
+                    peak_rss_mb = step_res$peak_rss_mb
+                )
+            })
+            cleanup_partial_model_files(reserved_model_id, step_out$path_details)
         }
 
         model_elapsed_ms <- calculateTimeDifference(model_time_start, unit = "ms")
@@ -1481,9 +1585,9 @@ for (dataset in datasets) {
             completed_durations_ms <- c(completed_durations_ms, as.numeric(model_elapsed_ms))
         }
         emit_queue_progress(NULL)
-        if(length(error_models) > 0){
-            cat(paste0("===> ERROR: Training of ",model," failed with ",length(error_models)," following errors: \r\n"))
-            cat(paste0("===>        ", paste(error_models, collapse = " | "), "\r\n"))
+        if (length(error_models) > 0L) {
+            cat(paste0(slot_prefix(), "===> ERROR: Training of ", model, " failed with ", length(error_models), " error(s) [", explicit_err_code %||% "UNKNOWN", ", peak_rss=", step_res$peak_rss_mb, "MB]:\r\n"))
+            cat(paste0(slot_prefix(), "===>        ", paste(error_models, collapse = " | "), "\r\n"))
             err_short <- substr(pandora_sanitize_log(paste(error_models, collapse = "; ")), 1L, 260L)
             pandora_log_user(
                 uid = dataset$userID,
@@ -1493,38 +1597,14 @@ for (dataset in datasets) {
                 event = "simon.model.failed",
                 message = sprintf("Model %s did not converge or failed - %s", model_display_label, err_short),
                 duration_ms = model_elapsed_ms,
-                meta = list(queueID = as.integer(serverData$queueID), resampleID = as.integer(dataset$resampleID))
+                meta = list(
+                    queueID = as.integer(serverData$queueID),
+                    resampleID = as.integer(dataset$resampleID),
+                    errorCode = explicit_err_code %||% pandora_classify_model_error(error_models),
+                    peakRssMb = as.integer(step_res$peak_rss_mb)
+                )
             )
-            ## Clear all processes that are in "hang" state from that method
-            ## process_list <- is_process_running("cron_analysis")
-            ## https://rdrr.io/cran/fscaret/src/R/timeout.R
         } else {
-            metric_bits <- character(0)
-            if (problemType == "classification") {
-                if (!is.null(predictionConfusionMatrix) && !is.null(predictionConfusionMatrix$overall["Accuracy"])) {
-                    acc_val <- suppressWarnings(as.numeric(predictionConfusionMatrix$overall["Accuracy"]))
-                    if (is.finite(acc_val)) metric_bits <- c(metric_bits, sprintf("Holdout Accuracy: %.1f%%", acc_val * 100))
-                }
-                if (!is.null(AUROC) && length(AUROC) > 0L) {
-                    auc_num <- NA_real_
-                    if (!is.null(AUROC$Multiclass) && is.finite(suppressWarnings(as.numeric(AUROC$Multiclass$roc_val)))) {
-                        auc_num <- as.numeric(AUROC$Multiclass$roc_val)
-                    } else if (!is.null(AUROC[[1]]$roc_val) && is.finite(suppressWarnings(as.numeric(AUROC[[1]]$roc_val)))) {
-                        auc_num <- as.numeric(AUROC[[1]]$roc_val)
-                    }
-                    if (is.finite(auc_num)) metric_bits <- c(metric_bits, sprintf("Holdout AUC: %.3f", auc_num))
-                }
-            } else if (problemType == "regression" && !is.null(predictionPostResample)) {
-                rmse_val <- suppressWarnings(as.numeric(predictionPostResample["RMSE"]))
-                r2_val <- suppressWarnings(as.numeric(predictionPostResample["Rsquared"]))
-                if (is.finite(rmse_val)) metric_bits <- c(metric_bits, sprintf("Holdout RMSE: %.4g", rmse_val))
-                if (is.finite(r2_val)) metric_bits <- c(metric_bits, sprintf("R2: %.3f", r2_val))
-            } else if (problemType == "survival" && !is.null(survEval)) {
-                ci_val <- suppressWarnings(as.numeric(survEval$metrics["CIndex"]))
-                lr_p <- suppressWarnings(as.numeric(survEval$metrics["LogRankPValue"]))
-                if (is.finite(ci_val)) metric_bits <- c(metric_bits, sprintf("Holdout C-Index: %.3f", ci_val))
-                if (is.finite(lr_p)) metric_bits <- c(metric_bits, sprintf("Log-rank p: %.3g", lr_p))
-            }
             metric_suffix <- if (length(metric_bits) > 0L) paste0(" - ", paste(metric_bits, collapse = ", ")) else ""
             pandora_log_user(
                 uid = dataset$userID,
@@ -1532,17 +1612,16 @@ for (dataset in datasets) {
                 level = "SUCCESS",
                 scope = paste0("Queue #", serverData$queueID, " / Split #", dataset$resampleID),
                 event = "simon.model.done",
-                message = paste0("Trained ", model_display_label, " [", ds_tag, "]", metric_suffix),
+                message = sprintf("Trained %s [%s]%s", model_display_label, ds_tag, metric_suffix),
                 duration_ms = model_elapsed_ms,
                 meta = list(
                     queueID = as.integer(serverData$queueID),
                     resampleID = as.integer(dataset$resampleID),
-                    modelID = if (!is.null(methodDetails$modelID)) as.integer(methodDetails$modelID) else NULL
+                    modelID = if (!is.null(methodDetails$modelID)) as.integer(methodDetails$modelID) else NULL,
+                    peakRssMb = as.integer(step_res$peak_rss_mb)
                 )
             )
         }
-
-        # rm(trainModel)
     } ## END caret model/algorithm loop
 
     if (isTRUE(queue_deleted)) {

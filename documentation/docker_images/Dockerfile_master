@@ -157,7 +157,8 @@ RUN su - genular -s /bin/bash -c 'set -e \
         sed -i 's/^[[:space:]]*skip-bind-address/# skip-bind-address/' /etc/mysql/mariadb.conf.d/50-server.cnf; \
         sed -i -E 's/^[[:space:]]*#?[[:space:]]*bind-address[[:space:]]*=.*/bind-address\t\t= 127.0.0.1/' /etc/mysql/mariadb.conf.d/50-server.cnf; \
     fi \
-    && MISSING_R_PKGS="$(/usr/bin/Rscript --vanilla -e 'req <- c("svglite","filelock","irlba","RSpectra","matrixStats"); cat(req[!vapply(req, requireNamespace, logical(1L), quietly = TRUE)], sep = " ")')" \
+    && chmod 0755 /var/www/genular/pandora-backend/cron/run_slot.sh /var/www/genular/pandora-backend/cron/exec_isolated.sh /var/www/genular/pandora-backend/cron/run_model_worker.R /var/www/genular/pandora-backend/cron/run_preprocess_worker.R \
+    && MISSING_R_PKGS="$(/usr/bin/Rscript --vanilla -e 'req <- c("svglite","filelock","irlba","RSpectra","matrixStats","processx"); cat(req[!vapply(req, requireNamespace, logical(1L), quietly = TRUE)], sep = " ")')" \
     && if [ -n "$MISSING_R_PKGS" ]; then \
         if printf ' %s ' "$MISSING_R_PKGS" | grep -q ' svglite '; then \
             if grep -q 'VERSION_CODENAME=bookworm' /etc/os-release 2>/dev/null && [ -f /etc/apt/sources.list ]; then \

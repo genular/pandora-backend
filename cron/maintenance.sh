@@ -155,6 +155,214 @@ if [ -d "$PUBLIC_DOWNLOADS_DIR" ] && [ ! -L "$PUBLIC_DOWNLOADS_DIR" ]; then
     fi
 fi
 
+# ---------------------------------------------------------------------------
+# Isolated ML cron watchdog:
+#   1. Release dataset_queue leases claimed by dead local-host supervisor PIDs.
+#   2. Terminate reparented isolated worker trees belonging to this RUNTIME_DIR.
+#   3. Remove stale cron_step_* scratch directories whose supervisor PID exited.
+# ---------------------------------------------------------------------------
+reap_orphaned_cron_state() {
+    local runtime_dir="$1"
+    local backend_dir="$2"
+    local config_file="${backend_dir}/config.yml"
+    local autoload_file="${backend_dir}/server/backend/vendor/autoload.php"
+    local php_bin=""
+    if command -v php8.2 >/dev/null 2>&1; then
+        php_bin="php8.2"
+    elif command -v php >/dev/null 2>&1; then
+        php_bin="php"
+    fi
+    if [ -z "$php_bin" ] || [ ! -d /proc ]; then
+        return 0
+    fi
+    "$php_bin" -r '
+        $runtimeDir = rtrim((string) $argv[1], "/");
+        $configFile = (string) $argv[2];
+        $autoloadFile = (string) $argv[3];
+        $myHost = (string) gethostname();
+
+        $isLiveSupervisor = static function (int $pid): bool {
+            if ($pid <= 1) {
+                return false;
+            }
+            $dir = "/proc/" . $pid;
+            if (!is_dir($dir)) {
+                return false;
+            }
+            $stat = @file_get_contents($dir . "/stat");
+            if (!is_string($stat) || $stat === "") {
+                return false;
+            }
+            $after = preg_replace("/^.*\)\s*/", "", $stat);
+            if ($after !== null && isset($after[0]) && $after[0] === "Z") {
+                return false;
+            }
+            $cmd = @file_get_contents($dir . "/cmdline");
+            if (is_string($cmd) && $cmd !== "") {
+                $cmdText = str_replace("\0", " ", $cmd);
+                if (strpos($cmdText, "cron/main.R") === false) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        // 1. Release dataset_queue leases held by dead supervisor PIDs on this host
+        if ($myHost !== "" && is_readable($configFile) && is_readable($autoloadFile)) {
+            require_once $autoloadFile;
+            try {
+                $y = \Symfony\Component\Yaml\Yaml::parseFile($configFile);
+                $db = $y["default"]["database"] ?? [];
+                $host = trim((string) ($db["host"] ?? "127.0.0.1"));
+                $port = (int) ($db["port"] ?? 3306);
+                $name = trim((string) ($db["dbname"] ?? ($db["name"] ?? ($db["database"] ?? ""))));
+                $user = trim((string) ($db["user"] ?? ($db["username"] ?? "")));
+                $pass = (string) ($db["password"] ?? ($db["pass"] ?? ""));
+                if ($name !== "" && $user !== "" && $host !== "" && $host !== "PLACEHOLDER") {
+                    $dsn = strtolower($host) === "localhost"
+                        ? "mysql:host=localhost;dbname=" . $name . ";charset=utf8mb4"
+                        : "mysql:host=" . $host . ";port=" . ($port > 0 ? $port : 3306) . ";dbname=" . $name . ";charset=utf8mb4";
+                    $pdo = new \PDO($dsn, $user, $pass, [
+                        \PDO::ATTR_TIMEOUT => 3,
+                        \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
+                        \PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_ASSOC,
+                    ]);
+                    $hasCol = $pdo->query("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '\''dataset_queue'\'' AND COLUMN_NAME = '\''claimed_by'\''");
+                    if ($hasCol && (int) $hasCol->fetchColumn() >= 1) {
+                        $rows = $pdo->query("SELECT id, claimed_by FROM dataset_queue WHERE status IN (1, 3, 4, 8) AND claimed_by IS NOT NULL")->fetchAll();
+                        $upd = $pdo->prepare("UPDATE dataset_queue SET claimed_by = NULL, claimed_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL WHERE id = ? AND claimed_by = ? AND status IN (1, 3, 4, 8)");
+                        foreach ($rows as $row) {
+                            $claim = trim((string) ($row["claimed_by"] ?? ""));
+                            if (preg_match("/^(.+):slot[0-9]+:pid([0-9]+)$/", $claim, $m) || preg_match("/^(.+):slot[0-9]+:([0-9]+)$/", $claim, $m)) {
+                                if ($m[1] === $myHost && !$isLiveSupervisor((int) $m[2])) {
+                                    $upd->execute([(int) $row["id"], $claim]);
+                                    if ($upd->rowCount() > 0) {
+                                        fwrite(STDOUT, "===> MAINTENANCE " . date("c") . " - Released stale queue #" . (int) $row["id"] . " lease held by dead PID " . (int) $m[2] . "\n");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Skip silently if database is temporarily down
+            }
+        }
+
+        // 2. Reap orphaned isolated worker trees tagged with this exact RUNTIME_DIR
+        $myPid = getmypid();
+        $orphanPids = [];
+        $orphanPgids = [];
+        if ($runtimeDir !== "") {
+            $entries = @scandir("/proc");
+            if (is_array($entries)) {
+                foreach ($entries as $entry) {
+                    if (!ctype_digit($entry)) {
+                        continue;
+                    }
+                    $pid = (int) $entry;
+                    if ($pid <= 1 || $pid === $myPid) {
+                        continue;
+                    }
+                    $envRaw = @file_get_contents("/proc/" . $pid . "/environ");
+                    if (!is_string($envRaw) || strpos($envRaw, "PANDORA_ISOLATED_WORKER=1") === false) {
+                        continue;
+                    }
+                    $vars = [];
+                    foreach (explode("\0", $envRaw) as $pair) {
+                        $eq = strpos($pair, "=");
+                        if ($eq !== false) {
+                            $vars[substr($pair, 0, $eq)] = substr($pair, $eq + 1);
+                        }
+                    }
+                    if (($vars["PANDORA_ISOLATED_WORKER"] ?? "") !== "1") {
+                        continue;
+                    }
+                    if (rtrim((string) ($vars["PANDORA_RUNTIME_PATH"] ?? ""), "/") !== $runtimeDir) {
+                        continue;
+                    }
+                    $supPid = (int) ($vars["PANDORA_SUPERVISOR_PID"] ?? 0);
+                    if ($supPid <= 1 || !$isLiveSupervisor($supPid)) {
+                        $orphanPids[] = $pid;
+                        $stat = @file_get_contents("/proc/" . $pid . "/stat");
+                        if (is_string($stat) && preg_match("/\)\s+\S+\s+\d+\s+(\d+)/", $stat, $sm)) {
+                            $pg = (int) $sm[1];
+                            if ($pg > 1 && $pg !== $myPid) {
+                                $orphanPgids[$pg] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!empty($orphanPids)) {
+                foreach (array_keys($orphanPgids) as $pg) {
+                    @exec("kill -15 -" . (int) $pg . " 2>/dev/null");
+                }
+                foreach ($orphanPids as $op) {
+                    @exec("kill -15 " . (int) $op . " 2>/dev/null");
+                }
+                sleep(2);
+                foreach (array_keys($orphanPgids) as $pg) {
+                    @exec("kill -9 -" . (int) $pg . " 2>/dev/null");
+                }
+                foreach ($orphanPids as $op) {
+                    if (is_dir("/proc/" . $op)) {
+                        @exec("kill -9 " . (int) $op . " 2>/dev/null");
+                    }
+                }
+                fwrite(STDOUT, "===> MAINTENANCE " . date("c") . " - Reaped " . count($orphanPids) . " orphaned isolated ML worker process(es)\n");
+            }
+        }
+
+        // 3. Remove dead-supervisor cron_step_* scratch directories older than 10 minutes
+        $cronDataDir = $runtimeDir . "/cron_data";
+        if ($runtimeDir !== "" && is_dir($cronDataDir) && !is_link($cronDataDir)) {
+            $now = time();
+            $dirs = @glob($cronDataDir . "/cron_step_*", GLOB_ONLYDIR);
+            if (is_array($dirs)) {
+                $removed = 0;
+                foreach ($dirs as $d) {
+                    if (is_link($d)) {
+                        continue;
+                    }
+                    $mtime = @filemtime($d);
+                    if ($mtime !== false && ($now - $mtime) < 600) {
+                        continue;
+                    }
+                    if (preg_match("/_p([0-9]+)$/", basename($d), $pm) && $isLiveSupervisor((int) $pm[1])) {
+                        continue;
+                    }
+                    $it = new \RecursiveIteratorIterator(
+                        new \RecursiveDirectoryIterator($d, \FilesystemIterator::SKIP_DOTS),
+                        \RecursiveIteratorIterator::CHILD_FIRST
+                    );
+                    foreach ($it as $f) {
+                        if ($f->isLink() || $f->isFile()) {
+                            @unlink($f->getPathname());
+                        } elseif ($f->isDir()) {
+                            @rmdir($f->getPathname());
+                        }
+                    }
+                    if (@rmdir($d)) {
+                        $removed++;
+                    }
+                }
+                if ($removed > 0) {
+                    fwrite(STDOUT, "===> MAINTENANCE " . date("c") . " - Removed " . $removed . " orphaned cron_step scratch director(ies)\n");
+                }
+            }
+        }
+    ' "$runtime_dir" "$config_file" "$autoload_file" || true
+}
+
+case "$RUNTIME_DIR" in
+    ""|"/"|"/tmp"|"/var"|"/mnt"|"/home"|"/etc"|"/usr"|"/root")
+        ;;
+    /*)
+        reap_orphaned_cron_state "$RUNTIME_DIR" "$APP_DIR_BACKEND"
+        ;;
+esac
+
 
 ## # Update git repositories if UPDATE exists
 ## UPDATE_FILE="$APP_DIR_BACKEND/server/backend/public/assets/UPDATE"

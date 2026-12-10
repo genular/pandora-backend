@@ -52,6 +52,10 @@ class TelemetryService {
 			'summary' => 'The algorithm is incompatible with this cohort outcome type, class count, or missing values.',
 			'hint' => 'Add imputation (e.g., medianImpute) if missing values exist, or pick an algorithm supporting your outcome mode and number of classes.',
 		],
+		'WORKER_CRASH' => [
+			'summary' => 'The isolated model worker terminated unexpectedly (native C/C++/Fortran/Java crash).',
+			'hint' => 'This crash was isolated so remaining algorithms continued. Verify numeric scaling/imputation or drop this algorithm for the current dataset.',
+		],
 		'WORKER_INTERRUPTED' => [
 			'summary' => 'Execution was interrupted before this model completed (pause, cancel, or worker restart).',
 			'hint' => 'Resume the task from the queue monitor to continue running unfinished models.',
@@ -94,7 +98,8 @@ class TelemetryService {
 		$patterns = [
 			'TIMEOUT' => '/elapsed time limit|reached elapsed time|cpu time limit|timed?\s*out|\btimeout\b|withTimeout|TimeoutException/i',
 			'PKG_MISSING' => '/there is no package called|package\s+[\'"`]?[\w.]+[\'"`]?\s+(?:is\s+not\s+installed|is\s+required)|required\s+packages?\b.*\bmissing|could not find function|cannot open shared object/i',
-			'MEMORY' => '/cannot allocate vector|out of memory|\boom\b|memory exhausted|std::bad_alloc|cannot allocate memory|killed by signal 9/i',
+			'MEMORY' => '/cannot allocate vector|out of memory|\boom\b|memory exhausted|memory ceiling|std::bad_alloc|cannot allocate memory|killed by signal 9|\bsigkill\b|exit 137/i',
+			'WORKER_CRASH' => '/worker[\s_-]*crash|segmentation fault|\bsigsegv\b|\bsigabrt\b|\bsigill\b|\bsigbus\b|\bsigfpe\b|native\s+.*crash|exit 139|exit 134/i',
 			'WORKER_INTERRUPTED' => '/worker[\s_-]*interrupted|interrupted by user|stop flag|cooperative pause|\bSIGTERM\b|\bSIGINT\b|orphaned running|stale worker|aborted before completion/i',
 			'SINGLE_CLASS' => '/only one class|single class|requires at least two (?:classes|levels)|fewer than 2 (?:classes|levels)|at least 2 factor levels|less than two groups|need two or more classes|zero events|no survival events/i',
 			'CLASS_COLLAPSE' => '/predicted only (?:one|a single) class|constant predictions?|all predictions? are (?:identical|equal|na)|zero variance in predicted|only one level in (?:predicted|reference)|empty class|too few (?:samples|observations) in (?:class|group)|some group is too small|group\s+\S+\s+is\s+empty/i',
@@ -372,6 +377,7 @@ class TelemetryService {
 			$inPlaceholders = implode(',', array_fill(0, count($resampleIds), '?'));
 			$mStmt = $pdo->prepare(
 				"SELECT id, drid, mpid, ufid, status, stage, error_code, error,
+				        attempt_count, last_exit_code, peak_rss_mb,
 				        started_at, UNIX_TIMESTAMP(started_at) AS started_at_ts,
 				        training_time, processing_time,
 				        created, updated, UNIX_TIMESTAMP(updated) AS updated_ts
@@ -519,6 +525,8 @@ class TelemetryService {
 					'errorSummary' => null,
 					'remediationHint' => null,
 					'rawError' => null,
+					'attemptCount' => 0,
+					'peakRssMb' => null,
 				];
 
 				if ($mRow !== null) {
@@ -535,6 +543,8 @@ class TelemetryService {
 					$item['startedAt'] = $mRow['started_at'] ?? null;
 					$item['trainingTimeMs'] = $trainMs;
 					$item['processingTimeMs'] = $procMs;
+					$item['attemptCount'] = isset($mRow['attempt_count']) && is_numeric($mRow['attempt_count']) ? max(0, (int) $mRow['attempt_count']) : 0;
+					$item['peakRssMb'] = isset($mRow['peak_rss_mb']) && is_numeric($mRow['peak_rss_mb']) ? max(0, (int) $mRow['peak_rss_mb']) : null;
 					$item['created'] = $mRow['created'] ?? null;
 					$item['updated'] = $mRow['updated'] ?? null;
 
@@ -709,7 +719,8 @@ class TelemetryService {
 		$heartbeatAgeSec = self::computeTimestampAgeSec($heartbeatAt, $queueUpdatedTs, $dbNowTs, (string) ($queue['db_now'] ?? ''));
 		$staleHeartbeat = false;
 		if (in_array($queueStatus, [3, 4, 8], true)) {
-			$staleThreshold = max(90, $maxModelTimeLimitSec + 60);
+			$isIsolated = is_array($active) && !empty($active['isolated']);
+			$staleThreshold = $isIsolated ? 120 : max(90, $maxModelTimeLimitSec + 60);
 			$staleHeartbeat = ($heartbeatAgeSec !== null && $heartbeatAgeSec > $staleThreshold);
 		} elseif ($queueStatus === 1) {
 			$staleHeartbeat = ($heartbeatAgeSec !== null && $heartbeatAgeSec > 180);
@@ -908,11 +919,11 @@ class TelemetryService {
 		}
 		$meta = ($pkgId !== null && isset($pkgMetaById[$pkgId])) ? $pkgMetaById[$pkgId] : null;
 
-		$internalId = self::nonEmptyStringOrNull($rawActive['internalId'] ?? ($rawActive['internal_id'] ?? ($rawActive['modelName'] ?? null)))
+		$internalId = self::nonEmptyStringOrNull($rawActive['internalId'] ?? ($rawActive['internal_id'] ?? ($rawActive['modelName'] ?? ($rawActive['model'] ?? null))))
 			?? ($meta['internalId'] ?? null);
 		$label = self::nonEmptyStringOrNull($rawActive['label'] ?? ($rawActive['modelLabel'] ?? null))
 			?? ($meta['label'] ?? $internalId);
-		$resampleIdRaw = $rawActive['resampleId'] ?? ($rawActive['resample_id'] ?? ($rawActive['drid'] ?? null));
+		$resampleIdRaw = $rawActive['resampleId'] ?? ($rawActive['resampleID'] ?? ($rawActive['resample_id'] ?? ($rawActive['drid'] ?? null)));
 		$modelIdRaw = $rawActive['modelId'] ?? ($rawActive['model_id'] ?? ($rawActive['mid'] ?? null));
 		$startedAt = self::nonEmptyStringOrNull($rawActive['startedAt'] ?? ($rawActive['started_at'] ?? null));
 
@@ -926,6 +937,12 @@ class TelemetryService {
 			$elapsedMs = max(0, (int) round((float) $rawActive['elapsed_ms']));
 		}
 
+		$rssRaw = $rawActive['rssMb'] ?? ($rawActive['rss_mb'] ?? null);
+		$peakRssRaw = $rawActive['peakRssMb'] ?? ($rawActive['peak_rss_mb'] ?? null);
+		$memLimRaw = $rawActive['memoryLimitMb'] ?? ($rawActive['memory_limit_mb'] ?? null);
+		$timeoutRaw = $rawActive['timeoutSec'] ?? ($rawActive['timeout_sec'] ?? null);
+		$attemptRaw = $rawActive['attempt'] ?? null;
+
 		return [
 			'resampleId' => is_numeric($resampleIdRaw) && (int) $resampleIdRaw > 0 ? (int) $resampleIdRaw : null,
 			'modelId' => is_numeric($modelIdRaw) && (int) $modelIdRaw > 0 ? (int) $modelIdRaw : null,
@@ -935,6 +952,12 @@ class TelemetryService {
 			'stage' => self::nonEmptyStringOrNull($rawActive['stage'] ?? null) ?? 'training',
 			'startedAt' => $startedAt,
 			'elapsedMs' => $elapsedMs,
+			'rssMb' => is_numeric($rssRaw) && (int) $rssRaw >= 0 ? (int) $rssRaw : null,
+			'peakRssMb' => is_numeric($peakRssRaw) && (int) $peakRssRaw >= 0 ? (int) $peakRssRaw : null,
+			'memoryLimitMb' => is_numeric($memLimRaw) && (int) $memLimRaw > 0 ? (int) $memLimRaw : null,
+			'timeoutSec' => is_numeric($timeoutRaw) && (int) $timeoutRaw > 0 ? (int) $timeoutRaw : null,
+			'attempt' => is_numeric($attemptRaw) && (int) $attemptRaw > 0 ? (int) $attemptRaw : null,
+			'isolated' => !empty($rawActive['isolated']),
 		];
 	}
 

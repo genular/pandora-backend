@@ -360,7 +360,7 @@ if [ "$DB_PING_OK" -eq 1 ] && [ -x /usr/bin/php8.2 ] && [ -r "$CONFIG_FILE" ] &&
 			foreach ($rows as $row) {
 				$claim = trim((string)($row["claimed_by"] ?? ""));
 				$isAliveLocal = false;
-				if ($myHost !== "" && preg_match("/^(.+):slot[0-9]+:([0-9]+)$/", $claim, $m)) {
+				if ($myHost !== "" && preg_match("/^(.+):slot[0-9]+:(?:pid)?([0-9]+)$/", $claim, $m)) {
 					if ($m[1] === $myHost && (int)$m[2] > 0 && is_dir("/proc/" . (int)$m[2])) {
 						$isAliveLocal = true;
 					}

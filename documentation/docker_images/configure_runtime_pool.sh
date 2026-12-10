@@ -602,13 +602,14 @@ __MYSQL_CNF__
     printf 'VECLIB_MAXIMUM_THREADS=1\n'
     printf 'R_DATATABLE_NUM_THREADS=1\n'
     printf 'PANDORA_RUNTIME_PATH=%s\n' "$RUNTIME_DIR"
+    printf 'PANDORA_CRON_SLOTS=%s\n' "$CRON_SLOTS"
     printf 'PANDORA_MAX_CORES=%s\n' "$CRON_MAX_CORES"
     printf 'PANDORA_MAX_MEM_MB=%s\n' "$CRON_MAX_MEM_MB"
     printf 'PANDORA_R_DB_POOL_MAX=%s\n\n' "$R_DB_POOL_MAX"
 
     for ((slot = 1; slot <= CRON_SLOTS; slot++)); do
-        printf '* * * * * root install -d -m 2770 -o genular -g www-data "%s/locks" && /usr/bin/flock -n "%s/locks/pandora_cron_slot_%d.lock" /usr/bin/env PANDORA_CRON_SLOT=%d /usr/bin/Rscript --vanilla /var/www/genular/pandora-backend/cron/main.R cron_analysis --slot=%d >> /var/log/pandora-cron.log 2>&1\n' \
-            "$RUNTIME_DIR" "$RUNTIME_DIR" "$slot" "$slot" "$slot"
+        printf '* * * * * root install -d -m 2770 -o genular -g www-data "%s/locks" && /usr/bin/env PANDORA_CRON_SLOT=%d /usr/bin/bash /var/www/genular/pandora-backend/cron/run_slot.sh %d >> /var/log/pandora-cron.log 2>&1\n' \
+            "$RUNTIME_DIR" "$slot" "$slot"
     done
     printf '* * * * * root /usr/bin/bash /var/www/genular/pandora-backend/cron/maintenance.sh >> /var/log/pandora-cron.log 2>&1\n'
 } | write_atomic "${OUT_ROOT}/etc/cron.d/genular" 0644 "root:root"

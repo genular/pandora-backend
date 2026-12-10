@@ -513,7 +513,7 @@ if [ "${MODS[pandora_cron]}" == y ] || [ "${MODS[pandora_plots]}" == y ] || [ "$
         ## This package is not yet on CRAN. To install the latest development version you can install from the cloudyr drat repository:
         sudo Rscript -e "install.packages('aws.s3', repos = c('cloudyr' = 'http://cloudyr.github.io/drat'))"
         sudo Rscript -e "install.packages(c('BiocManager', 'plumber', 'config', 'DBI', 'pool', 'urltools', 'RMySQL', 'RMariaDB', 'PKI', 'data.table', 'RCurl', 'mime', 'reshape2', 'plyr', 'hablar'), repos='https://cloud.r-project.org')"
-        sudo Rscript -e "options(Ncpus = max(1L, parallel::detectCores() - 1L)); pkgs <- c('svglite', 'systemfonts', 'ragg', 'vegan', 'filelock', 'irlba', 'RSpectra', 'matrixStats'); missing <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]; if (length(missing) > 0L) install.packages(missing, repos = 'https://cloud.r-project.org')"
+        sudo Rscript -e "options(Ncpus = max(1L, parallel::detectCores() - 1L)); pkgs <- c('svglite', 'systemfonts', 'ragg', 'vegan', 'filelock', 'irlba', 'RSpectra', 'matrixStats', 'processx'); missing <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]; if (length(missing) > 0L) install.packages(missing, repos = 'https://cloud.r-project.org')"
         
 
         ## Check some shared deps
@@ -882,8 +882,8 @@ if [ "${MODS[pandora_api]}" == y ] || [ "${MODS[pandora_cron]}" == y ] || [ "${M
     echo "${red}"
     echo "# Since you will run analysis here on shared server you need to create cron task that will check for any new queues to process"
     echo "# We suggest creating crontab task like this"
-    echo "chmod 0750 /var/www/genular/pandora-backend/cron/main.R"
-    echo "* * * * * OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 R_DATATABLE_NUM_THREADS=1 /usr/bin/flock -n ${B_CONF[runtime_path]}/locks/pandora_cron_slot_1.lock /usr/bin/env PANDORA_CRON_SLOT=1 /usr/bin/Rscript --vanilla /var/www/genular/pandora-backend/cron/main.R cron_analysis --slot=1 >> /var/log/pandora-cron.log 2>&1"
+    echo "chmod 0750 /var/www/genular/pandora-backend/cron/main.R /var/www/genular/pandora-backend/cron/run_slot.sh /var/www/genular/pandora-backend/cron/exec_isolated.sh /var/www/genular/pandora-backend/cron/run_model_worker.R /var/www/genular/pandora-backend/cron/run_preprocess_worker.R"
+    echo "* * * * * OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 R_DATATABLE_NUM_THREADS=1 PANDORA_RUNTIME_PATH=${B_CONF[runtime_path]} PANDORA_CRON_SLOTS=1 PANDORA_CRON_SLOT=1 /usr/bin/bash /var/www/genular/pandora-backend/cron/run_slot.sh 1 >> /var/log/pandora-cron.log 2>&1"
     echo "${clear}"
 fi
 

@@ -9,7 +9,8 @@ BLIS_NUM_THREADS=1
 VECLIB_MAXIMUM_THREADS=1
 R_DATATABLE_NUM_THREADS=1
 PANDORA_RUNTIME_PATH=/mnt/runtime
+PANDORA_CRON_SLOTS=1
 
 # Look for new analysis and try to process them
-* * * * * root install -d -m 2770 -o genular -g www-data "/mnt/runtime/locks" && /usr/bin/flock -n "/mnt/runtime/locks/pandora_cron_slot_1.lock" /usr/bin/env PANDORA_CRON_SLOT=1 /usr/bin/Rscript --vanilla /var/www/genular/pandora-backend/cron/main.R cron_analysis --slot=1 >> /var/log/pandora-cron.log 2>&1
+* * * * * root install -d -m 2770 -o genular -g www-data "/mnt/runtime/locks" && /usr/bin/env PANDORA_CRON_SLOT=1 /usr/bin/bash /var/www/genular/pandora-backend/cron/run_slot.sh 1 >> /var/log/pandora-cron.log 2>&1
 * * * * * root /usr/bin/bash /var/www/genular/pandora-backend/cron/maintenance.sh >> /var/log/pandora-cron.log 2>&1

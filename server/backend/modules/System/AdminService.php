@@ -2098,8 +2098,10 @@ class AdminService
                 if (file_exists($stopFlagPath)) {
                     @unlink($stopFlagPath);
                 }
+                StudyDesignSchemaService::ensureSchema($this->database->pdo);
                 $this->database->update('dataset_resamples', [
                     'status' => 2,
+                    'attempt_count' => 0,
                     'error' => null,
                     'updated' => Medoo::raw('NOW()'),
                 ], [
@@ -2108,6 +2110,14 @@ class AdminService
                         'status' => [6, 4],
                     ],
                 ]);
+                try {
+                    $clrStmt = $this->database->pdo->prepare(
+                        'UPDATE dataset_queue SET claimed_by = NULL, claimed_at = NULL, heartbeat_at = NULL, lease_expires_at = NULL WHERE id = ?'
+                    );
+                    $clrStmt->execute([$queueId]);
+                } catch (\Throwable $e) {
+                    // Continue updating queue status even if lease columns are absent
+                }
                 $this->DatasetQueue->setProcessingStatus($queueId, 1);
                 $msg = sprintf('Re-queued failed/stalled splits on SIMON Task #%d "%s"', $queueId, $qName);
                 break;

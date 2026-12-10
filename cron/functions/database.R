@@ -3,6 +3,7 @@
 .pandora_cron_db_state$lease_enabled <- TRUE
 .pandora_cron_db_state$lease_warned <- FALSE
 .pandora_cron_db_state$skip_locked_supported <- TRUE
+.pandora_cron_db_state$attempt_cols_enabled <- TRUE
 
 pandora_is_mysql_dup_schema_err <- function(msg) {
     txt <- tolower(as.character(msg %||% "")[1L])
@@ -233,28 +234,50 @@ db.apps.claimNextQueue <- function(worker_id, initial_lease_sec = 900L) {
 #' @param worker_id Active worker identity string
 #' @param lease_sec Requested lease TTL in seconds (default 900L, min 60L)
 #' @return Logical scalar TRUE iff lease remains validly held and active
-db.apps.renewQueueLease <- function(queue_id, worker_id, lease_sec = 900L) {
+db.apps.renewQueueLeaseDetailed <- function(queue_id, worker_id, lease_sec = 90L) {
     qid <- suppressWarnings(as.integer(queue_id)[1L])
     wid <- pandora_normalize_worker_id(worker_id)
-    lease_i <- pandora_normalize_lease_sec(lease_sec, default_sec = 900L)
+    lease_i <- pandora_normalize_lease_sec(lease_sec, default_sec = 90L)
     if (is.na(qid) || qid <= 0L || !nzchar(wid)) {
-        return(FALSE)
+        return(list(state = "lost", queue_status = NA_integer_, deleted = FALSE))
     }
 
-    check_active_status_only <- function() {
-        q <- pool::sqlInterpolate(
-            databasePool,
-            "SELECT 1 AS ok FROM dataset_queue WHERE id = ?qid AND status IN (1, 3, 4, 8) LIMIT 1;",
+    inspect_queue_state <- function(conn) {
+        q <- DBI::sqlInterpolate(
+            conn,
+            "SELECT status, claimed_by FROM dataset_queue WHERE id = ?qid LIMIT 1;",
             qid = qid
         )
-        res <- DBI::dbGetQuery(databasePool, q)
-        is.data.frame(res) && nrow(res) >= 1L
+        res <- DBI::dbGetQuery(conn, q)
+        if (!is.data.frame(res) || nrow(res) < 1L) {
+            return(list(state = "lost", queue_status = NA_integer_, deleted = TRUE))
+        }
+        qst <- suppressWarnings(as.integer(res$status[1L]))
+        owner <- if (is.null(res$claimed_by) || is.na(res$claimed_by[1L])) "" else trimws(as.character(res$claimed_by[1L]))
+        if (!(qst %in% c(1L, 3L, 4L, 8L))) {
+            return(list(state = "lost", queue_status = qst, deleted = FALSE))
+        }
+        if (isTRUE(.pandora_cron_db_state$lease_enabled) && !identical(owner, wid)) {
+            return(list(state = "lost", queue_status = qst, deleted = FALSE))
+        }
+        list(state = "ok", queue_status = qst, deleted = FALSE)
     }
 
     if (!isTRUE(.pandora_cron_db_state$lease_enabled)) {
-        return(tryCatch(check_active_status_only(), error = function(e) {
+        return(tryCatch({
+            conn <- pool::poolCheckout(databasePool)
+            on.exit(pool::poolReturn(conn), add = TRUE)
+            q <- DBI::sqlInterpolate(conn, "SELECT status FROM dataset_queue WHERE id = ?qid LIMIT 1;", qid = qid)
+            res <- DBI::dbGetQuery(conn, q)
+            if (!is.data.frame(res) || nrow(res) < 1L) {
+                list(state = "lost", queue_status = NA_integer_, deleted = TRUE)
+            } else {
+                qst <- suppressWarnings(as.integer(res$status[1L]))
+                list(state = if (qst %in% c(1L, 3L, 4L, 8L)) "ok" else "lost", queue_status = qst, deleted = FALSE)
+            }
+        }, error = function(e) {
             cat(paste0("===> WARNING: renewQueueLease status check failed (queue_id=", qid, "): ", conditionMessage(e), "\r\n"))
-            FALSE
+            list(state = "db_error", queue_status = NA_integer_, deleted = FALSE)
         }))
     }
 
@@ -277,25 +300,23 @@ db.apps.renewQueueLease <- function(queue_id, worker_id, lease_sec = 900L) {
         )
         affected <- suppressWarnings(as.integer(DBI::dbExecute(conn, upd_q)))
         if (!is.na(affected) && affected >= 1L) {
-            return(TRUE)
+            return(list(state = "ok", queue_status = NA_integer_, deleted = FALSE))
         }
-        # RMySQL without CLIENT_FOUND_ROWS returns 0 if NOW() and lease_expires_at fall in the same second
-        chk_q <- DBI::sqlInterpolate(
-            conn,
-            "SELECT 1 AS ok FROM dataset_queue WHERE id = ?qid AND claimed_by = ?wid AND status IN (1, 3, 4, 8) LIMIT 1;",
-            qid = qid,
-            wid = wid
-        )
-        chk <- DBI::dbGetQuery(conn, chk_q)
-        is.data.frame(chk) && nrow(chk) >= 1L
+        # Disambiguate same-second RMySQL 0-row update from paused/canceled/deleted/reclaimed rows
+        inspect_queue_state(conn)
     }, error = function(e) {
         if (pandora_is_missing_lease_col_err(conditionMessage(e))) {
             pandora_warn_lease_fallback_once()
-            return(tryCatch(check_active_status_only(), error = function(e2) FALSE))
+            return(list(state = "db_error", queue_status = NA_integer_, deleted = FALSE))
         }
         cat(paste0("===> WARNING: renewQueueLease failed (queue_id=", qid, "): ", conditionMessage(e), "\r\n"))
-        FALSE
+        list(state = "db_error", queue_status = NA_integer_, deleted = FALSE)
     })
+}
+
+db.apps.renewQueueLease <- function(queue_id, worker_id, lease_sec = 900L) {
+    res <- db.apps.renewQueueLeaseDetailed(queue_id, worker_id, lease_sec = lease_sec)
+    identical(res$state, "ok")
 }
 
 #' @title Update dataset_queue.status guarded by active worker lease ownership
@@ -402,7 +423,9 @@ pandora_ensure_telemetry_schema <- function(pool) {
     if (is.null(pool)) return(invisible(FALSE))
     .pandora_cron_db_state$schema_attempted <- TRUE
     lease_cols <- c("claimed_by", "claimed_at", "heartbeat_at", "lease_expires_at")
+    attempt_cols <- c("attempt_count", "last_exit_code", "peak_rss_mb")
     lease_cols_ok <- TRUE
+    attempt_cols_ok <- TRUE
     tryCatch({
         col_specs <- list(
             list(table = "dataset_queue", column = "progress_json", ddl = "ALTER TABLE `dataset_queue` ADD COLUMN `progress_json` longtext DEFAULT NULL COMMENT 'Live JSON telemetry snapshot written by cron/main.R'"),
@@ -414,9 +437,13 @@ pandora_ensure_telemetry_schema <- function(pool) {
             list(table = "dataset_resamples", column = "batch_column", ddl = "ALTER TABLE `dataset_resamples` ADD COLUMN `batch_column` varchar(255) DEFAULT NULL"),
             list(table = "dataset_resamples", column = "batch_method", ddl = "ALTER TABLE `dataset_resamples` ADD COLUMN `batch_method` varchar(32) DEFAULT NULL"),
             list(table = "dataset_resamples", column = "time_column", ddl = "ALTER TABLE `dataset_resamples` ADD COLUMN `time_column` varchar(255) DEFAULT NULL"),
+            list(table = "dataset_resamples", column = "attempt_count", ddl = "ALTER TABLE `dataset_resamples` ADD COLUMN `attempt_count` smallint(5) unsigned NOT NULL DEFAULT 0"),
             list(table = "models", column = "started_at", ddl = "ALTER TABLE `models` ADD COLUMN `started_at` datetime DEFAULT NULL"),
             list(table = "models", column = "stage", ddl = "ALTER TABLE `models` ADD COLUMN `stage` varchar(32) DEFAULT NULL"),
-            list(table = "models", column = "error_code", ddl = "ALTER TABLE `models` ADD COLUMN `error_code` varchar(64) DEFAULT NULL")
+            list(table = "models", column = "error_code", ddl = "ALTER TABLE `models` ADD COLUMN `error_code` varchar(64) DEFAULT NULL"),
+            list(table = "models", column = "attempt_count", ddl = "ALTER TABLE `models` ADD COLUMN `attempt_count` smallint(5) unsigned NOT NULL DEFAULT 0"),
+            list(table = "models", column = "last_exit_code", ddl = "ALTER TABLE `models` ADD COLUMN `last_exit_code` int(11) DEFAULT NULL"),
+            list(table = "models", column = "peak_rss_mb", ddl = "ALTER TABLE `models` ADD COLUMN `peak_rss_mb` int(10) unsigned DEFAULT NULL")
         )
         for (spec in col_specs) {
             tryCatch({
@@ -436,11 +463,15 @@ pandora_ensure_telemetry_schema <- function(pool) {
                     if (identical(spec$table, "dataset_queue") && (spec$column %in% lease_cols)) {
                         lease_cols_ok <<- FALSE
                     }
+                    if (spec$column %in% attempt_cols) {
+                        attempt_cols_ok <<- FALSE
+                    }
                     cat(paste0("===> WARNING: pandora_ensure_telemetry_schema failed for ", spec$table, ".", spec$column, ": ", msg, "\r\n"))
                 }
             })
         }
         .pandora_cron_db_state$lease_enabled <- lease_cols_ok
+        .pandora_cron_db_state$attempt_cols_enabled <- attempt_cols_ok
 
         idx_specs <- list(
             list(table = "models", index = "idx_models_drid_status", ddl = "ALTER TABLE `models` ADD INDEX `idx_models_drid_status` (`drid`, `status`);"),
@@ -487,20 +518,22 @@ pandora_classify_model_error <- function(err_text) {
     if (grepl("rank[- ]deficien|singular|non-conformable|lapack|not positive definite", txt)) return("RANK_DEFICIENT")
     if (grepl("converg|maxit|maximum.*iteration|separation", txt)) return("CONVERGENCE")
     if (grepl("one class|two classes|single class|only one.*level|fewer than 2", txt)) return("SINGLE_CLASS")
-    if (grepl("cannot allocate|out of memory|memory limit|allocvector|std::bad_alloc|\\boom\\b", txt)) return("MEMORY")
+    if (grepl("cannot allocate|out of memory|memory limit|memory ceiling|allocvector|std::bad_alloc|\\boom\\b|sigkill|exit 137", txt)) return("MEMORY")
+    if (grepl("sigsegv|sigabrt|sigill|sigbus|sigfpe|segmentation fault|native.*crash|worker_crash|exit 139|exit 134", txt)) return("WORKER_CRASH")
     if (grepl("save|upload|write file|file information", txt)) return("SAVE_FAILED")
     if (grepl("unsupported|restricted|non-survival|non-regression|unknown caret model", txt)) return("UNSUPPORTED")
-    if (grepl("interrupt|killed|sigterm|sigkill|aborted", txt)) return("WORKER_INTERRUPTED")
+    if (grepl("interrupt|killed|sigterm|aborted", txt)) return("WORKER_INTERRUPTED")
     "UNKNOWN"
 }
 
 #' @title Upsert real-time lifecycle status and stage for a (drid, mpid) model row
+#' @return Reserved models.id integer (or invisible(NA_integer_) on failure)
 #' @keywords internal
-db.apps.pandora.markModelStage <- function(drid, mpid, status, stage, error_code = NULL, error_msg = NULL) {
+db.apps.pandora.markModelStage <- function(drid, mpid, status, stage, error_code = NULL, error_msg = NULL, increment_attempt = FALSE, exit_code = NULL, peak_rss_mb = NULL) {
     drid_i <- suppressWarnings(as.integer(drid)[1L])
     mpid_i <- suppressWarnings(as.integer(mpid)[1L])
     status_i <- suppressWarnings(as.integer(status)[1L])
-    if (is.na(drid_i) || is.na(mpid_i) || is.na(status_i)) return(invisible(FALSE))
+    if (is.na(drid_i) || is.na(mpid_i) || is.na(status_i)) return(invisible(NA_integer_))
     stage_s <- if (is.null(stage) || length(stage) == 0L || is.na(stage[1L])) NA_character_ else as.character(stage[1L])
     err_code_s <- if (is.null(error_code) || length(error_code) == 0L || is.na(error_code[1L]) || !nzchar(as.character(error_code[1L]))) NA_character_ else as.character(error_code[1L])
     err_msg_s <- if (is.null(error_msg) || length(error_msg) == 0L || all(is.na(error_msg))) {
@@ -509,38 +542,106 @@ db.apps.pandora.markModelStage <- function(drid, mpid, status, stage, error_code
         joined <- paste(as.character(error_msg[!is.na(error_msg)]), collapse = "\n")
         if (nzchar(joined)) joined else NA_character_
     }
-    if (identical(stage_s, "training") && is.na(err_msg_s)) {
+    is_start_stage <- stage_s %in% c("loading", "training")
+    if (isTRUE(is_start_stage) && is.na(err_msg_s)) {
         err_code_s <- NA_character_
     }
+    inc_i <- if (isTRUE(increment_attempt)) 1L else 0L
+    exit_i <- if (is.null(exit_code) || length(exit_code) == 0L || is.na(exit_code[1L])) NA_integer_ else suppressWarnings(as.integer(exit_code[1L]))
+    rss_i <- if (is.null(peak_rss_mb) || length(peak_rss_mb) == 0L || is.na(peak_rss_mb[1L])) NA_integer_ else max(0L, suppressWarnings(as.integer(peak_rss_mb[1L])))
 
-    sql <- "INSERT INTO `models`
-                (`drid`, `mpid`, `status`, `stage`, `error_code`, `error`, `started_at`, `created`, `updated`)
-            VALUES
-                (?drid, ?mpid, ?status, ?stage, ?error_code, ?error, IF(?stage = 'training', NOW(), NULL), NOW(), NOW())
-            ON DUPLICATE KEY UPDATE
-                `status` = VALUES(`status`),
-                `stage` = VALUES(`stage`),
-                `error_code` = IF(VALUES(`stage`) = 'training' AND VALUES(`error`) IS NULL, NULL, VALUES(`error_code`)),
-                `error` = IF(VALUES(`stage`) = 'training' AND VALUES(`error`) IS NULL, NULL, VALUES(`error`)),
-                `started_at` = IF(VALUES(`stage`) = 'training' AND `started_at` IS NULL, NOW(), `started_at`),
-                `updated` = NOW();"
+    use_ext <- isTRUE(.pandora_cron_db_state$attempt_cols_enabled)
+    sql <- if (use_ext) {
+        "INSERT INTO `models`
+            (`drid`, `mpid`, `status`, `stage`, `error_code`, `error`, `attempt_count`, `last_exit_code`, `peak_rss_mb`, `started_at`, `created`, `updated`)
+        VALUES
+            (?drid, ?mpid, ?status, ?stage, ?error_code, ?error, ?inc, ?exit_code, ?peak_rss, IF(?stage IN ('loading','training'), NOW(), NULL), NOW(), NOW())
+        ON DUPLICATE KEY UPDATE
+            `id` = LAST_INSERT_ID(`id`),
+            `status` = VALUES(`status`),
+            `stage` = VALUES(`stage`),
+            `error_code` = IF(VALUES(`stage`) IN ('loading','training') AND VALUES(`error`) IS NULL, NULL, VALUES(`error_code`)),
+            `error` = IF(VALUES(`stage`) IN ('loading','training') AND VALUES(`error`) IS NULL, NULL, VALUES(`error`)),
+            `attempt_count` = `attempt_count` + ?inc,
+            `last_exit_code` = IF(?exit_code IS NOT NULL, ?exit_code, `last_exit_code`),
+            `peak_rss_mb` = IF(?peak_rss IS NOT NULL, ?peak_rss, `peak_rss_mb`),
+            `started_at` = IF(?inc = 1, NOW(), IF(VALUES(`stage`) IN ('loading','training') AND `started_at` IS NULL, NOW(), `started_at`)),
+            `updated` = NOW();"
+    } else {
+        "INSERT INTO `models`
+            (`drid`, `mpid`, `status`, `stage`, `error_code`, `error`, `started_at`, `created`, `updated`)
+        VALUES
+            (?drid, ?mpid, ?status, ?stage, ?error_code, ?error, IF(?stage IN ('loading','training'), NOW(), NULL), NOW(), NOW())
+        ON DUPLICATE KEY UPDATE
+            `id` = LAST_INSERT_ID(`id`),
+            `status` = VALUES(`status`),
+            `stage` = VALUES(`stage`),
+            `error_code` = IF(VALUES(`stage`) IN ('loading','training') AND VALUES(`error`) IS NULL, NULL, VALUES(`error_code`)),
+            `error` = IF(VALUES(`stage`) IN ('loading','training') AND VALUES(`error`) IS NULL, NULL, VALUES(`error`)),
+            `started_at` = IF(VALUES(`stage`) IN ('loading','training') AND `started_at` IS NULL, NOW(), `started_at`),
+            `updated` = NOW();"
+    }
     tryCatch({
-        q <- sqlInterpolate(
-            databasePool,
-            sql,
-            drid = drid_i,
-            mpid = mpid_i,
-            status = status_i,
-            stage = stage_s,
-            error_code = err_code_s,
-            error = err_msg_s
-        )
-        dbExecute(databasePool, q)
-        invisible(TRUE)
+        q <- if (use_ext) {
+            sqlInterpolate(
+                databasePool,
+                sql,
+                drid = drid_i,
+                mpid = mpid_i,
+                status = status_i,
+                stage = stage_s,
+                error_code = err_code_s,
+                error = err_msg_s,
+                inc = inc_i,
+                exit_code = exit_i,
+                peak_rss = rss_i
+            )
+        } else {
+            sqlInterpolate(
+                databasePool,
+                sql,
+                drid = drid_i,
+                mpid = mpid_i,
+                status = status_i,
+                stage = stage_s,
+                error_code = err_code_s,
+                error = err_msg_s
+            )
+        }
+        exec_res <- dbExecuteGetLastId(q, accept_counts = c(0L, 1L, 2L))
+        mid <- if (!is.null(exec_res$last_id) && is.finite(exec_res$last_id)) as.integer(exec_res$last_id) else NA_integer_
+        if (is.na(mid) || mid <= 0L) {
+            sel <- dbGetQuery(databasePool, sqlInterpolate(databasePool, "SELECT id FROM `models` WHERE `drid` = ?drid AND `mpid` = ?mpid LIMIT 1;", drid = drid_i, mpid = mpid_i))
+            if (is.data.frame(sel) && nrow(sel) >= 1L) mid <- suppressWarnings(as.integer(sel$id[1L]))
+        }
+        invisible(mid)
     }, error = function(e) {
         cat(paste0("===> WARNING: markModelStage failed (drid=", drid_i, ", mpid=", mpid_i, ", stage=", stage_s, "): ", conditionMessage(e), "\r\n"))
-        invisible(FALSE)
+        invisible(NA_integer_)
     })
+}
+
+#' @title Read current attempt_count for a (drid, mpid) model row
+#' @keywords internal
+db.apps.pandora.getModelAttemptCount <- function(drid, mpid) {
+    if (!isTRUE(.pandora_cron_db_state$attempt_cols_enabled)) return(0L)
+    tryCatch({
+        q <- sqlInterpolate(databasePool, "SELECT attempt_count FROM `models` WHERE `drid` = ?drid AND `mpid` = ?mpid LIMIT 1;", drid = as.integer(drid), mpid = as.integer(mpid))
+        res <- dbGetQuery(databasePool, q)
+        if (is.data.frame(res) && nrow(res) >= 1L && !is.na(res$attempt_count[1L])) as.integer(res$attempt_count[1L]) else 0L
+    }, error = function(e) 0L)
+}
+
+#' @title Remove an incomplete running model placeholder when paused by the user so Resume re-runs it cleanly
+#' @keywords internal
+db.apps.pandora.clearPausedModelStub <- function(model_id) {
+    mid <- suppressWarnings(as.integer(model_id)[1L])
+    if (is.na(mid) || mid <= 0L) return(invisible(FALSE))
+    tryCatch({
+        q <- sqlInterpolate(databasePool, "DELETE FROM `models` WHERE `id` = ?mid AND `status` = 2 AND `ufid` IS NULL LIMIT 1;", mid = mid)
+        dbExecute(databasePool, q)
+        invisible(TRUE)
+    }, error = function(e) invisible(FALSE))
 }
 
 #' @title Persist compact JSON telemetry snapshot onto dataset_queue.progress_json
@@ -564,28 +665,103 @@ db.apps.pandora.updateQueueProgress <- function(queue_id, payload_list) {
     })
 }
 
-#' @title Mark any orphaned running (status = 2) models in a claimed queue as failed/interrupted
+#' @title Recover orphaned running (status = 2) models in a newly claimed queue with bounded retry
 #' @keywords internal
-db.apps.pandora.recoverOrphanedRunningModels <- function(queue_id) {
+db.apps.pandora.recoverOrphanedRunningModels <- function(queue_id, max_attempts = 2L) {
     qid <- suppressWarnings(as.integer(queue_id)[1L])
+    max_a <- max(1L, suppressWarnings(as.integer(max_attempts)[1L]))
     if (is.na(qid) || qid <= 0L) return(invisible(0L))
-    sql <- "UPDATE `models` m
-            INNER JOIN `dataset_resamples` dr ON dr.id = m.drid
-            SET m.status = 0,
-                m.stage = 'failed',
-                m.error_code = 'WORKER_INTERRUPTED',
-                m.error = COALESCE(NULLIF(m.error, ''), 'Worker process interrupted before model completed.'),
-                m.updated = NOW()
-            WHERE dr.dqid = ?qid AND m.status = 2;"
     tryCatch({
-        q <- sqlInterpolate(databasePool, sql, qid = qid)
-        affected <- as.integer(dbExecute(databasePool, q))
+        if (isTRUE(.pandora_cron_db_state$attempt_cols_enabled) && max_a > 1L) {
+            fail_msg <- sprintf("Worker process was interrupted across %d attempt(s); marked failed to prevent blocking the queue.", max_a)
+            sql_fail <- "UPDATE `models` m
+                         INNER JOIN `dataset_resamples` dr ON dr.id = m.drid
+                         SET m.status = 0,
+                             m.stage = 'failed',
+                             m.error_code = 'WORKER_CRASH',
+                             m.error = COALESCE(NULLIF(m.error, ''), ?fmsg),
+                             m.updated = NOW()
+                         WHERE dr.dqid = ?qid AND m.status = 2 AND m.attempt_count >= ?maxa;"
+            failed_n <- as.integer(dbExecute(databasePool, sqlInterpolate(databasePool, sql_fail, fmsg = fail_msg, qid = qid, maxa = max_a)))
+
+            sql_retry <- "UPDATE `models` m
+                          INNER JOIN `dataset_resamples` dr ON dr.id = m.drid
+                          SET m.stage = 'retrying',
+                              m.error_code = 'WORKER_INTERRUPTED',
+                              m.updated = NOW()
+                          WHERE dr.dqid = ?qid AND m.status = 2 AND m.attempt_count < ?maxa;"
+            retry_n <- as.integer(dbExecute(databasePool, sqlInterpolate(databasePool, sql_retry, qid = qid, maxa = max_a)))
+            if ((!is.na(failed_n) && failed_n > 0L) || (!is.na(retry_n) && retry_n > 0L)) {
+                cat(sprintf("===> WARNING: Recovered orphaned running models for queueID %d (retrying=%d, failed_max_attempts=%d)\r\n",
+                    qid, ifelse(is.na(retry_n), 0L, retry_n), ifelse(is.na(failed_n), 0L, failed_n)))
+            }
+            return(invisible(ifelse(is.na(failed_n), 0L, failed_n) + ifelse(is.na(retry_n), 0L, retry_n)))
+        }
+
+        sql <- "UPDATE `models` m
+                INNER JOIN `dataset_resamples` dr ON dr.id = m.drid
+                SET m.status = 0,
+                    m.stage = 'failed',
+                    m.error_code = 'WORKER_INTERRUPTED',
+                    m.error = COALESCE(NULLIF(m.error, ''), 'Worker process interrupted before model completed.'),
+                    m.updated = NOW()
+                WHERE dr.dqid = ?qid AND m.status = 2;"
+        affected <- as.integer(dbExecute(databasePool, sqlInterpolate(databasePool, sql, qid = qid)))
         if (!is.na(affected) && affected > 0L) {
             cat(paste0("===> WARNING: Recovered ", affected, " orphaned running model(s) for queueID ", qid, "\r\n"))
         }
         invisible(affected)
     }, error = function(e) {
         cat(paste0("===> WARNING: recoverOrphanedRunningModels failed (queue_id=", qid, "): ", conditionMessage(e), "\r\n"))
+        invisible(0L)
+    })
+}
+
+#' @title Increment attempt_count and mark resample active (status = 4) prior to isolated preprocessing/RFE
+#' @keywords internal
+db.apps.pandora.incrementResampleAttempt <- function(resample_id) {
+    rid <- suppressWarnings(as.integer(resample_id)[1L])
+    if (is.na(rid) || rid <= 0L) return(invisible(1L))
+    tryCatch({
+        if (isTRUE(.pandora_cron_db_state$attempt_cols_enabled)) {
+            q <- sqlInterpolate(databasePool, "UPDATE `dataset_resamples` SET `status` = 4, `attempt_count` = `attempt_count` + 1, `updated` = NOW() WHERE `id` = ?rid;", rid = rid)
+            dbExecute(databasePool, q)
+            sel <- dbGetQuery(databasePool, sqlInterpolate(databasePool, "SELECT `attempt_count` FROM `dataset_resamples` WHERE `id` = ?rid LIMIT 1;", rid = rid))
+            if (is.data.frame(sel) && nrow(sel) >= 1L && !is.na(sel$attempt_count[1L])) {
+                return(invisible(as.integer(sel$attempt_count[1L])))
+            }
+        } else {
+            updateDatabaseField("dataset_resamples", "status", 4, "id", rid)
+        }
+        invisible(1L)
+    }, error = function(e) {
+        invisible(1L)
+    })
+}
+
+#' @title Fail resamples repeatedly interrupted during preprocessing/RFE (ufid_train IS NULL) to stop crash loops
+#' @keywords internal
+db.apps.pandora.recoverOrphanedRunningResamples <- function(queue_id, max_attempts = 2L) {
+    qid <- suppressWarnings(as.integer(queue_id)[1L])
+    max_a <- max(1L, suppressWarnings(as.integer(max_attempts)[1L]))
+    if (is.na(qid) || qid <= 0L || !isTRUE(.pandora_cron_db_state$attempt_cols_enabled)) return(invisible(0L))
+    fail_msg <- sprintf("Preprocessing/RFE was interrupted across %d attempt(s) before creating train/test partitions; marked failed to prevent blocking the queue.", max_a)
+    tryCatch({
+        sql <- "UPDATE `dataset_resamples`
+                SET `status` = 6,
+                    `error` = COALESCE(NULLIF(`error`, ''), ?fmsg),
+                    `updated` = NOW()
+                WHERE `dqid` = ?qid
+                  AND `status` = 4
+                  AND `ufid_train` IS NULL
+                  AND `attempt_count` >= ?maxa;"
+        affected <- as.integer(dbExecute(databasePool, sqlInterpolate(databasePool, sql, fmsg = fail_msg, qid = qid, maxa = max_a)))
+        if (!is.na(affected) && affected > 0L) {
+            cat(sprintf("===> WARNING: Marked %d poison-pill preprocessing/RFE resample(s) as failed for queueID %d\r\n", affected, qid))
+        }
+        invisible(affected)
+    }, error = function(e) {
+        cat(paste0("===> WARNING: recoverOrphanedRunningResamples failed (queue_id=", qid, "): ", conditionMessage(e), "\r\n"))
         invisible(0L)
     })
 }
@@ -1142,7 +1318,8 @@ db.apps.pandora.saveFeatureSetsInfo <- function(data, samples, total_features, p
 db.apps.pandora.saveMethodAnalysisData <- function(resampleID, trainModel, 
     predictionConfusionMatrix, model_details, 
     performanceVariables, prAUC, AUROC, predPostResample, outcome_mapping,
-    errors, model_time_start){
+    errors, model_time_start, train_perf = NULL, training_time_ms = NULL,
+    explicit_error_code = NULL, exit_code = NULL, peak_rss_mb = NULL){
     model_status <- 1
     training_time <- NULL
 
@@ -1162,7 +1339,9 @@ db.apps.pandora.saveMethodAnalysisData <- function(resampleID, trainModel,
         errors <- NULL
     }
 
-    if (trainModel$status == TRUE) {
+    if (!is.null(training_time_ms) && length(training_time_ms) == 1L && is.finite(as.numeric(training_time_ms))) {
+        training_time <- max(0, ceiling(as.numeric(training_time_ms)))
+    } else if (isTRUE(trainModel$status)) {
         ## Get only model training time
         training_time <- ceiling(as.numeric(trainModel$data$times$everything[3]) * 1000)
     }else{
@@ -1205,7 +1384,13 @@ db.apps.pandora.saveMethodAnalysisData <- function(resampleID, trainModel,
 
     error_param <- if (is.null(errors)) NA_character_ else as.character(errors)
     stage_param <- if (as.integer(model_status) == 1L) "done" else "failed"
-    error_code_param <- if (as.integer(model_status) == 1L) NA_character_ else pandora_classify_model_error(error_param)
+    error_code_param <- if (as.integer(model_status) == 1L) {
+        NA_character_
+    } else if (!is.null(explicit_error_code) && length(explicit_error_code) == 1L && !is.na(explicit_error_code) && nzchar(trimws(as.character(explicit_error_code)))) {
+        toupper(trimws(as.character(explicit_error_code)))
+    } else {
+        pandora_classify_model_error(error_param)
+    }
     query <- sqlInterpolate(databasePool, sql, 
         drid=as.integer(resampleID), 
         mpid=as.integer(model_details$id), 
@@ -1228,21 +1413,33 @@ db.apps.pandora.saveMethodAnalysisData <- function(resampleID, trainModel,
 
     ## Insert other model Variables:
     if(!is.null(modelID)){
-        ## MySQL query placeholder
+        if (isTRUE(.pandora_cron_db_state$attempt_cols_enabled) && (!is.null(exit_code) || !is.null(peak_rss_mb))) {
+            ec_i <- if (is.null(exit_code) || length(exit_code) == 0L || is.na(exit_code[1L])) NA_integer_ else suppressWarnings(as.integer(exit_code[1L]))
+            pr_i <- if (is.null(peak_rss_mb) || length(peak_rss_mb) == 0L || is.na(peak_rss_mb[1L])) NA_integer_ else max(0L, suppressWarnings(as.integer(peak_rss_mb[1L])))
+            try(dbExecute(databasePool, sqlInterpolate(
+                databasePool,
+                "UPDATE `models` SET `last_exit_code` = IF(?ec IS NOT NULL, ?ec, `last_exit_code`), `peak_rss_mb` = IF(?pr IS NOT NULL, ?pr, `peak_rss_mb`) WHERE `id` = ?mid;",
+                ec = ec_i, pr = pr_i, mid = as.integer(modelID)
+            )), silent = TRUE)
+        }
         prefQuery <- NULL                   
 
         ## Insert Model Training parameters
         print(paste0("===> INFO: Inserting model performance variables for modelID: ", modelID))
 
-        if (trainModel$status == TRUE) {
-            if (isTRUE(trainModel$data$isSurvival)) {
+        if (isTRUE(trainModel$status)) {
+            if (!is.null(train_perf) && is.data.frame(train_perf)) {
+                preferencies <- train_perf
+            } else if (isTRUE(trainModel$data$isSurvival)) {
                 preferencies <- if (!is.null(trainModel$data$trainPerf) && is.data.frame(trainModel$data$trainPerf)) {
                     trainModel$data$trainPerf
                 } else {
                     data.frame(TrainCIndex = NA_real_, stringsAsFactors = FALSE)
                 }
-            } else {
+            } else if (!is.null(trainModel$data)) {
                 preferencies <- caret::getTrainPerf(trainModel$data)
+            } else {
+                preferencies <- data.frame()
             }
             preferencies <- preferencies[, !(names(preferencies) %in% c("method")), drop = FALSE]
             performanceVariables <- getPerformanceVariable(names(preferencies), performanceVariables)

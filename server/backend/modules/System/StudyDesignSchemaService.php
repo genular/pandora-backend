@@ -72,6 +72,11 @@ class StudyDesignSchemaService {
                     'ddl' => "ALTER TABLE `dataset_resamples` ADD COLUMN `time_column` varchar(255) DEFAULT NULL COMMENT 'Original display name of longitudinal timepoint column if tagged' AFTER `batch_method`",
                 ],
                 [
+                    'table' => 'dataset_resamples',
+                    'column' => 'attempt_count',
+                    'ddl' => "ALTER TABLE `dataset_resamples` ADD COLUMN `attempt_count` smallint(5) unsigned NOT NULL DEFAULT 0 COMMENT 'Number of isolated preprocessing/RFE execution attempts'",
+                ],
+                [
                     'table' => 'models',
                     'column' => 'started_at',
                     'ddl' => "ALTER TABLE `models` ADD COLUMN `started_at` datetime DEFAULT NULL COMMENT 'Timestamp when model fit started' AFTER `error`",
@@ -85,6 +90,21 @@ class StudyDesignSchemaService {
                     'table' => 'models',
                     'column' => 'error_code',
                     'ddl' => "ALTER TABLE `models` ADD COLUMN `error_code` varchar(64) DEFAULT NULL COMMENT 'Normalized error/skip code (TIMEOUT, PKG_MISSING, ZERO_VARIANCE, etc.)' AFTER `stage`",
+                ],
+                [
+                    'table' => 'models',
+                    'column' => 'attempt_count',
+                    'ddl' => "ALTER TABLE `models` ADD COLUMN `attempt_count` smallint(5) unsigned NOT NULL DEFAULT 0 COMMENT 'Number of isolated worker execution attempts'",
+                ],
+                [
+                    'table' => 'models',
+                    'column' => 'last_exit_code',
+                    'ddl' => "ALTER TABLE `models` ADD COLUMN `last_exit_code` int(11) DEFAULT NULL COMMENT 'Last isolated worker exit code (negative = POSIX signal)'",
+                ],
+                [
+                    'table' => 'models',
+                    'column' => 'peak_rss_mb',
+                    'ddl' => "ALTER TABLE `models` ADD COLUMN `peak_rss_mb` int(10) unsigned DEFAULT NULL COMMENT 'Peak worker tree physical memory (PSS/RSS MB) on last attempt'",
                 ],
             ];
 
