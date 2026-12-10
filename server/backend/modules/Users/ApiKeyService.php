@@ -103,8 +103,14 @@ class ApiKeyService
         return $resolved['source'];
     }
 
+    public static function aadForUser(int $uid): string
+    {
+        return 'users_api_keys:key_ciphertext:uid=' . $uid;
+    }
+
     /**
      * Derive a domain-separated 32-byte key encoded as "base64:..." for Helpers::encryptAtRest().
+     * Fails closed when PANDORA_APP_KEY / default.security.app_key is absent or invalid (SEC-18).
      *
      * @return array{key: string, source: string}
      */
@@ -142,17 +148,7 @@ class ApiKeyService
             }
         }
 
-        $secret = trim((string) $this->config->get('default.secret', ''));
-        $salt = trim((string) $this->config->get('default.salt', ''));
-        if ($secret === '' && $salt === '') {
-            throw new \RuntimeException('Unable to derive API key encryption key: configure PANDORA_APP_KEY or default.secret.');
-        }
-
-        $derived = hash_hkdf('sha256', $secret . '|' . $salt, 32, self::HKDF_INFO);
-        return [
-            'key' => 'base64:' . base64_encode($derived),
-            'source' => 'secret_fallback',
-        ];
+        throw new \RuntimeException('PANDORA_APP_KEY / default.security.app_key is required (32-byte base64:... or 64-char hex).');
     }
 
     /**
@@ -282,7 +278,7 @@ class ApiKeyService
         $keyLast4 = substr($rawKey, -4);
         $keyHash = hash('sha256', $rawKey);
         $derived = $this->deriveEncodedKey();
-        $ciphertext = Helpers::encryptAtRest($rawKey, $derived['key']);
+        $ciphertext = Helpers::encryptAtRest($rawKey, $derived['key'], self::aadForUser($uid));
 
         $pdo = $this->database->pdo;
         $startedTx = false;
@@ -401,7 +397,7 @@ class ApiKeyService
         }
 
         $derived = $this->deriveEncodedKey();
-        $plaintext = Helpers::decryptAtRest((string) $row['key_ciphertext'], $derived['key']);
+        $plaintext = Helpers::decryptAtRest((string) $row['key_ciphertext'], $derived['key'], self::aadForUser($uid));
         if ($plaintext === null || !self::isApiKeyFormat($plaintext)) {
             throw new \RuntimeException('Unable to decrypt API key. If the server encryption key changed, delete and regenerate this key.');
         }

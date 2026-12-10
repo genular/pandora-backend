@@ -50,10 +50,24 @@ safe_ggplot_theme <- function(theme_name, default = "theme_gray") {
 #' @return vector
 is_process_running <- function(identifier){
     ## Check if some other R CRON process is already running and KILL it
-    process_pid <- Sys.getpid()
-    process_command <- paste0("ps -ef | awk '$NF~\"",identifier,"\" {print $2}'")
-    process_list <- system(process_command, intern = TRUE)
-    if(length(process_list) > 0){
+    if (is.null(identifier) || !is.character(identifier) || length(identifier) != 1L || is.na(identifier) || !nzchar(identifier)) {
+        return(character(0))
+    }
+    process_pid <- as.character(Sys.getpid())
+    ps_lines <- tryCatch(
+        suppressWarnings(system2("ps", c("-eo", "pid=,args="), stdout = TRUE, stderr = FALSE)),
+        error = function(e) character(0)
+    )
+    process_list <- character(0)
+    for (ln in ps_lines) {
+        tr <- trimws(ln)
+        if (!nzchar(tr)) next
+        parts <- strsplit(tr, "\\s+", perl = TRUE)[[1L]]
+        if (length(parts) >= 2L && grepl(identifier, parts[length(parts)], fixed = TRUE)) {
+            process_list <- c(process_list, parts[1L])
+        }
+    }
+    if (length(process_list) > 0L) {
         process_list <- setdiff(process_list, process_pid)
     }
 
@@ -98,9 +112,22 @@ unbox_nested_scalars <- function(x) {
 #' @description Get path to system bin file
 #' @param bin_file exec name ex. tar
 #' @return string
-which_cmd <- function(bin_file){ 
-  path <- system(paste(unname(Sys.which("which")), bin_file), TRUE)
-  return(path)
+which_cmd <- function(bin_file){
+    if (is.null(bin_file) || !is.character(bin_file) || length(bin_file) != 1L || is.na(bin_file) || !grepl("^[A-Za-z0-9._+-]+$", bin_file)) {
+        return("")
+    }
+    found <- unname(Sys.which(bin_file))
+    if (nzchar(found)) {
+        return(found)
+    }
+    which_bin <- unname(Sys.which("which"))
+    if (!nzchar(which_bin)) {
+        return("")
+    }
+    tryCatch(
+        suppressWarnings(system2(which_bin, c(shQuote(bin_file)), stdout = TRUE, stderr = FALSE)),
+        error = function(e) ""
+    )
 }
 
 #' @title  getExtension
@@ -130,27 +157,33 @@ calculateTimeDifference <- function(start_time, unit = "ms"){
 #' @description create directory recursively if directory does not exists
 #' @param path Full directory path
 #' @return null
-create_directory <- function(path){
-    ## Lets split path into vector of all recursive paths and create one by one
-    parts <- unlist(strsplit(path, "/", fixed = FALSE, perl = FALSE, useBytes = FALSE))
-    parts <- parts[parts != ""]
-
-    ## Construct the vector
-    paths <- c()
-    i <- 1
-    for (part in parts) {
-        path_item <- parts[-(i:length(parts)+1 )]
-        path <- paste0("/", paste(path_item, collapse = "/"))
-        paths <- c(paths, path)
-        i <- i +1
+create_directory <- function(path, mode = "2770", fallback_mode = "0770"){
+    if (is.null(path) || !is.character(path) || length(path) != 1L || is.na(path) || !nzchar(path)) {
+        return(invisible(FALSE))
     }
-    ## Loop paths and create directory
-    for(path in unique(paths)){
-        if(!dir.exists(path)){
-            dir.create(path, showWarnings = FALSE, recursive = TRUE, mode = "0777")
-            Sys.chmod(path, "777", use_umask = FALSE)
+    if (dir.exists(path)) {
+        return(invisible(TRUE))
+    }
+    is_abs <- startsWith(path, "/")
+    parts <- unlist(strsplit(path, "/", fixed = TRUE))
+    parts <- parts[nzchar(parts)]
+    if (length(parts) == 0L) {
+        return(invisible(dir.exists(path)))
+    }
+    cur <- if (is_abs) "" else "."
+    for (part in parts) {
+        cur <- if (identical(cur, "")) paste0("/", part) else file.path(cur, part)
+        if (!dir.exists(cur)) {
+            dir.create(cur, showWarnings = FALSE, recursive = TRUE, mode = fallback_mode)
+            if (dir.exists(cur)) {
+                ok <- isTRUE(tryCatch(suppressWarnings(Sys.chmod(cur, mode = mode, use_umask = FALSE)), error = function(e) FALSE))
+                if (!ok && !identical(mode, fallback_mode)) {
+                    invisible(tryCatch(suppressWarnings(Sys.chmod(cur, mode = fallback_mode, use_umask = FALSE)), error = function(e) FALSE))
+                }
+            }
         }
     }
+    invisible(dir.exists(path))
 }
 
 #' @title thisFileLocation
@@ -166,14 +199,6 @@ thisFileLocation <- function() {
     } else {
         return(normalizePath(sys.frames()[[1]]$ofile))
     }
-}
-
-#' @title has_internet
-#' @description Checks if there is Internet connection
-#' @return boolean
-has_internet <- function(){
-    out <-try(is.character(RCurl::getURL("www.google.com"))) == TRUE
-    return (out)
 }
 
 #' @title getLibraryLicense
@@ -214,10 +239,18 @@ getLibraryLicense <- function(package){
 #' @param basePoint Get amount of memory in base-point - 1000 = megabytes
 #' @param systemReserved How much to reserve additionally for the OS in KB
 #' @return numeric
+pandora_read_meminfo_kb <- function(field) {
+    if (!file.exists("/proc/meminfo")) return(NA_real_)
+    lines <- tryCatch(readLines("/proc/meminfo", warn = FALSE), error = function(e) character(0))
+    hit <- grep(paste0("^", field, ":"), lines, value = TRUE)
+    if (length(hit) < 1L) return(NA_real_)
+    suppressWarnings(as.numeric(gsub("[^0-9]", "", hit[1L])))
+}
+
 getUseableFreeMemory <- function(basePoint = 1000, systemReserved = 2000000){
     systemReserved <-  round((systemReserved  / basePoint), digits = 0)
 
-    total_free_memory <- as.numeric(system("awk '/MemTotal/ {print $2}' /proc/meminfo", intern=TRUE))
+    total_free_memory <- pandora_read_meminfo_kb("MemTotal")
     total_free_memory <- round((total_free_memory  / basePoint), digits = 0)
 
     memory_free <- (total_free_memory - systemReserved)
@@ -231,15 +264,11 @@ getUseableFreeMemory <- function(basePoint = 1000, systemReserved = 2000000){
 get_working_mode <- function(global_configuration){
     working_mode <- "remote"
 
-    IS_DOCKER <- Sys.getenv(c("IS_DOCKER"))
-    is_connected <- has_internet()
-
-    if(IS_DOCKER != "" || is_connected == FALSE){
+    IS_DOCKER <- Sys.getenv("IS_DOCKER", unset = "")
+    s3_secret <- tryCatch(global_configuration$storage$s3$secret, error = function(e) NULL)
+    if (nzchar(IS_DOCKER) || is.null(s3_secret) || length(s3_secret) < 1L || is.na(s3_secret[1L]) ||
+        !nzchar(trimws(as.character(s3_secret[1L]))) || identical(as.character(s3_secret[1L]), "PLACEHOLDER")) {
         working_mode <- "local"
-    }else{
-        if(is.null(global_configuration$storage$s3$secret) || global_configuration$storage$s3$secret == "PLACEHOLDER"){
-            working_mode <- "local"
-        }
     }
 
     return(working_mode)
@@ -306,33 +335,6 @@ shortRversion <- function() {
 #' @return boolean
 '%!in%' <- function(x,y)!('%in%'(x,y))
 
-# encrypt the file
-hp.write.aes <- function(content, filename, encryptKey) {
-
-    contentRaw <- charToRaw(content)
-    # We must add padding since total length has to be divided by 16 at the end
-    contentRaw <- c(contentRaw, as.raw( rep(0, 16- length(contentRaw) %% 16) ))
-    contentLength <- length(contentRaw)
-
-    aes <- digest::AES(encryptKey, mode="ECB")
-    writeBin(aes$encrypt(contentRaw), filename)
-
-    return(contentLength)
-}
-
-#' @title hp.read.aes
-#' @description read encrypted data frame from file
-#' @return string
-hp.read.aes <- function(filename, encryptKey, contentLength) {
-
-    dat <- readBin(filename, "raw", n=contentLength)
-    aes <- digest::AES(encryptKey, mode="ECB")
-
-    contentRaw <- aes$decrypt(dat, raw=TRUE)
-    content <- rawToChar(contentRaw[contentRaw>0])
-    return(content)
-}  
-
 #' @title checkCachedList
 #' @description Check if R object file is already cached and loads it using
 #' @param cachePath path to the cached data
@@ -353,7 +355,7 @@ checkCachedList <- function(cachePath){
 atomicSaveRDS <- function(obj, target_path) {
     target_dir <- dirname(target_path)
     if (!dir.exists(target_dir)) {
-        dir.create(target_dir, recursive = TRUE, showWarnings = FALSE)
+        create_directory(target_dir)
     }
     tmp <- paste0(target_path, ".tmp.", Sys.getpid(), ".", sample.int(1e6, 1))
     ok <- FALSE
@@ -364,11 +366,12 @@ atomicSaveRDS <- function(obj, target_path) {
     }, add = TRUE)
 
     saveRDS(obj, file = tmp)
+    invisible(try(suppressWarnings(Sys.chmod(tmp, mode = "0660", use_umask = FALSE)), silent = TRUE))
     if (!isTRUE(file.rename(tmp, target_path))) {
         stop(paste0("atomicSaveRDS: failed to rename temp file to ", target_path))
     }
     ok <- TRUE
-    invisible(try(Sys.chmod(target_path, mode = "777"), silent = TRUE))
+    invisible(try(suppressWarnings(Sys.chmod(target_path, mode = "0660", use_umask = FALSE)), silent = TRUE))
     invisible(TRUE)
 }
 
@@ -382,7 +385,10 @@ atomicSaveRDS <- function(obj, target_path) {
 atomicWriteCSV <- function(df, target_path, row.names = FALSE, ...) {
     target_dir <- dirname(target_path)
     if (!dir.exists(target_dir)) {
-        dir.create(target_dir, recursive = TRUE, showWarnings = FALSE)
+        create_directory(target_dir)
+    }
+    if (exists("pandora_neutralize_csv_df", mode = "function") && (is.data.frame(df) || is.matrix(df))) {
+        df <- pandora_neutralize_csv_df(df)
     }
     tmp <- paste0(target_path, ".tmp.", Sys.getpid(), ".", sample.int(1e6, 1))
     ok <- FALSE
@@ -402,11 +408,12 @@ atomicWriteCSV <- function(df, target_path, row.names = FALSE, ...) {
     } else {
         utils::write.csv(df, file = tmp, row.names = row.names, ...)
     }
+    invisible(try(suppressWarnings(Sys.chmod(tmp, mode = "0660", use_umask = FALSE)), silent = TRUE))
     if (!isTRUE(file.rename(tmp, target_path))) {
         stop(paste0("atomicWriteCSV: failed to rename temp file to ", target_path))
     }
     ok <- TRUE
-    invisible(try(Sys.chmod(target_path, mode = "777"), silent = TRUE))
+    invisible(try(suppressWarnings(Sys.chmod(target_path, mode = "0660", use_umask = FALSE)), silent = TRUE))
     invisible(TRUE)
 }
 
@@ -419,7 +426,7 @@ atomicWriteCSV <- function(df, target_path, row.names = FALSE, ...) {
 saveCachedList <- function(cachePath, data, type = "Rdata"){
     target_dir <- dirname(cachePath)
     if (!dir.exists(target_dir)) {
-        dir.create(target_dir, recursive = TRUE, showWarnings = FALSE)
+        create_directory(target_dir)
     }
 
     if (identical(type, "csv")) {
@@ -433,14 +440,13 @@ saveCachedList <- function(cachePath, data, type = "Rdata"){
             }
         }, add = TRUE)
         save(data, file = tmp)
+        invisible(try(suppressWarnings(Sys.chmod(tmp, mode = "0660", use_umask = FALSE)), silent = TRUE))
         if (!isTRUE(file.rename(tmp, cachePath))) {
             stop(paste0("saveCachedList: failed to rename temp file to ", cachePath))
         }
         ok <- TRUE
-        invisible(try(Sys.chmod(cachePath, mode = "777"), silent = TRUE))
+        invisible(try(suppressWarnings(Sys.chmod(cachePath, mode = "0660", use_umask = FALSE)), silent = TRUE))
     }
-    # Set global permissions on cache directory when permitted
-    invisible(try(Sys.chmod(target_dir, mode = "777"), silent = TRUE))
     invisible(TRUE)
 }
 
@@ -569,7 +575,7 @@ getPreviouslySavedResponse <- function(plot_unique_hash, response_data, check_co
                 next
             }
             fsize <- file.info(cachedFile)$size
-            if (is.na(fsize) || fsize <= 0) {
+            if (is.na(fsize) || fsize <= 0 || fsize > 100 * 1024^2) {
                 next
             }
             if (ext == "svg") {
@@ -675,28 +681,23 @@ convertSVGtoPNG <- function(tmp_path, dpi = 150) {
             invisible(unlink(tmp_path_png_stage))
         }
     }, add = TRUE)
-    command <- paste(
-        shQuote(unname(rsvg_bin)),
-        shQuote(tmp_path),
-        sprintf("-f png --dpi-x %d --dpi-y %d -o", dpi_val, dpi_val),
-        shQuote(tmp_path_png_stage)
-    )
-
     png_data <- tryCatch({
-        cmd_out <- executeSystemCommand(command, 1000)
-
-        if (isFALSE(cmd_out) || !file.exists(tmp_path_png_stage)) {
+        rsvg_args <- c(shQuote(tmp_path), "-f", "png", "--dpi-x", as.character(dpi_val), "--dpi-y", as.character(dpi_val), "-o", shQuote(tmp_path_png_stage))
+        rc <- suppressWarnings(system2(unname(rsvg_bin), args = rsvg_args, stdout = FALSE, stderr = FALSE, timeout = 120))
+        if (!identical(as.integer(rc), 0L) || !file.exists(tmp_path_png_stage)) {
             stop("SVG conversion command failed.")
         }
 
         png_size <- file.info(tmp_path_png_stage)$size
-        if (is.na(png_size) || png_size <= 0) {
-            stop("Generated PNG file is empty.")
+        if (is.na(png_size) || png_size <= 0 || png_size > 100 * 1024^2) {
+            stop("Generated PNG file is empty or exceeds size limit.")
         }
 
+        invisible(try(suppressWarnings(Sys.chmod(tmp_path_png_stage, mode = "0660", use_umask = FALSE)), silent = TRUE))
         if (!isTRUE(file.rename(tmp_path_png_stage, tmp_path_png))) {
             stop("Failed to rename generated PNG into place.")
         }
+        invisible(try(suppressWarnings(Sys.chmod(tmp_path_png, mode = "0660", use_umask = FALSE)), silent = TRUE))
 
         png_encoded <- as.character(RCurl::base64Encode(readBin(tmp_path_png, "raw", n = png_size), "txt"))
         attributes(png_encoded) <- NULL
@@ -717,10 +718,9 @@ optimizeSVGFile <- function(tmp_path){
     }
 
     size_bytes <- file.info(tmp_path)$size
-    if (is.na(size_bytes) || size_bytes <= 0) {
+    if (is.na(size_bytes) || size_bytes <= 0 || size_bytes > 100 * 1024^2) {
         return(FALSE)
     }
-    size_mb <- ceiling(size_bytes / 1000000)
 
     # Read the raw data from the file
     svg_raw <- readBin(tmp_path, "raw", n = size_bytes)
@@ -732,13 +732,7 @@ optimizeSVGFile <- function(tmp_path){
     svg_data <- as.character(svg_encoded)
     attributes(svg_data) <- NULL  # Remove all attributes
 
-    if(size_mb < 100){
-        return(svg_data)
-    } else {
-        # TODO:
-        # Image is too big; serve it as a file for download
-        return(FALSE)
-    }
+    return(svg_data)
 
     ## command <- paste0(which_cmd("svgo")," ",tmp_path," -o ",tmp_path)
     ## cmd_out <- executeSystemCommand(command, 300)

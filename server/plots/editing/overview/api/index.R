@@ -15,6 +15,9 @@ pandora$handle$plots$editing$overview$getAvaliableColumns <- expression(
         if("selectedFileID" %in% names(args)){
             selectedFileID <- as.numeric(args$selectedFileID)
         }
+        if (!pandora_assert_owns_files(req, res, selectedFileID)) {
+            return(list(success = FALSE, message = "Forbidden"))
+        }
         settings <- NULL
         if("settings" %in% names(args)){
             settings <- jsonlite::fromJSON(args$settings)
@@ -43,15 +46,15 @@ pandora$handle$plots$editing$overview$getAvaliableColumns <- expression(
         ), collapse = "|")
 
         cache_dir <- resolve_plots_cache_dir()
-        profile_hash <- digest::digest(
-            paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_overview_getAvaliableColumns_profile_v4"),
-            algo = "md5",
-            serialize = FALSE
+        profile_hash <- pandora_make_scoped_hash(
+            paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_overview_getAvaliableColumns_profile_v5"),
+            uid = req$uid,
+            hex_len = 40L
         )
-        save_obj_hash_prefix <- digest::digest(
-            paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_overview_getAvaliableColumns_hash_v4"),
-            algo = "md5",
-            serialize = FALSE
+        save_obj_hash_prefix <- pandora_make_scoped_hash(
+            paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_overview_getAvaliableColumns_hash_v5"),
+            uid = req$uid,
+            hex_len = 40L
         )
         profile_cache_path <- file.path(cache_dir, paste0(profile_hash, ".rds"))
 
@@ -62,14 +65,17 @@ pandora$handle$plots$editing$overview$getAvaliableColumns <- expression(
             }
         } else if (file.exists(profile_cache_path)) {
             cached_profile <- tryCatch(readRDS(profile_cache_path), error = function(e) NULL)
+            cached_rdata_path <- if (is.list(cached_profile) && is.character(cached_profile$saveObjectHash) && length(cached_profile$saveObjectHash) == 1L && !is.na(cached_profile$saveObjectHash) && nzchar(cached_profile$saveObjectHash)) {
+                file.path(cache_dir, paste0(cached_profile$saveObjectHash, ".Rdata"))
+            } else {
+                ""
+            }
             if (is.list(cached_profile) &&
                 !is.null(cached_profile$columns) &&
                 !is.null(cached_profile$summary) &&
-                is.character(cached_profile$saveObjectHash) &&
-                length(cached_profile$saveObjectHash) == 1L &&
-                !is.na(cached_profile$saveObjectHash) &&
-                nzchar(cached_profile$saveObjectHash) &&
-                file.exists(file.path(cache_dir, paste0(cached_profile$saveObjectHash, ".Rdata")))) {
+                nzchar(cached_rdata_path) &&
+                file.exists(cached_rdata_path)) {
+                try(pandora_register_temp_artifact(req$uid, cached_rdata_path, "application/octet-stream", cached_profile$saveObjectHash), silent = TRUE)
                 message("==> Serving getAvaliableColumns from cache")
                 return(list(success = TRUE, message = cached_profile))
             }
@@ -345,6 +351,7 @@ pandora$handle$plots$editing$overview$getAvaliableColumns <- expression(
         )
         saveCachedList(rdata_path, processingData)
         response_data$saveObjectHash <- sub("\\.Rdata$", "", basename(rdata_path), ignore.case = TRUE)
+        try(pandora_register_temp_artifact(req$uid, rdata_path, "application/octet-stream", response_data$saveObjectHash), silent = TRUE)
 
         atomicSaveRDS(response_data, profile_cache_path)
 
@@ -365,20 +372,25 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
         response_data <- list(
             table_plot = NULL, table_plot_png = NULL, 
             distribution_plot = NULL, distribution_plot_png = NULL,
-            saveObjectHash = NULL)
+            saveObjectHash = NULL,
+            interactiveData = NULL)
 
         selectedFileID <- if("selectedFileID" %in% names(args)) as.numeric(args$selectedFileID) else 0
+        if (!pandora_assert_owns_files(req, res, selectedFileID)) {
+            return(list(success = FALSE, message = "Forbidden"))
+        }
         settings <- if("settings" %in% names(args)) jsonlite::fromJSON(args$settings) else NULL
 
         # Default settings
         settings$selectedColumns <- if(is_var_empty(settings$selectedColumns)) NULL else settings$selectedColumns
-        settings$cutOffColumnSize <- if(is_var_empty(settings$cutOffColumnSize)) 50 else settings$cutOffColumnSize
+        raw_cut_ov <- suppressWarnings(as.integer(if (is_var_empty(settings$cutOffColumnSize)) 50 else settings$cutOffColumnSize)[1L])
+        settings$cutOffColumnSize <- if (is.na(raw_cut_ov) || raw_cut_ov < 2L) 50L else min(50000L, raw_cut_ov)
         settings$groupingVariable <- if(is_var_empty(settings$groupingVariable)) NULL else settings$groupingVariable
         settings$preProcessDataset <- if(is_var_empty(settings$preProcessDataset)) NULL else settings$preProcessDataset
         settings$fontSize <- if(is_var_empty(settings$fontSize)) 12 else settings$fontSize
         settings$theme <- if(is_var_empty(settings$theme)) "theme_gray" else settings$theme
         settings$colorPalette <- if(is_var_empty(settings$colorPalette)) "RdPu" else settings$colorPalette
-        settings$aspect_ratio <- if(is_var_empty(settings$aspect_ratio)) 1 else settings$aspect_ratio
+        settings$aspect_ratio <- pandora_clamp_plot_dims(12, settings$aspect_ratio, default_size = 12, default_ratio = 1)$aspect_ratio
 
         force_refresh <- isTRUE(settings$forceRefresh) ||
             isTRUE(if ("forceRefresh" %in% names(args)) args$forceRefresh else FALSE) ||
@@ -403,10 +415,12 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
         ), collapse = "|")
 
         # Generate unique hashes for caching
+        cache_dir <- resolve_plots_cache_dir()
         plot_unique_hash <- list(
-            table_plot = digest::digest(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_table_plot_v2"), algo = "md5", serialize = FALSE),
-            distribution_plot = digest::digest(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_distribution_plot_v2"), algo = "md5", serialize = FALSE),
-            saveObjectHash = digest::digest(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_overview_render_plot_v2"), algo = "md5", serialize = FALSE)
+            table_plot = pandora_make_scoped_hash(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_table_plot_v3"), uid = req$uid, hex_len = 40L),
+            distribution_plot = pandora_make_scoped_hash(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_distribution_plot_v3"), uid = req$uid, hex_len = 40L),
+            saveObjectHash = pandora_make_scoped_hash(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_overview_render_plot_v3"), uid = req$uid, hex_len = 40L),
+            interactiveData = pandora_make_scoped_hash(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_overview_interactive_v3"), uid = req$uid, hex_len = 40L)
         )
         message("==> Completed Step 2: Hash generation took ", Sys.time() - step_time)
 
@@ -414,14 +428,17 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
         message("==> Step 3: Checking cache")
         step_time <- Sys.time()
         if (isTRUE(force_refresh)) {
-            tmp_dir_clean <- resolve_plots_cache_dir()
             for (h_val in unlist(plot_unique_hash)) {
-                old_files <- list.files(tmp_dir_clean, full.names = TRUE, pattern = paste0("^", h_val))
+                old_files <- list.files(cache_dir, full.names = TRUE, pattern = paste0("^", h_val))
                 if (length(old_files) > 0L) invisible(unlink(old_files))
             }
         } else {
-            resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 5)
+            resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 6L)
             if (is.list(resp_check)) {
+                cached_soh <- resp_check$message$saveObjectHash
+                if (is.character(cached_soh) && length(cached_soh) == 1L && !is.na(cached_soh) && nzchar(cached_soh)) {
+                    try(pandora_register_temp_artifact(req$uid, file.path(cache_dir, paste0(cached_soh, ".Rdata")), "application/octet-stream", cached_soh), silent = TRUE)
+                }
                 message("==> Serving request from cache")
                 return(resp_check)
             }
@@ -494,6 +511,249 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
         }
         message("==> Completed Step 8: Dataset filtering/preprocessing took ", Sys.time() - step_time)
 
+        # Build compact interactive summary payload (missingness + feature distributions)
+        response_data$interactiveData <- tryCatch({
+            na_tokens <- if (exists("PANDORA_NA_STRINGS")) {
+                PANDORA_NA_STRINGS
+            } else {
+                c("", "NA", "na", "N/A", "n/a", "NaN", "nan", "NaaN", "naan", "NULL", "null", "None", "none", "missing", "#N/A", "#VALUE!", "#REF!", "#DIV/0!", "#NAME?", "#NUM!")
+            }
+            fh_remapped <- as.character(fileHeader$remapped)
+            fh_original <- trimws(as.character(fileHeader$original))
+            fh_position <- suppressWarnings(as.numeric(fileHeader$position))
+
+            decode_col_names <- function(rm_vec) {
+                rm_chr <- as.character(rm_vec)
+                mi <- match(rm_chr, fh_remapped)
+                out <- rm_chr
+                ok <- !is.na(mi) & !is.na(fh_original[mi]) & nzchar(fh_original[mi])
+                out[ok] <- fh_original[mi[ok]]
+                out
+            }
+
+            extract_non_na <- function(col) {
+                if (is.character(col)) {
+                    tr <- trimws(col)
+                    na_m <- is.na(tr) | (tr %in% na_tokens)
+                    list(na_mask = na_m, non_na = if (any(na_m)) tr[!na_m] else tr)
+                } else if (is.factor(col)) {
+                    lvls <- trimws(levels(col))
+                    bad_lvls <- which(is.na(lvls) | (lvls %in% na_tokens))
+                    ci <- as.integer(col)
+                    na_m <- if (length(bad_lvls) > 0L) is.na(ci) | (ci %in% bad_lvls) else is.na(ci)
+                    list(na_mask = na_m, non_na = if (any(na_m)) lvls[ci[!na_m]] else lvls[ci])
+                } else {
+                    na_m <- is.na(col)
+                    list(na_mask = na_m, non_na = if (any(na_m)) col[!na_m] else col)
+                }
+            }
+
+            grp_remapped <- if (!is.null(settings$groupingVariable) && length(settings$groupingVariable) > 0L) {
+                g_cand <- tail(as.character(settings$groupingVariable), 1L)
+                if (!is.na(g_cand) && nzchar(g_cand) && (g_cand %in% names(dataset_filtered))) g_cand else NULL
+            } else {
+                NULL
+            }
+            grp_original <- if (!is.null(grp_remapped)) decode_col_names(grp_remapped)[1L] else NULL
+
+            filt_cols <- names(dataset_filtered)
+            n_filt_cols <- length(filt_cols)
+            n_filt_rows <- as.integer(nrow(dataset_filtered))
+            missingness_list <- list()
+            if (n_filt_cols > 0L) {
+                filt_orig <- decode_col_names(filt_cols)
+                mi_pos <- match(filt_cols, fh_remapped)
+                filt_pos <- ifelse(!is.na(mi_pos) & is.finite(fh_position[mi_pos]), fh_position[mi_pos], seq_len(n_filt_cols) + 1e7)
+
+                miss_na_cnt <- integer(n_filt_cols)
+                miss_na_pct <- numeric(n_filt_cols)
+                miss_comp_cnt <- integer(n_filt_cols)
+                miss_uniq_cnt <- integer(n_filt_cols)
+                miss_dtype <- character(n_filt_cols)
+
+                for (k in seq_len(n_filt_cols)) {
+                    col <- dataset_filtered[[k]]
+                    ex <- extract_non_na(col)
+                    na_c <- as.integer(sum(ex$na_mask))
+                    comp_c <- as.integer(n_filt_rows - na_c)
+                    uniq_c <- if (comp_c > 0L) as.integer(data.table::uniqueN(ex$non_na)) else 0L
+                    miss_na_cnt[k] <- na_c
+                    miss_comp_cnt[k] <- comp_c
+                    miss_na_pct[k] <- if (n_filt_rows > 0L) round(100 * na_c / n_filt_rows, 2) else 0
+                    miss_uniq_cnt[k] <- uniq_c
+                    miss_dtype[k] <- if (uniq_c <= 1L) {
+                        "constant"
+                    } else if (uniq_c == 2L) {
+                        "binary"
+                    } else if (is.numeric(col)) {
+                        "numeric"
+                    } else {
+                        "categorical"
+                    }
+                }
+
+                ord_miss <- order(-miss_na_pct, filt_pos)
+                take_miss <- ord_miss[seq_len(min(60L, n_filt_cols))]
+                missingness_list <- lapply(take_miss, function(k) {
+                    list(
+                        column = filt_orig[k],
+                        dataType = miss_dtype[k],
+                        naCount = miss_na_cnt[k],
+                        naPct = miss_na_pct[k],
+                        completeCount = miss_comp_cnt[k],
+                        uniqueCount = miss_uniq_cnt[k]
+                    )
+                })
+            }
+
+            grp_vals <- NULL
+            top_groups <- character(0)
+            if (!is.null(grp_remapped)) {
+                raw_g <- trimws(as.character(dataset_filtered[[grp_remapped]]))
+                raw_g[is.na(raw_g) | (raw_g %in% na_tokens)] <- NA_character_
+                grp_vals <- raw_g
+                g_non_na <- raw_g[!is.na(raw_g)]
+                if (length(g_non_na) > 0L) {
+                    ug <- unique(g_non_na)
+                    gc <- tabulate(match(g_non_na, ug), nbins = length(ug))
+                    g_ord <- order(-gc, ug)
+                    top_groups <- ug[g_ord[seq_len(min(10L, length(ug)))]]
+                }
+            }
+
+            summarize_num <- function(v, grp_label) {
+                qs <- as.numeric(stats::quantile(v, probs = c(0.25, 0.5, 0.75), names = FALSE, type = 7))
+                list(
+                    group = as.character(grp_label),
+                    n = as.integer(length(v)),
+                    mean = round(mean(v), 4),
+                    sd = if (length(v) >= 2L) round(stats::sd(v), 4) else 0,
+                    min = round(min(v), 4),
+                    q25 = round(qs[1L], 4),
+                    median = round(qs[2L], 4),
+                    q75 = round(qs[3L], 4),
+                    max = round(max(v), 4)
+                )
+            }
+
+            dist_candidates <- intersect(as.character(settings$selectedColumns), filt_cols)
+            if (!is.null(grp_remapped)) {
+                dist_candidates <- setdiff(dist_candidates, grp_remapped)
+            }
+            distributions_list <- list()
+            for (cn in dist_candidates) {
+                if (length(distributions_list) >= 12L) break
+                col <- dataset_filtered[[cn]]
+                orig_nm <- decode_col_names(cn)[1L]
+                if (is.numeric(col)) {
+                    fin_mask <- is.finite(col)
+                    v_all <- as.numeric(col[fin_mask])
+                    if (length(v_all) < 2L) next
+
+                    groups_list <- list(summarize_num(v_all, "All"))
+                    if (length(top_groups) > 0L) {
+                        for (g_lbl in top_groups) {
+                            vg <- as.numeric(col[fin_mask & !is.na(grp_vals) & grp_vals == g_lbl])
+                            if (length(vg) >= 1L) {
+                                groups_list[[length(groups_list) + 1L]] <- summarize_num(vg, g_lbl)
+                            }
+                        }
+                    }
+
+                    vmin <- min(v_all)
+                    vmax <- max(v_all)
+                    is_const <- (vmin == vmax)
+                    if (is_const) {
+                        pad <- if (vmin == 0) 0.5 else abs(vmin) * 0.05
+                        raw_edges <- c(vmin - pad, vmax + pad)
+                        raw_counts <- as.integer(length(v_all))
+                    } else {
+                        h_obj <- tryCatch(
+                            graphics::hist(v_all, breaks = 20L, plot = FALSE),
+                            error = function(e) NULL
+                        )
+                        if (is.null(h_obj) || length(h_obj$breaks) < 2L) {
+                            pad <- if (vmin == 0) 0.5 else abs(vmin) * 0.05
+                            raw_edges <- c(vmin - pad, vmax + pad)
+                            raw_counts <- as.integer(length(v_all))
+                            is_const <- TRUE
+                        } else {
+                            raw_edges <- as.numeric(h_obj$breaks)
+                            raw_counts <- as.integer(h_obj$counts)
+                        }
+                    }
+
+                    hist_entry <- list(
+                        edges = I(signif(raw_edges, 6)),
+                        counts = I(raw_counts)
+                    )
+                    if (length(top_groups) > 0L) {
+                        by_grp <- stats::setNames(list(), character(0))
+                        e_lo <- raw_edges[1L]
+                        e_hi <- raw_edges[length(raw_edges)]
+                        for (g_lbl in top_groups) {
+                            vg <- as.numeric(col[fin_mask & !is.na(grp_vals) & grp_vals == g_lbl])
+                            if (length(vg) == 0L) {
+                                by_grp[[g_lbl]] <- I(integer(length(raw_counts)))
+                            } else if (is_const) {
+                                by_grp[[g_lbl]] <- I(as.integer(length(vg)))
+                            } else {
+                                vg_clamped <- pmin(pmax(vg, e_lo), e_hi)
+                                hg <- tryCatch(
+                                    graphics::hist(vg_clamped, breaks = raw_edges, plot = FALSE, include.lowest = TRUE, right = TRUE),
+                                    error = function(e) NULL
+                                )
+                                by_grp[[g_lbl]] <- if (!is.null(hg)) I(as.integer(hg$counts)) else I(integer(length(raw_counts)))
+                            }
+                        }
+                        if (length(by_grp) > 0L) {
+                            hist_entry$byGroup <- by_grp
+                        }
+                    }
+
+                    distributions_list[[length(distributions_list) + 1L]] <- list(
+                        column = orig_nm,
+                        type = "numeric",
+                        groups = groups_list,
+                        histogram = hist_entry
+                    )
+                } else {
+                    ex <- extract_non_na(col)
+                    vals_chr <- as.character(ex$non_na)
+                    n_valid <- length(vals_chr)
+                    if (n_valid == 0L) next
+                    u_vals <- unique(vals_chr)
+                    cnts <- tabulate(match(vals_chr, u_vals), nbins = length(u_vals))
+                    ord_c <- order(-cnts, u_vals)
+                    take_c <- ord_c[seq_len(min(15L, length(u_vals)))]
+                    cats_list <- lapply(take_c, function(i) {
+                        list(
+                            label = u_vals[i],
+                            count = as.integer(cnts[i]),
+                            pct = round(100 * cnts[i] / n_valid, 1)
+                        )
+                    })
+                    distributions_list[[length(distributions_list) + 1L]] <- list(
+                        column = orig_nm,
+                        type = "categorical",
+                        categories = cats_list
+                    )
+                }
+            }
+
+            list(
+                totalRows = as.integer(nrow(dataset)),
+                totalCols = as.integer(ncol(dataset)),
+                shownCols = as.integer(length(missingness_list)),
+                groupingVariable = grp_original,
+                missingness = missingness_list,
+                distributions = distributions_list
+            )
+        }, error = function(e) {
+            warning(paste0("==> WARNING: Failed to build overview interactiveData: ", conditionMessage(e)))
+            NULL
+        })
+
         # Step 9 - Render table plot
         message("==> Step 9: Rendering table plot")
         step_time <- Sys.time()
@@ -533,7 +793,10 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
         # Step 11 - Save cached data
         message("==> Step 11: Caching data")
         step_time <- Sys.time()
-        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = resolve_plots_cache_dir(), fileext = ".Rdata")
+        if (!is.null(response_data$interactiveData)) {
+            try(atomicSaveRDS(response_data$interactiveData, file.path(cache_dir, paste0(plot_unique_hash[["interactiveData"]], ".rds"))), silent = TRUE)
+        }
+        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = cache_dir, fileext = ".Rdata")
         processingData <- list(
             plot_tableplot = if (exists("rendered_plot_tableplot") && length(rendered_plot_tableplot) > 0) rendered_plot_tableplot else FALSE,
             plot_matrix = if (exists("rendered_plot_matrix") && length(rendered_plot_matrix) > 0) rendered_plot_matrix else FALSE,
@@ -542,6 +805,7 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
         )
         saveCachedList(tmp_path, processingData)
         response_data$saveObjectHash = substr(basename(tmp_path), 1, nchar(basename(tmp_path)) - 6)
+        try(pandora_register_temp_artifact(req$uid, tmp_path, "application/octet-stream", response_data$saveObjectHash), silent = TRUE)
         message("==> Completed Step 11: Data caching took ", Sys.time() - step_time)
 
         # Final Step - Return response

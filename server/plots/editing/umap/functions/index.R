@@ -264,7 +264,7 @@ calculate_umap <- function(dataset, groupingVariable = NULL, settings, fileHeade
 
     # Set UMAP parameters dynamically and clamp n_neighbors strictly below n_samples
     n_neighbors_base <- if (n_samples < 1000L) 30L else if (n_samples < 10000L) 40L else min(50L, as.integer(round(sqrt(n_samples) / 2)))
-    n_neighbors <- max(2L, min(n_neighbors_base, n_samples - 1L))
+    n_neighbors <- max(2L, min(100L, n_neighbors_base, n_samples - 1L))
     min_dist <- if (n_samples < 1000L) 0.01 else if (n_samples < 10000L) 0.05 else 0.1
     spread <- if (n_samples < 10000L) 1.0 else 1.2
     init_method <- if (n_samples > 50L && ncol(umap_data) >= 2L) "pca" else "random"
@@ -277,26 +277,31 @@ calculate_umap <- function(dataset, groupingVariable = NULL, settings, fileHeade
     metric <- "cosine"
 
     message("==> Running UMAP with dynamically adjusted parameters (n=", n_samples, ", p=", ncol(umap_data), ", k=", n_neighbors, ")")
-    reduced_umap <- uwot::umap(
-        X = umap_data,
-        y = y_vec,
-        n_neighbors = n_neighbors,
-        n_components = 2L,
-        metric = metric,
-        n_epochs = n_epochs,
-        learning_rate = learning_rate,
-        init = init_method,
-        target_weight = 0.5,
-        ret_model = TRUE,
-        spread = spread,
-        min_dist = min_dist,
-        nn_method = nn_method,
-        n_trees = n_trees,
-        pca = NULL,
-        batch = TRUE,
-        n_threads = cpu_cores,
-        n_sgd_threads = "auto",
-        verbose = TRUE
+    reduced_umap <- R.utils::withTimeout(
+        uwot::umap(
+            X = umap_data,
+            y = y_vec,
+            n_neighbors = n_neighbors,
+            n_components = 2L,
+            metric = metric,
+            n_epochs = n_epochs,
+            learning_rate = learning_rate,
+            init = init_method,
+            target_weight = 0.5,
+            ret_model = TRUE,
+            spread = spread,
+            min_dist = min_dist,
+            nn_method = nn_method,
+            n_trees = n_trees,
+            pca = NULL,
+            batch = TRUE,
+            n_threads = cpu_cores,
+            n_sgd_threads = "auto",
+            verbose = TRUE
+        ),
+        elapsed = 120,
+        cpu = Inf,
+        onTimeout = "error"
     )
 
     info.norm <- cbind(

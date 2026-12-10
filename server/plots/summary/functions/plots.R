@@ -25,7 +25,7 @@ plot_auc_roc_multiclass_testing <- function(roc_data, settings, tmp_hash, method
     lbl_levels <- unique(as.character(roc_data$Label))
     n_curves <- max(1L, length(lbl_levels))
     curve_colors <- setNames(build_roc_palette(n_curves, settings$colorPalette), lbl_levels)
-    legend_cols <- if (n_curves <= 2L) 1L else if (n_curves <= 6L) 2L else 3L
+    legend_cols <- if (n_curves <= 4L) 1L else 2L
 
     plotData <- ggplot(roc_data, aes(x = FPR, y = TPR, color = Label, group = Class))
     if (!is.null(ci_ribbon_df) && is.data.frame(ci_ribbon_df) && nrow(ci_ribbon_df) > 0L) {
@@ -53,12 +53,14 @@ plot_auc_roc_multiclass_testing <- function(roc_data, settings, tmp_hash, method
                 theme(
                     text = element_text(size = settings$fontSize),
                     legend.position = "bottom",
-                    legend.title = element_text(face = "bold"),
+                    legend.box = "vertical",
+                    legend.title = element_text(face = "bold", size = max(9, settings$fontSize - 1)),
+                    legend.text = element_text(size = max(8.5, settings$fontSize - 1.5)),
                     plot.margin = margin(12, 18, 12, 12, "pt")
                 ) +
-                guides(color = guide_legend(ncol = legend_cols, byrow = TRUE)) +
+                guides(color = guide_legend(ncol = legend_cols, byrow = TRUE, title.position = "top")) +
                 labs(title = paste0("Multi-class ROC Curves for ", method),
-                     subtitle = "Testing set \u2014 One-vs-One",
+                     subtitle = "Testing set - One-vs-One",
                      color = "Class Comparison (AUC)")
 
 
@@ -80,7 +82,7 @@ plot_auc_roc_multiclass_testing_single <- function(roc_data, auc_labels, setting
     cls_levels <- if (is.factor(roc_data$Class)) levels(roc_data$Class) else unique(as.character(roc_data$Class))
     n_classes <- max(1L, length(cls_levels))
     curve_colors <- setNames(build_roc_palette(n_classes, settings$colorPalette), cls_levels)
-    legend_cols <- if (n_classes <= 2L) n_classes else 2L
+    legend_cols <- if (n_classes <= 4L) 1L else 2L
 
     plotData <- ggplot(roc_data, aes(x = FPR, y = TPR, color = Class))
     if (!is.null(ci_ribbon_df) && is.data.frame(ci_ribbon_df) && nrow(ci_ribbon_df) > 0L) {
@@ -108,12 +110,14 @@ plot_auc_roc_multiclass_testing_single <- function(roc_data, auc_labels, setting
                 theme(
                     text = element_text(size = settings$fontSize),
                     legend.position = "bottom",
-                    legend.title = element_text(face = "bold"),
+                    legend.box = "vertical",
+                    legend.title = element_text(face = "bold", size = max(9, settings$fontSize - 1)),
+                    legend.text = element_text(size = max(8.5, settings$fontSize - 1.5)),
                     plot.margin = margin(12, 18, 12, 12, "pt")
                 ) +
-                guides(color = guide_legend(ncol = legend_cols, byrow = TRUE)) +
-                labs(title = paste0("Multi-class ROC Curves for ", method),
-                     subtitle = "Testing set \u2014 One-vs-All",
+                guides(color = guide_legend(ncol = legend_cols, byrow = TRUE, title.position = "top")) +
+                labs(title = paste0("One-vs-All ROC Curves for ", method),
+                     subtitle = "Testing set - One-vs-All",
                      color = "Class (AUC)")
 
 
@@ -134,7 +138,7 @@ plot_auc_roc_multiclass_training <- function(roc_data, settings, tmp_hash, metho
     lbl_levels <- unique(as.character(roc_data$Label))
     n_curves <- max(1L, length(lbl_levels))
     curve_colors <- setNames(build_roc_palette(n_curves, settings$colorPalette), lbl_levels)
-    legend_cols <- if (n_curves <= 2L) 1L else if (n_curves <= 6L) 2L else 3L
+    legend_cols <- if (n_curves <= 4L) 1L else 2L
     group_col <- if ("Comparison" %in% names(roc_data)) "Comparison" else "Label"
 
     plotData <- ggplot(roc_data, aes(x = FPR, y = TPR, color = Label, group = .data[[group_col]]))
@@ -163,12 +167,14 @@ plot_auc_roc_multiclass_training <- function(roc_data, settings, tmp_hash, metho
                 theme(
                     text = element_text(size = settings$fontSize),
                     legend.position = "bottom",
-                    legend.title = element_text(face = "bold"),
+                    legend.box = "vertical",
+                    legend.title = element_text(face = "bold", size = max(9, settings$fontSize - 1)),
+                    legend.text = element_text(size = max(8.5, settings$fontSize - 1.5)),
                     plot.margin = margin(12, 18, 12, 12, "pt")
                 ) +
-                guides(color = guide_legend(ncol = legend_cols, byrow = TRUE)) +
+                guides(color = guide_legend(ncol = legend_cols, byrow = TRUE, title.position = "top")) +
                 labs(title = paste0("Multi-class ROC Curves for ", method),
-                     subtitle = "Training set \u2014 One-vs-One",
+                     subtitle = "Training set - One-vs-One",
                      color = "Class Comparison (AUC)")
 
 
@@ -188,7 +194,7 @@ plot_auc_roc_multiclass_training_single <- function(roc_data, auc_labels, settin
     cls_levels <- if (is.factor(roc_data$Class)) levels(roc_data$Class) else unique(as.character(roc_data$Class))
     n_classes <- max(1L, length(cls_levels))
     curve_colors <- setNames(build_roc_palette(n_classes, settings$colorPalette), cls_levels)
-    legend_cols <- if (n_classes <= 2L) n_classes else 2L
+    legend_cols <- if (n_classes <= 4L) 1L else 2L
 
     plotData <- ggplot(roc_data, aes(x = FPR, y = TPR, color = Class))
     if (!is.null(ci_ribbon_df) && is.data.frame(ci_ribbon_df) && nrow(ci_ribbon_df) > 0L) {
@@ -216,12 +222,14 @@ plot_auc_roc_multiclass_training_single <- function(roc_data, auc_labels, settin
                 theme(
                     text = element_text(size = settings$fontSize),
                     legend.position = "bottom",
-                    legend.title = element_text(face = "bold"),
+                    legend.box = "vertical",
+                    legend.title = element_text(face = "bold", size = max(9, settings$fontSize - 1)),
+                    legend.text = element_text(size = max(8.5, settings$fontSize - 1.5)),
                     plot.margin = margin(12, 18, 12, 12, "pt")
                 ) +
-                guides(color = guide_legend(ncol = legend_cols, byrow = TRUE)) +
-                labs(title = paste0("Multi-class ROC Curves for ", method),
-                     subtitle = "Training set \u2014 One-vs-All",
+                guides(color = guide_legend(ncol = legend_cols, byrow = TRUE, title.position = "top")) +
+                labs(title = paste0("One-vs-All ROC Curves for ", method),
+                     subtitle = "Training set - One-vs-All",
                      color = "Class (AUC)")
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
@@ -322,16 +330,18 @@ plot_auc_roc_training_probabilities <- function(trainingPredictions, outcome_map
                   theme = roc_theme_fn) +
         geom_abline(slope = 1, intercept = 0, color = "#D3D3D3", alpha = 0.85, linetype="longdash") +
         scale_color_manual(values = curve_colors, labels = method_labels) +
-        labs(title = paste0("ROC Curves \u2014 Positive class: ", pos_lbl),
-             subtitle = "Training set \u2014 Predicted Probabilities",
+        labs(title = paste0("ROC Curves - Positive class: ", pos_lbl),
+             subtitle = "Training set - Predicted Probabilities",
              color = "Model (AUC / 95% DeLong CI)") +
         theme(
             text = element_text(size = settings$fontSize),
             legend.position = "bottom",
-            legend.title = element_text(face = "bold"),
+            legend.box = "vertical",
+            legend.title = element_text(face = "bold", size = max(9, settings$fontSize - 1)),
+            legend.text = element_text(size = max(8.5, settings$fontSize - 1.5)),
             plot.margin = margin(12, 18, 12, 12, "pt")
         ) +
-        guides(color = guide_legend(ncol = if (n_methods <= 2L) n_methods else 2L, byrow = TRUE))
+        guides(color = guide_legend(ncol = if (n_methods <= 4L) 1L else 2L, byrow = TRUE, title.position = "top"))
 
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
@@ -428,16 +438,18 @@ plot_auc_roc_testing_probabilities <- function(testingPredictions, outcome_mappi
                   theme = roc_theme_fn) +
         geom_abline(slope = 1, intercept = 0, color = "#D3D3D3", alpha = 0.85, linetype="longdash") +
         scale_color_manual(values = curve_colors, labels = method_labels) +
-        labs(title = paste0("ROC Curves \u2014 Positive class: ", pos_lbl),
-             subtitle = "Testing set \u2014 Predicted Probabilities",
+        labs(title = paste0("ROC Curves - Positive class: ", pos_lbl),
+             subtitle = "Testing set - Predicted Probabilities",
              color = "Model (AUC / 95% DeLong CI)") +
         theme(
             text = element_text(size = settings$fontSize),
             legend.position = "bottom",
-            legend.title = element_text(face = "bold"),
+            legend.box = "vertical",
+            legend.title = element_text(face = "bold", size = max(9, settings$fontSize - 1)),
+            legend.text = element_text(size = max(8.5, settings$fontSize - 1.5)),
             plot.margin = margin(12, 18, 12, 12, "pt")
         ) +
-        guides(color = guide_legend(ncol = if (n_methods <= 2L) n_methods else 2L, byrow = TRUE))
+        guides(color = guide_legend(ncol = if (n_methods <= 4L) 1L else 2L, byrow = TRUE, title.position = "top"))
 
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
@@ -531,18 +543,20 @@ plot_auc_roc_class_labels <- function(predictions, outcome_mapping_primary, outc
                 geom_line(linewidth = 1) +
                 coord_equal() +
                 geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "gray") +
-                labs(title = paste0("ROC Curves by Model \u2014 Positive class: ", outcome_mapping_primary$class_original),
-                     subtitle = "Model comparison \u2014 Class label predictions",
+                labs(title = paste0("ROC Curves by Model - Positive class: ", outcome_mapping_primary$class_original),
+                     subtitle = "Model comparison - Class label predictions",
                      x = "False Positive Rate (1 - Specificity)",
                      y = "True Positive Rate (Sensitivity)",
                      color = "Model") +
                 theme(
                     text = element_text(size = settings$fontSize),
                     legend.position = "bottom",
-                    legend.title = element_text(face = "bold"),
+                    legend.box = "vertical",
+                    legend.title = element_text(face = "bold", size = max(9, settings$fontSize - 1)),
+                    legend.text = element_text(size = max(8.5, settings$fontSize - 1.5)),
                     plot.margin = margin(12, 18, 12, 12, "pt")
                 ) +
-                guides(color = guide_legend(ncol = if (n_methods <= 2L) n_methods else 2L, byrow = TRUE)) +
+                guides(color = guide_legend(ncol = if (n_methods <= 4L) 1L else 2L, byrow = TRUE, title.position = "top")) +
                 scale_color_manual(values = curve_colors, labels = method_labels)
 
     tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")

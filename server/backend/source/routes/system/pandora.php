@@ -311,7 +311,7 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
     $submitData["extraction"] = !empty($submitData["extraction"]);
     $submitData["backwardSelection"] = !empty($submitData["backwardSelection"]);
 
-    foreach (["selectedFiles", "selectedFeatures", "excludeFeatures", "selectedOutcome", "selectedFormula", "timeSeriesDate", "selectedClasses", "selectedPreProcess", "selectedPackages"] as $arrKey) {
+    foreach (["selectedFiles", "selectedFeatures", "excludeFeatures", "selectedOutcome", "selectedFormula", "timeSeriesDate", "residualizeCovariates", "selectedClasses", "selectedPreProcess", "selectedPackages"] as $arrKey) {
         if (!isset($submitData[$arrKey]) || !is_array($submitData[$arrKey])) {
             $submitData[$arrKey] = [];
         }
@@ -328,6 +328,58 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
     $survivalTimeObj = count($survivalTimeItems) > 0 ? $survivalTimeItems[0] : null;
     $groupColumnItems = $normalizeColItems($submitData["groupColumn"] ?? null);
     $groupColumnObj = count($groupColumnItems) > 0 ? $groupColumnItems[0] : null;
+
+    $rawTimeSeries = !empty($submitData["timeSeriesDate"]) ? $submitData["timeSeriesDate"] : ($submitData["time_series"] ?? null);
+    $timeSeriesItems = array_slice($normalizeColItems($rawTimeSeries), 0, 1);
+    $timeSeriesObj = count($timeSeriesItems) > 0 ? $timeSeriesItems[0] : null;
+    $submitData["timeSeriesDate"] = $timeSeriesItems;
+    $submitData["timeColumn"] = $timeSeriesObj;
+
+    $batchColumnItems = array_slice($normalizeColItems($submitData["batchColumn"] ?? null), 0, 1);
+    $batchColumnObj = count($batchColumnItems) > 0 ? $batchColumnItems[0] : null;
+
+    $residualizeItems = [];
+    $seenResidualize = [];
+    foreach ($normalizeColItems($submitData["residualizeCovariates"] ?? null) as $covItem) {
+        $covRem = trim((string) $covItem["remapped"]);
+        if ($covRem !== "" && !isset($seenResidualize[$covRem])) {
+            $seenResidualize[$covRem] = true;
+            $residualizeItems[] = $covItem;
+            if (count($residualizeItems) >= 8) {
+                break;
+            }
+        }
+    }
+
+    $allowedBatchMethods = ["none", "eb_combat", "location_only", "ols_residualize", "combat_plus_ols"];
+    $batchAdjustMethod = isset($submitData["batchAdjustMethod"]) && is_scalar($submitData["batchAdjustMethod"])
+        ? strtolower(trim((string) $submitData["batchAdjustMethod"]))
+        : "none";
+    if (!in_array($batchAdjustMethod, $allowedBatchMethods, true)) {
+        $batchAdjustMethod = "none";
+    }
+    if ($batchColumnObj === null && count($residualizeItems) === 0) {
+        $batchAdjustMethod = "none";
+    }
+
+    $rawCvConfig = (isset($submitData["cvConfig"]) && is_array($submitData["cvConfig"])) ? $submitData["cvConfig"] : [];
+    $cvMethod = isset($rawCvConfig["method"]) && is_scalar($rawCvConfig["method"])
+        ? strtolower(trim((string) $rawCvConfig["method"]))
+        : "repeatedcv";
+    if (!in_array($cvMethod, ["repeatedcv", "cv"], true)) {
+        $cvMethod = "repeatedcv";
+    }
+    $cvFolds = isset($rawCvConfig["folds"]) && is_numeric($rawCvConfig["folds"])
+        ? max(3, min(10, (int) $rawCvConfig["folds"]))
+        : 10;
+    $cvRepeats = isset($rawCvConfig["repeats"]) && is_numeric($rawCvConfig["repeats"])
+        ? max(1, min(5, (int) $rawCvConfig["repeats"]))
+        : 2;
+    $cvConfig = [
+        "method" => $cvMethod,
+        "folds" => $cvFolds,
+        "repeats" => $cvRepeats,
+    ];
 
     $imbalanceSampling = isset($submitData["imbalanceSampling"]) ? strtolower(trim((string) $submitData["imbalanceSampling"])) : "none";
     if (!in_array($imbalanceSampling, ["none", "down", "up", "smote"], true) || $outcomeMode !== "classification") {
@@ -349,6 +401,10 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
     $submitData["problemType"] = $problemType;
     $submitData["survivalTimeColumn"] = $survivalTimeObj;
     $submitData["groupColumn"] = $groupColumnObj;
+    $submitData["batchColumn"] = $batchColumnObj;
+    $submitData["batchAdjustMethod"] = $batchAdjustMethod;
+    $submitData["residualizeCovariates"] = $residualizeItems;
+    $submitData["cvConfig"] = $cvConfig;
     $submitData["imbalanceSampling"] = $imbalanceSampling;
     $submitData["permuteLabels"] = $permuteLabels;
 
@@ -364,17 +420,44 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
         array_push($queue_message, ["msg_info" => "conflicting_preprocess", "data" => "BoxCox and YeoJohnson transforms are mutually exclusive."]);
     }
 
+    $outcomeRemappedSet = [];
+    foreach ($submitData["selectedOutcome"] as $outItem) {
+        if (is_array($outItem) && isset($outItem["remapped"])) {
+            $outRem = trim((string) $outItem["remapped"]);
+            if ($outRem !== "") {
+                $outcomeRemappedSet[$outRem] = true;
+            }
+        }
+    }
     $outcomeRemapped = isset($submitData["selectedOutcome"][0]["remapped"]) ? trim((string) $submitData["selectedOutcome"][0]["remapped"]) : "";
     $groupRemapped = $groupColumnObj ? trim((string) $groupColumnObj["remapped"]) : "";
     $survTimeRemapped = $survivalTimeObj ? trim((string) $survivalTimeObj["remapped"]) : "";
+    $batchRemapped = $batchColumnObj ? trim((string) $batchColumnObj["remapped"]) : "";
+    $timeSeriesRemapped = $timeSeriesObj ? trim((string) $timeSeriesObj["remapped"]) : "";
 
     if ($outcomeMode === "survival" && $survTimeRemapped === "") {
         array_push($queue_message, ["msg_info" => "missing_survival_time", "data" => "Survival mode requires a follow-up time column."]);
-    } elseif ($survTimeRemapped !== "" && $survTimeRemapped === $outcomeRemapped) {
+    } elseif ($survTimeRemapped !== "" && isset($outcomeRemappedSet[$survTimeRemapped])) {
         array_push($queue_message, ["msg_info" => "invalid_survival_time_column", "data" => "Follow-up time column cannot be the same as the event outcome column."]);
     }
-    if ($groupRemapped !== "" && ($groupRemapped === $outcomeRemapped || ($survTimeRemapped !== "" && $groupRemapped === $survTimeRemapped))) {
+    if ($groupRemapped !== "" && (isset($outcomeRemappedSet[$groupRemapped]) || ($survTimeRemapped !== "" && $groupRemapped === $survTimeRemapped))) {
         array_push($queue_message, ["msg_info" => "invalid_group_column", "data" => "Grouping column must be distinct from outcome and survival time columns."]);
+    }
+    if ($batchRemapped !== "" && (isset($outcomeRemappedSet[$batchRemapped]) || ($survTimeRemapped !== "" && $batchRemapped === $survTimeRemapped))) {
+        array_push($queue_message, ["msg_info" => "invalid_batch_column", "data" => "Batch column must be distinct from outcome and survival time columns."]);
+    } elseif ($batchRemapped !== "" && $groupRemapped !== "" && $batchRemapped === $groupRemapped) {
+        // Allowed (do not block queue creation); emit informational note only.
+        array_push($message, ["msg_info" => "batch_equals_group", "data" => "Batch column matches the grouping column; batch effects may be partially confounded with group-level splits."]);
+    }
+    if ($timeSeriesRemapped !== "" && (isset($outcomeRemappedSet[$timeSeriesRemapped]) || ($survTimeRemapped !== "" && $timeSeriesRemapped === $survTimeRemapped))) {
+        array_push($queue_message, ["msg_info" => "invalid_time_series_column", "data" => "Time column must be distinct from outcome and survival time columns."]);
+    }
+    foreach ($residualizeItems as $covItem) {
+        $covRem = trim((string) $covItem["remapped"]);
+        if ($covRem !== "" && (isset($outcomeRemappedSet[$covRem]) || ($survTimeRemapped !== "" && $covRem === $survTimeRemapped))) {
+            array_push($queue_message, ["msg_info" => "invalid_residualize_covariate", "data" => "Residualization covariate columns must be distinct from outcome and survival time columns."]);
+            break;
+        }
     }
 
     if (empty($queue_message) && !empty($submitData["selectedPackages"])) {
@@ -441,7 +524,17 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
         ]);
     }
 
-    $tempFilePath = !empty($submitData["selectedFiles"][0]) ? $FileSystem->downloadFile($submitData["selectedFiles"][0]) : false;
+    $rawSelectedFile = $submitData["selectedFiles"][0] ?? null;
+    if ($rawSelectedFile === null || !is_numeric($rawSelectedFile) || (int) $rawSelectedFile <= 0) {
+        return $response->withJson(["success" => false, "message" => "A valid numeric file ID is required."], 400);
+    }
+    $selectedFileId = (int) $rawSelectedFile;
+    $AdminService = $this->get('PANDORA\System\AdminService');
+    if (!$AdminService->isGlobalAdmin((int) $user_id) && !$UsersFiles->isOwner((int) $user_id, $selectedFileId)) {
+        return $response->withJson(["success" => false, "message" => "Access denied for requested file."], 403);
+    }
+    $submitData["selectedFiles"][0] = $selectedFileId;
+    $tempFilePath = $FileSystem->downloadFile($selectedFileId, false, true, false);
 
     $queuesGenerated = [];
     $queueID = 0;
@@ -462,7 +555,9 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
                 $submitData["timeSeriesDate"],
                 $submitData["selectedClasses"],
                 $groupColumnItems,
-                $survivalTimeItems
+                $survivalTimeItems,
+                $batchColumnItems,
+                $residualizeItems
             );
 
             $selectedFeatures = $mainFileDetails["details"]["header"]["formatted"];
@@ -479,16 +574,25 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
             $submitData["selectedFeatures"] = array_values($selectedFeatures);
         }
 
-        // Unconditionally strip outcome, groupColumn, and survivalTimeColumn from predictors
-        $protectedNonPredictors = [];
-        if ($outcomeRemapped !== "") {
-            $protectedNonPredictors[$outcomeRemapped] = true;
-        }
+        // Unconditionally strip outcome, group, survival time, time-series, batch, and residualization columns from predictors
+        $protectedNonPredictors = $outcomeRemappedSet;
         if ($groupRemapped !== "") {
             $protectedNonPredictors[$groupRemapped] = true;
         }
         if ($survTimeRemapped !== "") {
             $protectedNonPredictors[$survTimeRemapped] = true;
+        }
+        if ($timeSeriesRemapped !== "") {
+            $protectedNonPredictors[$timeSeriesRemapped] = true;
+        }
+        if ($batchRemapped !== "") {
+            $protectedNonPredictors[$batchRemapped] = true;
+        }
+        foreach ($residualizeItems as $covItem) {
+            $covRem = trim((string) $covItem["remapped"]);
+            if ($covRem !== "") {
+                $protectedNonPredictors[$covRem] = true;
+            }
         }
         if (!empty($protectedNonPredictors)) {
             $submitData["selectedFeatures"] = array_values(array_filter($submitData["selectedFeatures"], function ($feat) use ($protectedNonPredictors) {
@@ -505,7 +609,9 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
             $submitData["timeSeriesDate"],
             $submitData["selectedClasses"],
             $groupColumnItems,
-            $survivalTimeItems
+            $survivalTimeItems,
+            $batchColumnItems,
+            $residualizeItems
         );
         $allOtherSelections = [];
         foreach ($allOtherOptions as $option) {
@@ -589,8 +695,8 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
                 foreach ($queuesGenerated as $resampleGroupKey => $resampleGroupValue) {
                     foreach ($resampleGroupValue["data"] as $resampleGroupDataKey => $resampleGroupDataValue) {
                         $uploaded_path = $resampleGroupDataValue["resamplePath"];
-                        // Validate File Header and rename it to standardize column names!
-                        $details = $Helpers->validateCSVFileHeader($uploaded_path);
+                        // Preserve already-remapped column<N> headers on generated genSysFile resample CSVs (item_type = 2)
+                        $details = $Helpers->validateCSVFileHeader($uploaded_path, true);
                         $details["details"] = $mainFileDetails["details"];
 
                         $renamed_path = $Helpers->renamePathToHash($details);
@@ -936,9 +1042,9 @@ $app->post('/backend/system/pandora/dataset-queue/pause', function (Request $req
         return $response->withJson(["success" => false, "message" => "Task cannot be paused in its current state."], 409);
     }
 
-    $stopFlagPath = "/tmp/stop_cron_analysis_" . $queueID;
+    $stopFlagPath = \PANDORA\Helpers\Helpers::resolveRuntimePath($this->get('Noodlehaus\Config'), 'locks') . '/stop_cron_analysis_' . (int) $queueID;
     @touch($stopFlagPath);
-    @chmod($stopFlagPath, 0666);
+    @chmod($stopFlagPath, 0660);
 
     $DatasetQueue->setProcessingStatus($queueID, 7);
     $qName = isset($queueDetails['queueName']) ? (string) $queueDetails['queueName'] : ('Queue #' . $queueID);
@@ -998,7 +1104,8 @@ $app->post('/backend/system/pandora/dataset-queue/resume', function (Request $re
         return $response->withJson(["success" => false, "message" => "Only paused tasks can be resumed."], 409);
     }
 
-    $stopFlagPath = "/tmp/stop_cron_analysis_" . $queueID;
+    $config = $this->get('Noodlehaus\Config');
+    $stopFlagPath = \PANDORA\Helpers\Helpers::resolveRuntimePath($config, 'locks') . '/stop_cron_analysis_' . (int) $queueID;
     if (file_exists($stopFlagPath)) {
         @unlink($stopFlagPath);
     }
@@ -1236,31 +1343,110 @@ $app->get('/backend/system/pandora/generate-log-file/{submitData:.*}', function 
     }
 
     $FileSystem = $this->get('PANDORA\System\FileSystem');
+    $Helpers = $this->get('PANDORA\Helpers\Helpers');
+    $Config = $this->get('Noodlehaus\Config');
+    $isDocker = !empty($this->get('settings')['is_docker']);
 
-    $UsersFiles = $this->get('PANDORA\Users\UsersFiles');
+    $secretVal = (string) $Config->get('default.secret', '');
+    $saltVal = (string) $Config->get('default.salt', '');
+    $appKeyVal = (string) $Config->get('default.security.app_key', '');
+    $redactText = static function (string $txt) use ($secretVal, $saltVal, $appKeyVal): string {
+        foreach ([$secretVal, $saltVal, $appKeyVal] as $lit) {
+            if (strlen($lit) >= 6) {
+                $txt = str_replace($lit, '[REDACTED]', $txt);
+            }
+        }
+        $txt = (string) preg_replace('#/(init|reset)/[^\s/?&"\']+#i', '/$1/[REDACTED]', $txt);
+        $txt = (string) preg_replace('/(HTTP_X_TOKEN=)[^\s&"\']+/i', '$1[REDACTED]', $txt);
+        $txt = (string) preg_replace('/\bpdr_live_[a-f0-9]{16,}\b/i', 'pdr_live_[REDACTED]', $txt);
+        $txt = (string) preg_replace('/((?:Authorization|X-API-Key|X-Token)\s*:\s*(?:Bearer\s+)?)[^\s"\'\r\n]+/i', '$1[REDACTED]', $txt);
+        return $txt;
+    };
+
+    $maxBytesPerFile = 10 * 1024 * 1024; // tail at most 10 MB per log file
+    $bundleLogs = static function (array $paths, string $archiveName) use ($FileSystem, $Helpers, $Config, $user_id, $redactText, $maxBytesPerFile) {
+        $stageDir = \PANDORA\Helpers\Helpers::resolveRuntimePath($Config, 'extract/logexp_' . bin2hex(random_bytes(8)));
+        $added = 0;
+        try {
+            foreach ($paths as $src) {
+                if (!is_string($src) || $src === '' || is_link($src) || !is_file($src) || !is_readable($src)) {
+                    continue;
+                }
+                $fh = @fopen($src, 'rb');
+                if ($fh === false) {
+                    continue;
+                }
+                $sz = @filesize($src);
+                if (is_int($sz) && $sz > $maxBytesPerFile) {
+                    fseek($fh, -$maxBytesPerFile, SEEK_END);
+                    fgets($fh);
+                }
+                $content = (string) stream_get_contents($fh, $maxBytesPerFile);
+                fclose($fh);
+                $safeBase = \PANDORA\System\FileSystem::sanitizeDownloadFilename(basename($src), 'log_' . $added . '.log');
+                @file_put_contents($stageDir . DIRECTORY_SEPARATOR . $safeBase, $redactText($content));
+                @chmod($stageDir . DIRECTORY_SEPARATOR . $safeBase, 0600);
+                $added++;
+            }
+            if ($added === 0) {
+                return false;
+            }
+            return $FileSystem->compressFileOrDirectory($stageDir, $archiveName, $user_id);
+        } finally {
+            if (is_dir($stageDir)) {
+                $Helpers->rrmdir($stageDir);
+            }
+        }
+    };
+
+    // Scope strictly to PANDORA's own log files (never sibling vhosts under /var/log/nginx/, SEC-01)
+    $nginxFiles = [];
+    $allowedHosts = [];
+    foreach (['frontend', 'backend', 'analysis', 'plots'] as $svc) {
+        $h = parse_url((string) $Config->get("default.$svc.server.url", ''), PHP_URL_HOST);
+        if (is_string($h) && $h !== '') {
+            $allowedHosts[] = strtolower($h);
+        }
+    }
+    foreach (glob('/var/log/nginx/*.log') ?: [] as $nf) {
+        $bn = strtolower(basename($nf));
+        $matched = (strpos($bn, 'pandora') === 0);
+        foreach ($allowedHosts as $ah) {
+            if (strpos($bn, $ah) === 0) {
+                $matched = true;
+                break;
+            }
+        }
+        if ($matched) {
+            $nginxFiles[] = $nf;
+        }
+    }
+
+    $pm2UserDir = $isDocker ? '/root/.pm2/logs' : '/home/login/.pm2/logs';
+    $pm2Files = array_values(array_filter(glob($pm2UserDir . '/pandora-*.log') ?: [], 'is_file'));
+    $backendLog = realpath(dirname(__DIR__) . '/../logs/pandora.log') ?: '';
+
+    $bundles = [
+        'pandora_cron_log.tar.gz' => ['/var/log/pandora-cron.log'],
+        'pandora_backend_log.tar.gz' => $backendLog !== '' ? [$backendLog] : [],
+        'pm2_server_logs.tar.gz' => $pm2Files,
+        'nginx_pandora_logs.tar.gz' => $nginxFiles,
+    ];
+    if ($isDocker) {
+        $bundles['supervisor_pandora_logs.tar.gz'] = [
+            '/var/log/supervisor/supervisord.log',
+            '/var/log/prepare_storage_log',
+            '/var/log/mariadb_log',
+            '/var/log/php_log',
+            '/var/log/nginx_log',
+            '/var/log/pm2_log',
+            '/var/log/cron_log',
+        ];
+    }
 
     $downloadLinks = [];
-
-    $compress_locations = [
-        "/var/log/pandora-cron.log" => "pandora_cron_log.tar.gz",
-        realpath(realpath(dirname(__DIR__)) . "/../logs/pandora.log") => "pandora_backend_log.tar.gz",
-        "/home/login/.pm2/logs" => "pm2_server_logs.tar.gz",
-        "/root/.pm2/logs" => "pm2_server_logs.tar.gz",
-        "/var/log/nginx" => "nginx_server_logs.tar.gz",
-        "/var/log/supervisor/supervisord.log " => "supervisor_supervisord.tar.gz",
-        "/var/log/supervisor" => "supervisor_supervisor.tar.gz",
-        "/var/log/prepare_storage_log" => "supervisor_prepare_storage_log.tar.gz",
-        "/var/log/mariadb_log" => "supervisor_mariadb_log.tar.gz",
-        "/var/log/php_log" => "supervisor_php_log.tar.gz",
-        "/var/log/nginx_log" => "supervisor_nginx_log.tar.gz",
-        "/var/log/pm2_log" => "supervisor_pm2_log.tar.gz",
-        "/var/log/cron_log" => "supervisor_cron_log.tar.gz"
-    ];
-
-    // Compress PANDORA cron log file
-    foreach ($compress_locations as $fileInput => $fileOutput) {
-        $download_url = $FileSystem->compressFileOrDirectory($fileInput, $fileOutput);
-
+    foreach ($bundles as $fileOutput => $fileList) {
+        $download_url = $bundleLogs($fileList, $fileOutput);
         if ($download_url !== false) {
             $downloadLinks[] = ["filename" => $fileOutput, "download_url" => $download_url];
         }
@@ -1272,4 +1458,48 @@ $app->get('/backend/system/pandora/generate-log-file/{submitData:.*}', function 
     }
 
     return $response->withJson(["success" => $success, "message" => $message]);
+});
+
+/**
+ * Computes dataset cohort-regime modeling advice, curated installed presets,
+ * and per-package / cohort-level suitability warnings.
+ */
+$app->post('/backend/system/pandora/regime-advice', function (Request $request, Response $response, array $args) {
+    $user_details = $request->getAttribute('user');
+    $user_id = is_array($user_details) ? (int) ($user_details['user_id'] ?? 0) : 0;
+    if ($user_id <= 0) {
+        return $response->withJson(["success" => false, "message" => "Authentication required."], 401);
+    }
+
+    $body = $request->getParsedBody();
+    if (!is_array($body)) {
+        $decoded = json_decode((string) $request->getBody(), true);
+        $body = is_array($decoded) ? $decoded : [];
+    }
+
+    $fileId = isset($body['fileId']) && is_numeric($body['fileId']) ? (int) $body['fileId'] : 0;
+    if ($fileId > 0) {
+        /** @var \PANDORA\System\AdminService $AdminService */
+        $AdminService = $this->get('PANDORA\System\AdminService');
+        /** @var \PANDORA\Users\UsersFiles $UsersFiles */
+        $UsersFiles = $this->get('PANDORA\Users\UsersFiles');
+        $isGlobalAdmin = $AdminService->isGlobalAdmin($user_id);
+        if (!$isGlobalAdmin) {
+            $fileMeta = $UsersFiles->getFileDetails($fileId, ["uid"]);
+            if (!is_array($fileMeta) || !$UsersFiles->isOwner($user_id, $fileId)) {
+                return $response->withJson(["success" => false, "message" => "Access denied for the requested file."], 403);
+            }
+        }
+    }
+
+    /** @var \PANDORA\Models\ModelsPackages $ModelsPackages */
+    $ModelsPackages = $this->get('PANDORA\Models\ModelsPackages');
+    $packages = $ModelsPackages->getPackages(1);
+    if (!is_array($packages)) {
+        $packages = [];
+    }
+
+    $advice = (new \PANDORA\Models\RegimeAdvisorService())->advise($body, $packages);
+
+    return $response->withJson(["success" => true, "message" => $advice]);
 });

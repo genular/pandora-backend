@@ -49,15 +49,7 @@ class FileSystem {
 		$this->Helpers = $Helpers;
 		$this->UsersFiles = $UsersFiles;
 
-		// 
-		$this->temp_dir = sys_get_temp_dir() . "/" . $this->Config->get('default.salt') . "/downloads";
-
-		$this->logger->addDebug("==> INFO: PANDORA\System\FileSystem constructed: " . $this->temp_dir);
-		// Create temporary directory if it doesn't exists
-		if (!file_exists($this->temp_dir)) {
-			$check = $this->Helpers->createDirectory($this->temp_dir);
-			$this->logger->addInfo("==> INFO: PANDORA\System\FileSystem directory created: " . $check);
-		}
+		$this->temp_dir = Helpers::resolveRuntimePath($this->Config, 'downloads');
 
 		$this->targz = $this->Helpers->which_cmd("tar");
 
@@ -81,12 +73,12 @@ class FileSystem {
 				Local::SKIP_LINKS,
 				[
 					'file' => [
-						'public' => 0777,
-						'private' => 0777,
+						'public' => 0660,
+						'private' => 0640,
 					],
 					'dir' => [
-						'public' => 0777,
-						'private' => 0777,
+						'public' => 02770,
+						'private' => 02750,
 					],
 				]);
 
@@ -149,45 +141,144 @@ class FileSystem {
 			return $this->client->getObjectUrl($bucket, $object);
 		}
 	}
+	public function getTarBinary(): string {
+		return (string) $this->targz;
+	}
+
 	/**
-	 * [getDownloadLink description]
-	 * @param  [type] $filesystem_path [description]
-	 * @return [type]                  [description]
+	 * Sanitize a single download filename strictly to safe ASCII basename characters.
 	 */
-	public function getDownloadLink($filesystem_path, $customFilename = false) {
-		$downloadLink = false;
-
-		if ($this->storage_type === "remote") {
-			return $this->getPreSignedURL($filesystem_path, $this->Config->get('default.storage.s3.bucket'), '+1 day', $customFilename);
-
-		} else if ($this->storage_type === "local") {
-			$public_directory = realpath(realpath(dirname(__DIR__)) . "/../public/downloads");
-			// Clean old files
-			$this->deleteOldFiles($public_directory);
-
-			$copy_from = $this->Config->get('default.storage.local.data_path') . "/" . $filesystem_path;
-
-			if ($customFilename !== false) {
-				$copy_to_filename = $customFilename;
-			} else {
-				$copy_to_filename = basename($filesystem_path);
-			}
-			$copy_to = $public_directory . "/" . $copy_to_filename;
-			$downloadLink = $this->Config->get('default.backend.server.url') . "/downloads/" . $copy_to_filename;
-
-			$this->logger->addInfo("==> INFO: PANDORA\System\FileSystem getDownloadLink: " . $copy_from . " " . $copy_to);
-
-			if (!file_exists($copy_to)) {
-				if (file_exists($copy_from)) {
-					if (!copy($copy_from, $copy_to)) {
-						$downloadLink = false;
-					}
-				} else {
-					$downloadLink = false;
-				}
-			}
+	public static function sanitizeDownloadFilename(string $rawName, string $fallback = 'download.tar.gz'): string {
+		$base = basename(str_replace('\\', '/', trim($rawName)));
+		$base = preg_replace('/[^A-Za-z0-9._-]+/', '_', $base);
+		$base = ltrim((string) $base, '.-');
+		if ($base === '' || strlen($base) > 190 || strpos($base, '..') !== false) {
+			return $fallback;
 		}
-		return $downloadLink;
+		return $base;
+	}
+
+	/**
+	 * Register a staged download file outside webroot with a short-lived per-user CSPRNG token (SEC-01).
+	 */
+	public function issueDownloadToken(
+		int $uid,
+		string $stagedFilePath,
+		string $downloadName,
+		string $mimeType = 'application/octet-stream',
+		int $ttlSeconds = 1800,
+		bool $deleteAfterExpiry = true
+	) {
+		if ($uid <= 0 || is_link($stagedFilePath) || !is_file($stagedFilePath)) {
+			return false;
+		}
+		$realPath = realpath($stagedFilePath);
+		if ($realPath === false) {
+			return false;
+		}
+		AuthSecurityService::ensureSchema($this->database->pdo);
+		$this->pruneExpiredDownloadTokens();
+
+		$token = bin2hex(random_bytes(32));
+		$tokenHash = hash('sha256', $token);
+		$safeName = self::sanitizeDownloadFilename($downloadName);
+		$ttl = max(60, min(86400, $ttlSeconds));
+
+		$stmt = $this->database->pdo->prepare(
+			"INSERT INTO download_tokens (token_hash, uid, file_path, download_name, mime_type, delete_after_expiry, expires_at, created_at)
+			 VALUES (:th, :uid, :fp, :dn, :mt, :del, DATE_ADD(NOW(), INTERVAL {$ttl} SECOND), NOW())"
+		);
+		$ok = $stmt->execute([
+			':th' => $tokenHash,
+			':uid' => $uid,
+			':fp' => $realPath,
+			':dn' => $safeName,
+			':mt' => substr($mimeType, 0, 120),
+			':del' => $deleteAfterExpiry ? 1 : 0,
+		]);
+		if (!$ok) {
+			return false;
+		}
+		$backendUrl = rtrim((string) $this->Config->get('default.backend.server.url', ''), '/');
+		return $backendUrl . '/backend/system/filesystem/fetch-download/' . $token;
+	}
+
+	/**
+	 * Remove expired rows in download_tokens and delete their staged copies inside runtime/downloads.
+	 */
+	public function pruneExpiredDownloadTokens(): void {
+		try {
+			$downloadsRoot = realpath(Helpers::resolveRuntimePath($this->Config, 'downloads'));
+			$stmt = $this->database->pdo->query(
+				"SELECT id, file_path, delete_after_expiry FROM download_tokens WHERE expires_at <= NOW() LIMIT 100"
+			);
+			$rows = $stmt ? $stmt->fetchAll(\PDO::FETCH_ASSOC) : [];
+			if (!is_array($rows) || count($rows) === 0) {
+				return;
+			}
+			$del = $this->database->pdo->prepare("DELETE FROM download_tokens WHERE id = :id");
+			foreach ($rows as $row) {
+				$fp = (string) ($row['file_path'] ?? '');
+				if (!empty($row['delete_after_expiry']) && $downloadsRoot !== false && $fp !== '') {
+					$real = realpath($fp);
+					if ($real !== false && !is_link($real) && is_file($real) && strpos($real, $downloadsRoot . DIRECTORY_SEPARATOR) === 0) {
+						@unlink($real);
+					}
+				}
+				$del->execute([':id' => (int) $row['id']]);
+			}
+		} catch (\Throwable $ignored) {
+		}
+	}
+
+	/**
+	 * Stage a local dataset archive in private per-user runtime storage and return an authenticated download URL (SEC-01).
+	 */
+	public function getDownloadLink($filesystem_path, $customFilename = false, int $ownerUid = 0) {
+		if ($this->storage_type === "remote") {
+			$safeCustom = ($customFilename !== false) ? self::sanitizeDownloadFilename((string) $customFilename) : false;
+			return $this->getPreSignedURL($filesystem_path, $this->Config->get('default.storage.s3.bucket'), '+1 hour', $safeCustom);
+		}
+		if ($this->storage_type === "local") {
+			if ($ownerUid <= 0) {
+				$this->logger->addWarning("==> WARN: FileSystem::getDownloadLink called without valid ownerUid");
+				return false;
+			}
+			$dataRoot = realpath((string) $this->Config->get('default.storage.local.data_path', ''));
+			if ($dataRoot === false) {
+				return false;
+			}
+			$rawSource = $dataRoot . DIRECTORY_SEPARATOR . ltrim((string) $filesystem_path, '/');
+			if (is_link($rawSource) || !is_file($rawSource)) {
+				return false;
+			}
+			$realSource = realpath($rawSource);
+			if ($realSource === false || strpos($realSource, $dataRoot . DIRECTORY_SEPARATOR) !== 0) {
+				return false;
+			}
+			$safeName = self::sanitizeDownloadFilename($customFilename !== false ? (string) $customFilename : basename($realSource));
+			$stageDir = Helpers::resolveRuntimePath($this->Config, 'downloads/u_' . $ownerUid);
+			$stagedPath = $stageDir . DIRECTORY_SEPARATOR . bin2hex(random_bytes(16)) . '_' . $safeName;
+
+			$in = @fopen($realSource, 'rb');
+			$out = @fopen($stagedPath, 'wb');
+			if ($in === false || $out === false) {
+				if (is_resource($in)) fclose($in);
+				if (is_resource($out)) fclose($out);
+				@unlink($stagedPath);
+				return false;
+			}
+			$copied = stream_copy_to_stream($in, $out);
+			fclose($in);
+			fclose($out);
+			if ($copied === false) {
+				@unlink($stagedPath);
+				return false;
+			}
+			@chmod($stagedPath, 0640);
+			return $this->issueDownloadToken($ownerUid, $stagedPath, $safeName);
+		}
+		return false;
 	}
 	/**
 	 * Delete files older than 2 days
@@ -264,47 +355,68 @@ class FileSystem {
 		return $contents;
 	}
 	
+	public static function sanitizeRelativeSubdir(string $rawDir): ?string {
+		$normalized = trim(str_replace('\\', '/', $rawDir), '/');
+		if ($normalized === '') {
+			return '';
+		}
+		if (strpos($normalized, "\0") !== false) {
+			return null;
+		}
+		$segments = explode('/', $normalized);
+		$clean = [];
+		foreach ($segments as $seg) {
+			if ($seg === '' || $seg === '.' || $seg === '..') {
+				return null;
+			}
+			if (!preg_match('/\A[A-Za-z0-9._ -]{1,120}\z/', $seg)) {
+				return null;
+			}
+			$clean[] = $seg;
+		}
+		return implode('/', $clean);
+	}
+
 	/**
-	 * Upload file on remote filesystem
-	 * @param string $user_id Database ID of the current user
-	 * @param string $file_from eg /tmp/filename.txt
-	 * @param string $upload_directory Relative directory name: eg uploads
+	 * Upload file on storage filesystem jailed strictly under users/<uid>/.
 	 */
-	public function uploadFile($user_id, $file_from, $upload_directory) {
-	    $file_basename = basename($file_from);
-	    $file_to = "users/" . $user_id . "/" . $upload_directory . "/" . $file_basename;
+	public function uploadFile($user_id, $file_from, $upload_directory, bool $allowSystemPrefix = false) {
+	    $uid = (int) $user_id;
+	    if ($uid <= 0 || is_link($file_from) || !is_file($file_from)) {
+	        throw new \RuntimeException("Invalid upload source or user.");
+	    }
+	    $safeDir = self::sanitizeRelativeSubdir((string) $upload_directory);
+	    if ($safeDir === null || $safeDir === '') {
+	        throw new \InvalidArgumentException("Invalid upload directory path.");
+	    }
+	    $file_basename = basename(str_replace('\\', '/', (string) $file_from));
+	    if ($file_basename === '' || $file_basename === '.' || $file_basename === '..' || strpos($file_basename, "\0") !== false) {
+	        throw new \InvalidArgumentException("Invalid upload filename.");
+	    }
+	    if (!$allowSystemPrefix && stripos($file_basename, 'genSysFile') === 0) {
+	        $file_basename = 'user_' . $file_basename;
+	    }
+	    $file_to = "users/" . $uid . "/" . $safeDir . "/" . $file_basename;
 	    $this->logger->addInfo("==> INFO: PANDORA\System\FileSystem uploadFile START: " . $file_to);
 
-	    // Check if file already exists, and create a unique filename if needed
 	    if ($this->filesystem->has($file_to)) {
-	        $unique_suffix = crc32(uniqid((string) microtime(true), true));
-	        $file_to = "users/" . $user_id . "/" . $upload_directory . "/" . $unique_suffix . "_" . $file_basename;
-	        $this->logger->addInfo("==> INFO: File already exists, generating unique filename: " . $file_to);
+	        $unique_suffix = bin2hex(random_bytes(4));
+	        $file_to = "users/" . $uid . "/" . $safeDir . "/" . $unique_suffix . "_" . $file_basename;
 	    }
 
-	    // Open file stream for reading
-	    $stream = fopen($file_from, 'r+');
+	    $stream = fopen($file_from, 'rb');
 	    if (!$stream) {
-	        $this->logger->addError("==> ERROR: Failed to open file stream for: " . $file_from);
-	        throw new RuntimeException("Failed to open file for reading: " . $file_from);
+	        throw new \RuntimeException("Failed to open file for reading.");
 	    }
 
-	    // Write file stream to the target location
 	    try {
 	        $write_result = $this->filesystem->writeStream($file_to, $stream);
 	        if ($write_result === false) {
-	            $this->logger->addError("==> ERROR: Failed to write file to target location: " . $file_to);
-	            throw new RuntimeException("Failed to write file to target: " . $file_to);
+	            throw new \RuntimeException("Failed to write file to target.");
 	        }
-	        $this->logger->addInfo("==> INFO: File written successfully to: " . $file_to);
-	    } catch (Exception $e) {
-	        $this->logger->addError("==> ERROR: Exception during file upload: " . $e->getMessage());
-	        throw $e;
 	    } finally {
-	        // Ensure the file stream is closed
 	        if (is_resource($stream)) {
 	            fclose($stream);
-	            $this->logger->addInfo("==> INFO: File stream closed for: " . $file_from);
 	        }
 	    }
 
@@ -312,150 +424,139 @@ class FileSystem {
 	    return $file_to;
 	}
 
-
 	/**
-	 * Downloads file from remote server to temporary place in our local file-system
-	 * @param  [type] $input can be file_id from users_files table or full path to the requested file
-	 * @return [type]          [description]
+	 * Downloads a stored archive to private runtime scratch space via streaming I/O
+	 * and extracts safely via Helpers::safeExtractTar() without shell invocation or symlink traversal (SEC-06, SEC-22).
 	 */
-	public function downloadFile($input, $new_file_name = false, $cache = true) {
-		$this->logger->addInfo("==> INFO: PANDORA\System\FileSystem downloadFile: " . $input);
-
-		$remotePath = $input;
+	public function downloadFile($input, $new_file_name = false, $cache = true, bool $allowRawPath = true) {
+		$remotePath = '';
 		if (is_numeric($input)) {
-			$details = $this->UsersFiles->getFileDetails($input, ["file_path"], false);
-			if (isset($details["file_path"])) {
+			$details = $this->UsersFiles->getFileDetails((int) $input, ["file_path"], false);
+			if (isset($details["file_path"]) && is_string($details["file_path"])) {
 				$remotePath = $details["file_path"];
 			} else {
 				return false;
 			}
-		}
-		$file = new \SplFileInfo($remotePath);
-		$expectedBase = $file->getBasename('.tar.gz');
-		$file_path = $this->temp_dir . "/" . $expectedBase;
-		$file_path_gz = $file_path . ".tar.gz";
-
-		$this->logger->addInfo("==> INFO: PANDORA\System\FileSystem downloadFile local file-path: " . $file_path);
-
-		$ungz_cmd = escapeshellcmd($this->targz) . " -xf " . escapeshellarg($file_path_gz) . " -C " . escapeshellarg($this->temp_dir) . " --verbose 2>/dev/null";
-		$resolveExtracted = function ($rawOutput) use ($expectedBase, $file_path) {
-			if (is_file($file_path)) {
-				return $file_path;
+		} elseif ($allowRawPath && is_string($input) && trim($input) !== '') {
+			$remotePath = ltrim(str_replace('\\', '/', trim($input)), '/');
+			if (strpos($remotePath, '..') !== false || strpos($remotePath, "\0") !== false) {
+				return false;
 			}
-			$lines = array_values(array_filter(array_map('trim', preg_split('/\r\n|\r|\n/', (string) $rawOutput))));
-			foreach ($lines as $line) {
-				$cleanLine = ltrim($line, './');
-				$candidate = $this->temp_dir . "/" . $cleanLine;
-				if ($cleanLine !== '' && is_file($candidate)) {
-					return $candidate;
+		} else {
+			return false;
+		}
+
+		if (!$this->filesystem->has($remotePath)) {
+			return false;
+		}
+
+		$cacheKey = hash('sha256', $remotePath);
+		$baseName = self::sanitizeDownloadFilename((new \SplFileInfo($remotePath))->getBasename('.tar.gz'), 'dataset.csv');
+		$itemDir = Helpers::resolveRuntimePath($this->Config, 'extract/' . $cacheKey);
+		$targetName = ($new_file_name !== false) ? self::sanitizeDownloadFilename((string) $new_file_name, $baseName) : $baseName;
+		$finalPath = $itemDir . DIRECTORY_SEPARATOR . $targetName;
+
+		if ($cache === true && $new_file_name === false && !is_link($finalPath) && is_file($finalPath)) {
+			return $finalPath;
+		}
+
+		$stream = $this->filesystem->readStream($remotePath);
+		if (!is_resource($stream)) {
+			return false;
+		}
+		$maxArchiveBytes = 1073741824; // 1 GB
+		$tmpArchive = $itemDir . DIRECTORY_SEPARATOR . 'arc_' . bin2hex(random_bytes(8)) . '.tar.gz';
+		$out = @fopen($tmpArchive, 'wb');
+		if ($out === false) {
+			@fclose($stream);
+			return false;
+		}
+		$copied = stream_copy_to_stream($stream, $out, $maxArchiveBytes + 1);
+		@fclose($stream);
+		@fclose($out);
+		if ($copied === false || $copied > $maxArchiveBytes) {
+			@unlink($tmpArchive);
+			return false;
+		}
+
+		$stageExtract = $itemDir . DIRECTORY_SEPARATOR . 'ext_' . bin2hex(random_bytes(8));
+		try {
+			$ext = Helpers::safeExtractTar((string) $this->targz, $tmpArchive, $stageExtract);
+			if (!$ext['ok'] || count($ext['files']) === 0) {
+				$this->logger->addWarning('==> WARN: FileSystem::downloadFile rejected archive: ' . $ext['error']);
+				return false;
+			}
+			$chosen = $ext['files'][0];
+			foreach ($ext['files'] as $cand) {
+				if (basename($cand) === $baseName) {
+					$chosen = $cand;
+					break;
 				}
 			}
-			return $file_path;
-		};
-
-		if ($cache === true && $new_file_name === false) {
-			// Skip downloading if file is already downloaded and extracted
-			if (file_exists($file_path)) {
-				@unlink($file_path_gz);
-				return $file_path;
+			if (is_file($finalPath) || is_link($finalPath)) {
+				@unlink($finalPath);
 			}
-
-			// Skip downloading if compressed file is already downloaded
-			if (file_exists($file_path_gz)) {
-				$extracted_file = shell_exec($ungz_cmd);
-				return $resolveExtracted($extracted_file);
-			}
-		} else {
-			if (file_exists($file_path_gz)) {
-				@unlink($file_path_gz);
-			}
-			if (file_exists($file_path)) {
-				@unlink($file_path);
-			}
-		}
-
-		$this->logger->addInfo("==> INFO: PANDORA\System\FileSystem downloadFile save to file-path: " . $file_path);
-
-
-		if ($this->filesystem->has($remotePath)) {
-			// Retrieve a read-stream
-			$stream = $this->filesystem->readStream($remotePath);
-			if ($stream === false) {
+			if (!@rename($chosen, $finalPath)) {
 				return false;
 			}
-		} else {
-			return false;
-		}
-
-		$contents = stream_get_contents($stream);
-		if (is_resource($stream)) {
-			@fclose($stream);
-		}
-		if ($contents === false) {
-			return false;
-		}
-		$this->logger->addInfo("==> INFO: PANDORA\System\FileSystem downloadFile file_path_gz: " . $file_path_gz);
-		file_put_contents($file_path_gz, $contents);
-
-		$extracted_file = shell_exec($ungz_cmd);
-		$file_path = $resolveExtracted($extracted_file);
-
-		if ($new_file_name !== false) {
-			$target_path = $this->temp_dir . "/" . basename((string) $new_file_name);
-			$this->logger->addInfo("==> INFO: PANDORA\System\FileSystem downloadFile new_file_name: " . $target_path);
-			if (is_file($target_path) && $target_path !== $file_path) {
-				@unlink($target_path);
+			@chmod($finalPath, 0640);
+			return (!is_link($finalPath) && is_file($finalPath)) ? $finalPath : false;
+		} finally {
+			@unlink($tmpArchive);
+			if (is_dir($stageExtract)) {
+				$this->Helpers->rrmdir($stageExtract);
 			}
-			if (!is_file($file_path) || !@rename($file_path, $target_path)) {
-				@unlink($file_path_gz);
-				return false;
-			}
-			$file_path = $target_path;
 		}
-		@unlink($file_path_gz);
-
-		return is_file($file_path) ? $file_path : false;
 	}
 
 	/**
-	 * [compressFileOrDirectory description]
-	 * @param  [type] $inputPath  [directory-name]
-	 * @param  [type] $outputPath [archive-name.tar.gz]
-	 * @return [type]             [description]
+	 * Safely archive a file or directory using shell-less proc_open into private per-user runtime storage
+	 * and return a tokenized authenticated backend download URL (SEC-01, SEC-04).
 	 */
-
-	public function compressFileOrDirectory($inputPath, $outputFileName) {
-		$status = false;
-
-		$public_directory = realpath(realpath(dirname(__DIR__)) . "/../public/downloads");
-		$ouputPath = $public_directory . "/" . $outputFileName;
-
-		if (file_exists($inputPath)) {
-			$status = true;
-
-			if(is_file($inputPath)){
-				$inputCMDPath = basename($inputPath);
-			}else{
-				$inputCMDPath = $inputPath;
-			}
-
-			// tar -zcvf /tmp/out.tar.gz /var/log/nginx & openssl aes-256-cbc -k pandora2021 -a -salt -in /tmp/out.tar.gz -out /tmp/out.tar.gz.enc
-			$gz_cmd = "cd ".dirname($inputPath)." && ".$this->targz . " -zcvf " . $ouputPath . " " . $inputCMDPath;
-			$command_output = trim(shell_exec($gz_cmd));
-		
-
-			$this->logger->addInfo("==> INFO: PANDORA\System\FileSystem compressFileOrDirectory: " . $gz_cmd);
-		} else {
-			$this->logger->addInfo("==> INFO: PANDORA\System\FileSystem compressFileOrDirectory file doesn't exsist: " . $inputPath);
+	public function compressFileOrDirectory($inputPath, $outputFileName, int $ownerUid = 0) {
+		if ($ownerUid <= 0 || !is_string($inputPath) || $inputPath === '' || is_link($inputPath) || !file_exists($inputPath)) {
+			return false;
 		}
-
-		if (file_exists($ouputPath) && $status === true) {
-			$status = $this->Config->get('default.backend.server.url') . "/downloads/" . $outputFileName;
-		}else{
-			$status = false;
+		$realInput = realpath($inputPath);
+		if ($realInput === false) {
+			return false;
 		}
+		$safeName = self::sanitizeDownloadFilename((string) $outputFileName, 'archive.tar.gz');
+		$stageDir = Helpers::resolveRuntimePath($this->Config, 'downloads/u_' . $ownerUid);
+		$outputPath = $stageDir . DIRECTORY_SEPARATOR . bin2hex(random_bytes(16)) . '.tar.gz';
 
-		return ($status);
+		$cmd = [
+			(string) $this->targz,
+			'-zcf',
+			$outputPath,
+			'-C',
+			dirname($realInput),
+			'--',
+			basename($realInput),
+		];
+		$descriptors = [
+			0 => ['pipe', 'r'],
+			1 => ['pipe', 'w'],
+			2 => ['pipe', 'w'],
+		];
+		$proc = @proc_open($cmd, $descriptors, $pipes, null, null, ['bypass_shell' => true]);
+		if (!is_resource($proc)) {
+			return false;
+		}
+		fclose($pipes[0]);
+		stream_get_contents($pipes[1]);
+		$stderr = stream_get_contents($pipes[2]);
+		fclose($pipes[1]);
+		fclose($pipes[2]);
+		$exitCode = proc_close($proc);
+
+		if ($exitCode !== 0 || !is_file($outputPath) || is_link($outputPath)) {
+			@unlink($outputPath);
+			$this->logger->addWarning('==> WARN: FileSystem::compressFileOrDirectory failed: ' . substr((string) $stderr, 0, 200));
+			return false;
+		}
+		@chmod($outputPath, 0640);
+		return $this->issueDownloadToken($ownerUid, $outputPath, $safeName);
 	}
 
 }

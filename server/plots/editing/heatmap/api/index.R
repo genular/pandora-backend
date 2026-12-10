@@ -6,12 +6,16 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
         args <- as.list(match.call())
         response_data <- list(
             clustering_plot = NULL, clustering_plot_png = NULL, 
-            saveObjectHash = NULL)
+            saveObjectHash = NULL,
+            interactiveData = NULL)
 
 
         selectedFileID <- 0
         if("selectedFileID" %in% names(args)){
             selectedFileID <- as.numeric(args$selectedFileID)
+        }
+        if (!pandora_assert_owns_files(req, res, selectedFileID)) {
+            return(list(success = FALSE, message = "Forbidden"))
         }
 
         settings <- NULL
@@ -109,20 +113,25 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
             if ("updated" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$updated) else ""
         ), collapse = "|")
 
+        cache_dir <- resolve_plots_cache_dir()
         plot_unique_hash <- list(
-            clustering_plot = digest::digest(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_clustering_plot_v2"), algo = "md5", serialize = FALSE),
-            saveObjectHash = digest::digest(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_clustering_render_plot_v2"), algo = "md5", serialize = FALSE)
+            clustering_plot = pandora_make_scoped_hash(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_clustering_plot_v3"), uid = req$uid, hex_len = 40L),
+            saveObjectHash = pandora_make_scoped_hash(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_clustering_render_plot_v3"), uid = req$uid, hex_len = 40L),
+            interactiveData = pandora_make_scoped_hash(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_clustering_interactive_v3"), uid = req$uid, hex_len = 40L)
         )
 
         if (isTRUE(force_refresh)) {
-            tmp_dir_clean <- resolve_plots_cache_dir()
             for (h_val in unlist(plot_unique_hash)) {
-                old_files <- list.files(tmp_dir_clean, full.names = TRUE, pattern = paste0("^", h_val))
+                old_files <- list.files(cache_dir, full.names = TRUE, pattern = paste0("^", h_val))
                 if (length(old_files) > 0L) invisible(unlink(old_files))
             }
         } else {
-            resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 3)
+            resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 4L)
             if (is.list(resp_check)) {
+                cached_soh <- resp_check$message$saveObjectHash
+                if (is.character(cached_soh) && length(cached_soh) == 1L && !is.na(cached_soh) && nzchar(cached_soh)) {
+                    try(pandora_register_temp_artifact(req$uid, file.path(cache_dir, paste0(cached_soh, ".Rdata")), "application/octet-stream", cached_soh), silent = TRUE)
+                }
                 print("==> Serving request response from cache")
                 return(resp_check)
             }
@@ -142,6 +151,8 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
         fileHeader$original = as.character(fileHeader$original)
 
         dataset <- loadDataFromFileSystem(selectedFilePath)
+        raw_dataset_for_labels <- dataset
+        surviving_row_indices <- seq_len(nrow(dataset))
 
         if(is_null(settings$selectedColumns)) {
             print("Selected Columns are not set, taking initial ones")
@@ -156,8 +167,10 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
         settings$selectedRows <- setdiff(settings$selectedRows, settings$selectedColumns)
 
         dataset <- dataset[, names(dataset) %in% c(settings$selectedRows, settings$selectedColumns), drop = FALSE]
+        rownames(dataset) <- paste0("__row_", surviving_row_indices)
 
         num_test <- dataset %>% select(where(is.numeric))
+        orig_numeric_ann_cols <- intersect(as.character(settings$selectedColumns), names(num_test))
         for (groupVariable in settings$selectedColumns) {
             if(groupVariable %in% names(num_test)){
                 dataset[[groupVariable]] <- ifelse(
@@ -182,14 +195,25 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
             )
 
             dataset_filtered <- preProcessMapping$datasetData
+            rn_after_pp <- rownames(dataset_filtered)
+            if (!is.null(rn_after_pp) && length(rn_after_pp) == nrow(dataset_filtered) && all(grepl("^__row_[0-9]+$", rn_after_pp))) {
+                surviving_row_indices <- as.integer(sub("^__row_", "", rn_after_pp))
+            } else if (nrow(dataset_filtered) != length(surviving_row_indices)) {
+                surviving_row_indices <- NULL
+            }
 
             print(paste("==> Selected Columns 4.1: ", length(settings$selectedColumns), " Dataset columns: ", ncol(dataset_filtered), " Dataset rows: ", nrow(dataset_filtered)))
         }
 
         if(isTRUE(settings$removeNA)){
-            dataset_filtered <- na.omit(dataset_filtered)
+            keep_cc_mask <- stats::complete.cases(dataset_filtered)
+            dataset_filtered <- dataset_filtered[keep_cc_mask, , drop = FALSE]
+            if (!is.null(surviving_row_indices) && length(surviving_row_indices) == length(keep_cc_mask)) {
+                surviving_row_indices <- surviving_row_indices[keep_cc_mask]
+            }
         }
 
+        is_grouped_applied <- FALSE
         if (isTRUE(settings$datasetAnalysisGrouped)) {
             group_column <- settings$datasetAnalysisGroupedColumn
             if (is.null(group_column) || !(group_column %in% colnames(dataset_filtered))) {
@@ -203,6 +227,8 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
                 dataset_filtered <- as.data.frame(dataset_filtered)
                 settings$selectedColumns <- group_column
                 settings$scale <- "row"
+                surviving_row_indices <- NULL
+                is_grouped_applied <- TRUE
             }
         }
 
@@ -279,8 +305,250 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
             print(clustering_out)
         }
 
+        # Build compact interactive clustered heatmap payload aligned with pheatmap ordering and scaling
+        response_data$interactiveData <- tryCatch({
+            df_plot <- as.data.frame(dataset_filtered, stringsAsFactors = FALSE)
+            if (nrow(df_plot) == 0L || ncol(df_plot) == 0L) {
+                NULL
+            } else {
+                fh_remapped <- as.character(fileHeader$remapped)
+                fh_original <- trimws(as.character(fileHeader$original))
+                decode_col_names <- function(rm_vec) {
+                    rm_chr <- as.character(rm_vec)
+                    mi <- match(rm_chr, fh_remapped)
+                    out <- rm_chr
+                    ok <- !is.na(mi) & !is.na(fh_original[mi]) & nzchar(fh_original[mi])
+                    out[ok] <- fh_original[mi[ok]]
+                    out
+                }
+
+                build_sample_labels <- function(raw_df, header_df, row_idx) {
+                    row_idx <- as.integer(row_idx)
+                    if (is.null(raw_df) || !is.data.frame(raw_df) || nrow(raw_df) == 0L || length(row_idx) == 0L) {
+                        return(character(0))
+                    }
+                    n_tot <- nrow(raw_df)
+                    col_names <- names(raw_df)
+                    orig_names <- col_names
+                    if (!is.null(header_df) && is.data.frame(header_df) && all(c("remapped", "original") %in% names(header_df))) {
+                        mi <- match(col_names, as.character(header_df$remapped))
+                        ok_m <- !is.na(mi) & nzchar(trimws(as.character(header_df$original[mi])))
+                        orig_names[ok_m] <- as.character(header_df$original[mi[ok_m]])
+                    }
+                    id_regex <- "^(id|sample[_ .-]?id|patient[_ .-]?id|subject[_ .-]?id|name|label|barcode|case)"
+                    regex_hits <- which(grepl(id_regex, trimws(orig_names), ignore.case = TRUE))
+                    is_char_like <- vapply(raw_df, function(col) !is.numeric(col) && !is.logical(col), logical(1))
+
+                    chosen_col <- NULL
+                    for (ci in regex_hits[is_char_like[regex_hits]]) {
+                        v <- trimws(as.character(raw_df[[ci]]))
+                        if (!any(is.na(v) | !nzchar(v)) && length(unique(v)) == n_tot) {
+                            chosen_col <- col_names[ci]
+                            break
+                        }
+                    }
+                    if (is.null(chosen_col)) {
+                        for (ci in regex_hits[is_char_like[regex_hits]]) {
+                            v <- trimws(as.character(raw_df[[ci]]))
+                            v_ok <- v[!is.na(v) & nzchar(v)]
+                            if (length(v_ok) > 0L && length(unique(v_ok)) >= max(1L, ceiling(0.5 * n_tot))) {
+                                chosen_col <- col_names[ci]
+                                break
+                            }
+                        }
+                    }
+                    if (is.null(chosen_col)) {
+                        for (ci in which(is_char_like)) {
+                            v <- trimws(as.character(raw_df[[ci]]))
+                            if (!any(is.na(v) | !nzchar(v)) && length(unique(v)) == n_tot) {
+                                max_nc <- suppressWarnings(max(nchar(v, type = "chars", allowNA = TRUE), na.rm = TRUE))
+                                if (is.finite(max_nc) && max_nc <= 64L) {
+                                    chosen_col <- col_names[ci]
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if (is.null(chosen_col)) {
+                        for (ci in regex_hits[!is_char_like[regex_hits]]) {
+                            col_v <- raw_df[[ci]]
+                            if (is.numeric(col_v) && !any(is.na(col_v)) && all(is.finite(col_v) & col_v == floor(col_v)) && length(unique(col_v)) == n_tot) {
+                                chosen_col <- col_names[ci]
+                                break
+                            }
+                        }
+                    }
+                    if (!is.null(chosen_col)) {
+                        lbl <- trimws(as.character(raw_df[row_idx, chosen_col, drop = TRUE]))
+                        miss <- is.na(lbl) | !nzchar(lbl)
+                        if (any(miss)) lbl[miss] <- paste0("Row ", row_idx[miss])
+                        return(lbl)
+                    }
+                    paste0("Row ", row_idx)
+                }
+
+                present_ann_cols <- intersect(as.character(settings$selectedColumns), names(df_plot))
+                feat_df <- df_plot[, !(names(df_plot) %in% present_ann_cols), drop = FALSE]
+                num_mask <- vapply(feat_df, is.numeric, logical(1))
+                feat_df <- feat_df[, num_mask, drop = FALSE]
+                if (ncol(feat_df) == 0L) {
+                    NULL
+                } else {
+                    feat_labels <- decode_col_names(names(feat_df))
+                    t_mat <- t(as.matrix(feat_df))
+                    storage.mode(t_mat) <- "double"
+
+                    scale_rows_pheatmap <- function(x) {
+                        m <- apply(x, 1L, mean, na.rm = TRUE)
+                        s <- apply(x, 1L, stats::sd, na.rm = TRUE)
+                        s[!is.finite(s) | s == 0] <- NA_real_
+                        (x - m) / s
+                    }
+                    scale_mode <- if (!is.null(settings$scale) && length(settings$scale) >= 1L && nzchar(as.character(settings$scale)[1L])) {
+                        as.character(settings$scale)[1L]
+                    } else {
+                        "none"
+                    }
+                    if (identical(scale_mode, "row")) {
+                        t_mat <- scale_rows_pheatmap(t_mat)
+                    } else if (identical(scale_mode, "column")) {
+                        t_mat <- t(scale_rows_pheatmap(t(t_mat)))
+                    }
+
+                    row_ord <- if (isTRUE(clustering_out_status) && is.list(clustering_out) &&
+                        !is.null(clustering_out$tree_row) && inherits(clustering_out$tree_row, "hclust") &&
+                        length(clustering_out$tree_row$order) == nrow(t_mat)) {
+                        clustering_out$tree_row$order
+                    } else {
+                        seq_len(nrow(t_mat))
+                    }
+                    col_ord <- if (isTRUE(clustering_out_status) && is.list(clustering_out) &&
+                        !is.null(clustering_out$tree_col) && inherits(clustering_out$tree_col, "hclust") &&
+                        length(clustering_out$tree_col$order) == ncol(t_mat)) {
+                        clustering_out$tree_col$order
+                    } else {
+                        seq_len(ncol(t_mat))
+                    }
+
+                    t_mat <- t_mat[row_ord, col_ord, drop = FALSE]
+                    feat_labels <- as.character(feat_labels[row_ord])
+
+                    if (is_grouped_applied && length(present_ann_cols) >= 1L) {
+                        sample_labels <- as.character(df_plot[[present_ann_cols[1L]]])[col_ord]
+                        ordered_row_indices <- NULL
+                    } else if (!is.null(surviving_row_indices) && length(surviving_row_indices) == nrow(df_plot)) {
+                        ordered_row_indices <- as.integer(surviving_row_indices[col_ord])
+                        sample_labels <- build_sample_labels(raw_dataset_for_labels, fileHeader, ordered_row_indices)
+                    } else {
+                        ordered_row_indices <- NULL
+                        sample_labels <- paste0("Sample ", col_ord)
+                    }
+
+                    n_features <- as.integer(nrow(t_mat))
+                    n_samples <- as.integer(ncol(t_mat))
+
+                    if (n_features <= 120L && n_samples <= 400L) {
+                        fin_pos <- which(is.finite(t_mat), arr.ind = TRUE)
+                        values_list <- if (nrow(fin_pos) > 0L) {
+                            rm_ord <- order(fin_pos[, 1L], fin_pos[, 2L])
+                            fin_pos <- fin_pos[rm_ord, , drop = FALSE]
+                            ri_v <- fin_pos[, 1L]
+                            ci_v <- fin_pos[, 2L]
+                            vv <- round(as.numeric(t_mat[fin_pos]), 4)
+                            lapply(seq_along(vv), function(k) {
+                                c(ci_v[k] - 1L, ri_v[k] - 1L, vv[k])
+                            })
+                        } else {
+                            list()
+                        }
+
+                        fin_vals <- as.numeric(t_mat[is.finite(t_mat)])
+                        if (length(fin_vals) == 0L) {
+                            value_range <- c(-1, 1)
+                        } else {
+                            q_rng <- as.numeric(stats::quantile(fin_vals, probs = c(0.02, 0.98), names = FALSE, type = 7))
+                            if (scale_mode %in% c("row", "column")) {
+                                m_abs <- max(abs(q_rng))
+                                if (!is.finite(m_abs) || m_abs == 0) m_abs <- max(abs(fin_vals))
+                                if (!is.finite(m_abs) || m_abs == 0) m_abs <- 1
+                                m_rnd <- round(m_abs, 3)
+                                if (m_rnd == 0) m_rnd <- signif(m_abs, 3)
+                                value_range <- c(-m_rnd, m_rnd)
+                            } else {
+                                lo <- round(q_rng[1L], 3)
+                                hi <- round(q_rng[2L], 3)
+                                if (lo == hi) {
+                                    lo <- round(min(fin_vals), 3)
+                                    hi <- round(max(fin_vals), 3)
+                                }
+                                if (lo == hi) {
+                                    pad <- if (lo == 0) 1 else abs(lo) * 0.1
+                                    lo <- round(lo - pad, 3)
+                                    hi <- round(hi + pad, 3)
+                                }
+                                value_range <- c(lo, hi)
+                            }
+                        }
+
+                        annotations_list <- lapply(present_ann_cols, function(ac) {
+                            ann_name <- decode_col_names(ac)[1L]
+                            if (!is_grouped_applied && !is.null(ordered_row_indices) && (ac %in% orig_numeric_ann_cols)) {
+                                rv <- suppressWarnings(as.numeric(raw_dataset_for_labels[ordered_row_indices, ac, drop = TRUE]))
+                                rv_fin <- rv[is.finite(rv)]
+                                if (length(rv_fin) > 0L && (any(rv_fin != floor(rv_fin)) || length(unique(rv_fin)) > 12L)) {
+                                    rv_out <- ifelse(is.finite(rv), round(rv, 4), NA_real_)
+                                    return(list(name = ann_name, type = "numeric", values = I(rv_out)))
+                                }
+                            }
+                            list(
+                                name = ann_name,
+                                type = "categorical",
+                                values = I(as.character(df_plot[[ac]])[col_ord])
+                            )
+                        })
+
+                        list(
+                            featureLabels = I(feat_labels),
+                            sampleLabels = I(as.character(sample_labels)),
+                            scale = scale_mode,
+                            grouped = is_grouped_applied,
+                            nFeatures = n_features,
+                            nSamples = n_samples,
+                            interactiveTruncated = FALSE,
+                            interactiveLimitReason = NULL,
+                            values = values_list,
+                            valueRange = I(as.numeric(value_range)),
+                            annotations = annotations_list,
+                            rowIndices = if (is.null(ordered_row_indices)) NULL else I(ordered_row_indices)
+                        )
+                    } else {
+                        list(
+                            featureLabels = if (n_features <= 2000L) I(feat_labels) else I(character(0)),
+                            sampleLabels = if (n_samples <= 2000L) I(as.character(sample_labels)) else I(character(0)),
+                            scale = scale_mode,
+                            grouped = is_grouped_applied,
+                            nFeatures = n_features,
+                            nSamples = n_samples,
+                            interactiveTruncated = TRUE,
+                            interactiveLimitReason = "Interactive clustered heatmap is capped at 120 features x 400 samples. Narrow row count, enable grouped aggregation, or switch to Publication view.",
+                            values = list(),
+                            valueRange = NULL,
+                            annotations = list(),
+                            rowIndices = NULL
+                        )
+                    }
+                }
+            }
+        }, error = function(e) {
+            warning(paste0("==> WARNING: Failed to build heatmap interactiveData: ", conditionMessage(e)))
+            NULL
+        })
+
         ## save data for latter use (use if/else, never ifelse(), so full objects aren't truncated to length 1!)
-        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = resolve_plots_cache_dir(), fileext = ".Rdata")
+        if (!is.null(response_data$interactiveData)) {
+            try(atomicSaveRDS(response_data$interactiveData, file.path(cache_dir, paste0(plot_unique_hash[["interactiveData"]], ".rds"))), silent = TRUE)
+        }
+        tmp_path <- tempfile(pattern = plot_unique_hash[["saveObjectHash"]], tmpdir = cache_dir, fileext = ".Rdata")
         processingData <- list(
             input_args = if (exists("input_args")) input_args else FALSE,
             clustering_out = if (exists("clustering_out")) clustering_out else FALSE,
@@ -290,6 +558,7 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
         )
         saveCachedList(tmp_path, processingData)
         response_data$saveObjectHash = substr(basename(tmp_path), 1, nchar(basename(tmp_path))-6)
+        try(pandora_register_temp_artifact(req$uid, tmp_path, "application/octet-stream", response_data$saveObjectHash), silent = TRUE)
 
         return (list(success = TRUE, message = response_data))
     }

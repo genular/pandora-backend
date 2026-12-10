@@ -447,26 +447,26 @@ class UserActivityLogger {
                     }
                     @fclose($fh);
                 }
-                @chmod($path, 0666);
+                @chmod($path, 0660);
             }
         }
-        @chmod($userDir, 0777);
-        @chmod($this->usersLogsDir, 0777);
+        @chmod($userDir, 02770);
+        @chmod($this->usersLogsDir, 02770);
     }
 
     protected function ensureUserLogDir(int $uid): ?string {
         if (!is_dir($this->usersLogsDir)) {
-            @mkdir($this->usersLogsDir, 0777, true);
+            @mkdir($this->usersLogsDir, 02770, true);
+            @chmod($this->usersLogsDir, 02770);
         }
-        @chmod($this->usersLogsDir, 0777);
 
         $userDir = $this->usersLogsDir . '/uid_' . $uid;
         if (!is_dir($userDir)) {
-            if (!@mkdir($userDir, 0777, true) && !is_dir($userDir)) {
+            if (!@mkdir($userDir, 02770, true) && !is_dir($userDir)) {
                 return null;
             }
+            @chmod($userDir, 02770);
         }
-        @chmod($userDir, 0777);
         return $userDir;
     }
 
@@ -484,7 +484,7 @@ class UserActivityLogger {
         @fclose($fh);
 
         if ($isNew) {
-            @chmod($filePath, 0666);
+            @chmod($filePath, 0660);
         }
 
         clearstatcache(true, $filePath);

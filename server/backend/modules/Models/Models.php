@@ -11,6 +11,7 @@ namespace PANDORA\Models;
 use \Medoo\Medoo;
 use \Monolog\Logger;
 use \PANDORA\Helpers\Helpers as Helpers;
+use \PANDORA\System\StudyDesignSchemaService;
 
 class Models {
 	protected $table_name = "models";
@@ -173,9 +174,10 @@ class Models {
 		if (!is_array($drid) || count($drid) === 0) {
 			return [];
 		}
+		StudyDesignSchemaService::ensureForMedoo($this->database);
 		$drids = join(',', array_map('intval', $drid));
 
-		$whereClause = join('AND ', $whereArray);
+		$whereClause = join(' AND ', $whereArray);
 		if ($whereClause !== "") {
 			$whereClause = "AND " . $whereClause;
 		}
@@ -190,6 +192,9 @@ class Models {
 				       models.ufid         AS ufid,
 				       models.status     AS status,
 				       models.error      AS error,
+				       models.started_at AS started_at,
+				       models.stage      AS stage,
+				       models.error_code AS error_code,
 				       models.processing_time    AS processing_time,
 				       models.training_time    AS training_time,
 				       models_packages.internal_id AS modelName,

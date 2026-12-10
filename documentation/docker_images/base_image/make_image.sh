@@ -55,10 +55,10 @@ if [ -d "./images/${IMAGE_NAME}" ]; then
 	## Create archive with Debian base system.
 	(
 		set -x
-		sudo tar --numeric-owner --create --auto-compress --file "./images/$IMAGE_NAME_$DATE_TAG.tar" --directory "./images/${IMAGE_NAME}" --transform='s,^./,,' .
+		sudo tar --numeric-owner --create --auto-compress --file "./images/${IMAGE_NAME}_${DATE_TAG}.tar" --directory "./images/${IMAGE_NAME}" --transform='s,^./,,' .
 	)
 	echo "Archive size:"
-	sudo du --human-readable ./images/$IMAGE_NAME_$DATE_TAG.tar
+	sudo du --human-readable "./images/${IMAGE_NAME}_${DATE_TAG}.tar"
 fi
 # Note: Uncomment the line below to import the image directly into Docker (requires Docker CLI installed)
 # sudo cat "./images/${IMAGE_NAME}_$DATE_TAG.tar" | sudo docker import - ${IMAGE_NAME}:$DATE_TAG

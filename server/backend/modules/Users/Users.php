@@ -10,7 +10,9 @@ namespace PANDORA\Users;
 
 use \Medoo\Medoo;
 use \Monolog\Logger;
+use \PANDORA\Helpers\AgyApiService as AgyApiService;
 use \PANDORA\Helpers\Helpers as Helpers;
+use \PANDORA\Helpers\LLM_AI as LLM_AI;
 use \PANDORA\System\AuthSecurityService as AuthSecurityService;
 use \PANDORA\System\FileSystem as FileSystem;
 use \PANDORA\Users\UsersApps as UsersApps;
@@ -57,7 +59,11 @@ class Users {
 
 	const PASSWORD_MIN_LENGTH = 8;
 	const PASSWORD_MAX_LENGTH = 128;
-	const DUMMY_PASSWORD_HASH = '$2y$10$OUUr1DGJdRU3T4BDm15UUuCusJRNWUVvmLvtRqfPSpHw8zIa.XEd.';
+	const DUMMY_PASSWORD_HASH = '$argon2id$v=19$m=65536,t=3,p=1$MkxEYnpOYkdjOXM2Q1Z2NA$Zw2dDPNnj4S9TvHKGOfoy7lFgpUijocchbgUOSap3Ic';
+
+	public static function llmKeyAadForUser(int $uid): string {
+		return 'users_details:llm_api_key:uid=' . $uid;
+	}
 
 	protected $lastIssuedRecoveryKey = null;
 	public $lastLoginUsername = null;
@@ -135,9 +141,9 @@ class Users {
 	 */
 	public static function hashPassword(string $plain): string {
 		$charLen = function_exists('mb_strlen') ? mb_strlen($plain, 'UTF-8') : strlen($plain);
-		if ($charLen < self::PASSWORD_MIN_LENGTH || strlen($plain) > self::PASSWORD_MAX_LENGTH) {
+		if (trim($plain) === '' || $charLen < self::PASSWORD_MIN_LENGTH || strlen($plain) > self::PASSWORD_MAX_LENGTH) {
 			throw new \InvalidArgumentException(
-				'Password must be between ' . self::PASSWORD_MIN_LENGTH . ' and ' . self::PASSWORD_MAX_LENGTH . ' characters.'
+				'Password must be between ' . self::PASSWORD_MIN_LENGTH . ' and ' . self::PASSWORD_MAX_LENGTH . ' non-whitespace characters.'
 			);
 		}
 		return self::hashPasswordForUpgrade($plain);
@@ -173,49 +179,131 @@ class Users {
 		if ($legacySalt !== null && $legacySalt !== '' && preg_match('/^[a-f0-9]{64}$/i', $storedHash)) {
 			$computed = hash('sha256', $legacySalt . $plain);
 			$valid = hash_equals(strtolower($storedHash), $computed);
+			if (!$valid) {
+				password_verify($plain, self::getDummyPasswordHash());
+			}
 			return ['valid' => $valid, 'needs_rehash' => $valid];
 		}
 
 		return ['valid' => false, 'needs_rehash' => false];
 	}
 
+	/**
+	 * Verify the supplied plaintext password against the user's current stored password hash.
+	 */
+	public function verifyUserPassword(int $userId, string $plainPassword): bool {
+		if ($userId <= 0 || $plainPassword === '' || strlen($plainPassword) > self::PASSWORD_MAX_LENGTH) {
+			return false;
+		}
+		$row = $this->database->get('users', ['password', 'salt'], ['id' => $userId]);
+		if (!is_array($row)) {
+			password_verify($plainPassword, self::getDummyPasswordHash());
+			return false;
+		}
+		$res = self::verifyPassword(
+			$plainPassword,
+			isset($row['password']) ? (string) $row['password'] : '',
+			isset($row['salt']) ? (string) $row['salt'] : null
+		);
+		return !empty($res['valid']);
+	}
+
 	public function rotatePersonalRecoveryKey($user_id) {
+		AuthSecurityService::ensureSchema($this->database->pdo);
 		$newKey = \PANDORA\System\AdminService::generatePersonalRecoveryKey();
 		$this->database->update("users_details", [
-			"registration_key" => $newKey,
+			"registration_key" => Helpers::hashOpaqueToken($newKey),
 			"updated" => Medoo::raw("NOW()"),
 		], ["uid" => (int) $user_id]);
 		return $newKey;
 	}
 
 	public function updateUserProfile($user_id, $data) {
-	    // Define which fields we want to allow updates for
-	    $allowedFields = ['first_name', 'last_name', 'phone', 'llm_api_key', 'llm_api_endpoint', 'registration_key'];
-
-	    // Filter out any fields that are not allowed
+	    $uid = (int) $user_id;
+	    LLM_AI::ensureSchema($this->database);
+	    // registration_key cannot be set directly — callers must use rotatePersonalRecoveryKey() (SEC-10, SEC-18)
+	    $allowedFields = ['first_name', 'last_name', 'phone', 'email', 'llm_api_key', 'llm_api_endpoint', 'llm_provider', 'llm_model'];
 	    $updateData = array_intersect_key($data, array_flip($allowedFields));
 
-	    // Never allow setting a shared/weak bypass key as personal recovery key
-	    if (isset($updateData['registration_key'])) {
-	        $candKey = trim((string) $updateData['registration_key']);
-	        if ($candKey === '' || strtolower($candKey) === base64_decode('YXRvbWljbGFi') || strlen($candKey) < 16) {
-	            unset($updateData['registration_key']);
+	    if (array_key_exists('llm_provider', $updateData)) {
+	        if (!is_scalar($updateData['llm_provider'])) {
+	            throw new \InvalidArgumentException('Invalid AI provider.');
+	        }
+	        $cleanProvider = strtolower(trim((string) $updateData['llm_provider']));
+	        if (!in_array($cleanProvider, ['api', 'agy_api'], true)) {
+	            throw new \InvalidArgumentException('Invalid AI provider. Must be "api" or "agy_api".');
+	        }
+	        if ($cleanProvider === 'agy_api') {
+	            $acctRow = $this->database->get('users_details', ['account_type [Int]'], ['uid' => $uid]);
+	            $accountType = is_array($acctRow) ? (int) ($acctRow['account_type'] ?? 0) : 0;
+	            $agyStatus = AgyApiService::getStatus(false, ['account_type' => $accountType]);
+	            if (empty($agyStatus['available'])) {
+	                throw new \InvalidArgumentException('Local agy-api provider is not available on this server.');
+	            }
+	            if (empty($agyStatus['allowed_for_user'])) {
+	                throw new \InvalidArgumentException('Local agy-api provider is not allowed for your account by server policy.');
+	            }
+	        }
+	        $updateData['llm_provider'] = $cleanProvider;
+	    }
+
+	    if (array_key_exists('llm_model', $updateData)) {
+	        if ($updateData['llm_model'] === null) {
+	            $updateData['llm_model'] = null;
+	        } elseif (!is_scalar($updateData['llm_model'])) {
+	            throw new \InvalidArgumentException('Invalid AI model name.');
+	        } else {
+	            $cleanModel = trim((string) $updateData['llm_model']);
+	            if ($cleanModel === '') {
+	                $updateData['llm_model'] = null;
+	            } elseif (!LLM_AI::isValidModelName($cleanModel)) {
+	                throw new \InvalidArgumentException('Invalid AI model name. Use up to 128 letters, numbers, or . _ : / - characters.');
+	            } else {
+	                $updateData['llm_model'] = $cleanModel;
+	            }
 	        }
 	    }
 
-	    if (isset($updateData['llm_api_key'])) {
-	        $apiKey = (string) $updateData['llm_api_key'];
-	        if ($apiKey !== '' && strpos($apiKey, 'enc:v1:') !== 0 && Helpers::hasAppKey()) {
-	            $updateData['llm_api_key'] = Helpers::encryptAtRest($apiKey);
+	    if (array_key_exists('email', $updateData)) {
+	        $cleanEmail = trim((string) $updateData['email']);
+	        if ($cleanEmail === '' || !filter_var($cleanEmail, FILTER_VALIDATE_EMAIL)) {
+	            throw new \InvalidArgumentException('Invalid email address.');
+	        }
+	        $updateData['email'] = $cleanEmail;
+	    }
+
+	    if (array_key_exists('llm_api_endpoint', $updateData)) {
+	        $endpoint = trim((string) $updateData['llm_api_endpoint']);
+	        if ($endpoint === '') {
+	            $updateData['llm_api_endpoint'] = null;
+	        } elseif (!Helpers::validateExternalHttpsUrl($endpoint)) {
+	            throw new \InvalidArgumentException('LLM API endpoint must be a valid public HTTPS URL.');
+	        } else {
+	            $updateData['llm_api_endpoint'] = $endpoint;
+	        }
+	    }
+
+	    if (!empty($data['clear_llm_key'])) {
+	        $updateData['llm_api_key'] = null;
+	    } elseif (array_key_exists('llm_api_key', $updateData)) {
+	        $apiKey = trim((string) $updateData['llm_api_key']);
+	        if ($apiKey === '') {
+	            // Blank input preserves existing stored key unless clear_llm_key is explicitly set
+	            unset($updateData['llm_api_key']);
+	        } elseif (Helpers::isEncryptedEnvelope($apiKey)) {
+	            throw new \InvalidArgumentException('Invalid LLM API key format.');
+	        } else {
+	            // Fail closed when PANDORA_APP_KEY is missing — never fall back to plaintext (SEC-18)
+	            $updateData['llm_api_key'] = Helpers::encryptAtRest($apiKey, null, self::llmKeyAadForUser($uid));
 	        }
 	    }
 
 	    if (empty($updateData)) {
 	        return false;
 	    }
+	    $updateData['updated'] = Medoo::raw('NOW()');
 
-	    // Perform the update on the users_details table
-	    return $this->database->update("users_details", $updateData, ["uid" => $user_id]);
+	    return $this->database->update("users_details", $updateData, ["uid" => $uid]);
 	}
 
 	/**
@@ -235,11 +323,11 @@ class Users {
 	        return false;
 	    }
 	    $passCharLen = function_exists('mb_strlen') ? mb_strlen($newPassword, 'UTF-8') : strlen($newPassword);
-	    if ($passCharLen < self::PASSWORD_MIN_LENGTH || strlen($newPassword) > self::PASSWORD_MAX_LENGTH) {
+	    if (trim($newPassword) === '' || $passCharLen < self::PASSWORD_MIN_LENGTH || strlen($newPassword) > self::PASSWORD_MAX_LENGTH) {
 	        return false;
 	    }
 
-	    // Strictly block shared bypass codes ("atomiclab"), short keys, org invite codes, and admin invite codes
+	    // Strictly block shared bypass codes, short keys, org invite codes, and admin invite codes
 	    if (
 	        $cleanKey === '' ||
 	        strlen($cleanKey) < 16 ||
@@ -253,15 +341,21 @@ class Users {
 	        if ((int) $orgMatch > 0) {
 	            return false;
 	        }
+	    } catch (\Throwable $e) {
+	        error_log('Users::resetPassword org check warning: ' . $e->getMessage());
+	    }
+
+	    try {
 	        $stmtInv = $this->database->pdo->prepare("SELECT COUNT(*) FROM admin_invite_codes WHERE LOWER(code) = LOWER(:c)");
 	        if ($stmtInv && $stmtInv->execute([':c' => $cleanKey]) && (int) $stmtInv->fetchColumn() > 0) {
 	            return false;
 	        }
 	    } catch (\Throwable $e) {
-	        // Ignore if admin_invite_codes does not exist yet
+	        error_log('Users::resetPassword invite check warning: ' . $e->getMessage());
 	    }
 
-	    // 1) Find the user_details row by normalized email and verify registration_key in constant time
+	    // 1) Find the user_details row by normalized email and verify hashed registration_key in constant time
+	    $candidateHash = Helpers::hashOpaqueToken($cleanKey);
 	    $stmtDet = $this->database->pdo->prepare(
 	        "SELECT uid, registration_key FROM users_details WHERE LOWER(email) = LOWER(:email)"
 	    );
@@ -273,7 +367,7 @@ class Users {
 	    if (is_array($detRows)) {
 	        foreach ($detRows as $detRow) {
 	            $storedKey = isset($detRow['registration_key']) ? trim((string) $detRow['registration_key']) : '';
-	            if ($storedKey !== '' && hash_equals($storedKey, $cleanKey)) {
+	            if ($storedKey !== '' && strpos($storedKey, 'sha256:') === 0 && hash_equals($storedKey, $candidateHash)) {
 	                $uid = (int) $detRow['uid'];
 	                break;
 	            }
@@ -295,7 +389,7 @@ class Users {
 	    $salt = $existingSalt !== '' ? $existingSalt : bin2hex(random_bytes(8));
 	    $hashedPassword = self::hashPassword($newPassword);
 
-	    // 3) Update the users table and revoke all active sessions immediately
+	    // 3) Update password, revoke all active sessions AND personal API keys, and rotate recovery key (SEC-14)
 	    $stmt = $this->database->update('users', [
 	        'password' => $hashedPassword,
 	        'salt' => $salt,
@@ -309,6 +403,13 @@ class Users {
 	    }
 
 	    $this->logout($uid, '', false);
+	    try {
+	        $delKeys = $this->database->pdo->prepare('DELETE FROM users_api_keys WHERE uid = :uid');
+	        $delKeys->execute([':uid' => $uid]);
+	    } catch (\Throwable $e) {
+	        error_log('Users::resetPassword api key revocation warning for uid=' . $uid . ': ' . $e->getMessage());
+	    }
+	    $this->lastIssuedRecoveryKey = $this->rotatePersonalRecoveryKey($uid);
 
 	    return true;
 	}
@@ -411,7 +512,7 @@ class Users {
 		];
 
 		if ($specific === true) {
-			$conditions["session"] = $session_id;
+			$conditions["session"] = Helpers::hashOpaqueToken((string) $session_id);
 		}
 
 		$data = $this->database->delete("users_sessions", [
@@ -434,11 +535,13 @@ class Users {
 	 * @param  [type] $account_type [description]
 	 * @return [int]                   User ID
 	 */
-	public function register($username, $password, $email_adress, $firstName, $lastName, $phoneNumber, $registration_key, $validation_hash, $account_type, $forcePersonalRecoveryKey = false) {
+	public function register($username, $password, $email_adress, $firstName, $lastName, $phoneNumber, $registration_key, $validation_hash, $account_type, $forcePersonalRecoveryKey = false, ?string $preHashedPassword = null) {
 		$this->lastIssuedRecoveryKey = null;
 		AuthSecurityService::ensureSchema($this->database->pdo);
 		$salt = bin2hex(random_bytes(8));
-		$hash_password = self::hashPassword((string) $password);
+		$hash_password = ($preHashedPassword !== null && $preHashedPassword !== '')
+			? $preHashedPassword
+			: self::hashPassword((string) $password);
 
 		$user_id = null;
 		$resolvedRole = intval($account_type);
@@ -446,11 +549,17 @@ class Users {
 			$resolvedRole = 2;
 		}
 
+		$rawValidationHash = trim((string) $validation_hash);
+		$storedValidationHash = ($resolvedRole === 1 || $rawValidationHash === '')
+			? null
+			: Helpers::hashOpaqueToken($rawValidationHash);
+
 		$this->database->insert("users", [
 			"username" => $username,
 			"password" => $hash_password,
 			"salt" => $salt,
-			"validation_hash" => $validation_hash,
+			"validation_hash" => $storedValidationHash,
+			"validation_hash_expires_at" => ($storedValidationHash !== null ? Medoo::raw("DATE_ADD(NOW(), INTERVAL 24 HOUR)") : null),
 			"email_status" => ($resolvedRole === 1 ? 1 : 0),
 			"created" => Medoo::raw("NOW()"),
 			"updated" => Medoo::raw("NOW()"),
@@ -494,12 +603,9 @@ class Users {
 				$this->logger->addInfo("User users_organization linked: " . $user_id);
 			}
 
-			// Issue a unique 32-char cryptographic recovery key whenever a shared bypass, invite code, or short key was used
-			$storedRecoveryKey = $cleanRegKey;
-			if ($forcePersonalRecoveryKey || $isSharedBypass || $organization_id || strlen($cleanRegKey) !== 32) {
-				$storedRecoveryKey = \PANDORA\System\AdminService::generatePersonalRecoveryKey();
-				$this->lastIssuedRecoveryKey = $storedRecoveryKey;
-			}
+			// Always generate a unique 32-char cryptographic personal recovery key and hash it at rest (SEC-18)
+			$plainRecoveryKey = \PANDORA\System\AdminService::generatePersonalRecoveryKey();
+			$this->lastIssuedRecoveryKey = $plainRecoveryKey;
 
 			$this->database->insert("users_details", [
 				"uid" => $user_id,
@@ -508,7 +614,7 @@ class Users {
 				"email" => $email_adress,
 				"phone" => $phoneNumber,
 				"account_type" => $resolvedRole,
-				"registration_key" => $storedRecoveryKey,
+				"registration_key" => Helpers::hashOpaqueToken($plainRecoveryKey),
 				"created" => Medoo::raw("NOW()"),
 				"updated" => Medoo::raw("NOW()"),
 			]);
@@ -539,7 +645,9 @@ class Users {
 		return ($user);
 	}
 
-	public function getUsersByUserId($user_id) {
+	public function getUsersByUserId($user_id, bool $includeSecrets = false) {
+		$uid = (int) $user_id;
+		LLM_AI::ensureSchema($this->database);
 		$columns = [
 			"users.id [Int]",
 			"users.username",
@@ -553,6 +661,8 @@ class Users {
 			"users_details.registration_key",
 			"users_details.llm_api_key",
 			"users_details.llm_api_endpoint",
+			"users_details.llm_provider",
+			"users_details.llm_model",
 			"users_details.account_type [Int]",
 			"users_organization.oid [Int]",
 		];
@@ -561,22 +671,42 @@ class Users {
 			"[>]users_organization" => ["users.id" => "uid"],
 		];
 		$conditions = [
-			'users.id' => $user_id,
+			'users.id' => $uid,
 		];
 		$details = $this->database->get($this->table_name, $join, $columns, $conditions);
 
-		if (
-			is_array($details) &&
-			isset($details['llm_api_key']) &&
-			is_string($details['llm_api_key']) &&
-			strpos($details['llm_api_key'], 'enc:v1:') === 0
-		) {
-			$decrypted = Helpers::decryptAtRest($details['llm_api_key']);
-			if ($decrypted === null) {
-				error_log('Users::getUsersByUserId: Unable to decrypt llm_api_key for uid=' . (int) $user_id . ' (missing or mismatched app_key).');
-				$details['llm_api_key'] = '';
+		if (is_array($details)) {
+			$details['llm_provider'] = LLM_AI::normalizeProvider(isset($details['llm_provider']) ? $details['llm_provider'] : 'api');
+			$rawModel = (isset($details['llm_model']) && is_string($details['llm_model'])) ? trim($details['llm_model']) : '';
+			$details['llm_model'] = ($rawModel !== '' && LLM_AI::isValidModelName($rawModel)) ? $rawModel : null;
+			$rawReg = isset($details['registration_key']) ? trim((string) $details['registration_key']) : '';
+			$details['has_recovery_key'] = ($rawReg !== '');
+			unset($details['registration_key']);
+
+			$storedLlm = isset($details['llm_api_key']) && is_string($details['llm_api_key']) ? trim($details['llm_api_key']) : '';
+			$decryptedLlm = '';
+			if ($storedLlm !== '') {
+				if (Helpers::isEncryptedEnvelope($storedLlm)) {
+					$plain = Helpers::decryptAtRest($storedLlm, null, self::llmKeyAadForUser($uid));
+					if ($plain === null) {
+						error_log('Users::getUsersByUserId: Unable to decrypt llm_api_key for uid=' . $uid);
+					} else {
+						$decryptedLlm = $plain;
+					}
+				} else {
+					$decryptedLlm = $storedLlm;
+				}
+			}
+
+			$details['has_llm_key'] = ($storedLlm !== '' && $decryptedLlm !== '');
+			$details['llm_api_key_hint'] = ($decryptedLlm !== '' && strlen($decryptedLlm) >= 8)
+				? ('••••' . substr($decryptedLlm, -4))
+				: ($details['has_llm_key'] ? '••••' : '');
+
+			if ($includeSecrets) {
+				$details['llm_api_key'] = $decryptedLlm;
 			} else {
-				$details['llm_api_key'] = $decrypted;
+				unset($details['llm_api_key']);
 			}
 		}
 
@@ -623,16 +753,49 @@ class Users {
 	 * @return [type]                  [description]
 	 */
 	public function checkUserByValidationHash($validation_hash) {
-		$columns = [
-			'id',
-		];
-		$conditions = [
-			'validation_hash' => $validation_hash,
-		];
+		$clean = trim((string) $validation_hash);
+		if ($clean === '' || strlen($clean) > 128) {
+			return false;
+		}
+		AuthSecurityService::ensureSchema($this->database->pdo);
+		$stmt = $this->database->pdo->prepare(
+			"SELECT id, validation_hash FROM users
+			 WHERE validation_hash = :h
+			   AND email_status = 0
+			   AND (validation_hash_expires_at IS NULL OR validation_hash_expires_at > NOW())
+			 LIMIT 1"
+		);
+		$expected = Helpers::hashOpaqueToken($clean);
+		$stmt->execute([':h' => $expected]);
+		$row = $stmt->fetch(\PDO::FETCH_ASSOC);
+		if (!is_array($row) || !hash_equals((string) $row['validation_hash'], $expected)) {
+			return false;
+		}
+		return ['id' => (int) $row['id']];
+	}
 
-		$id = $this->database->get('users', $columns, $conditions);
-
-		return $id;
+	/**
+	 * Atomically consume a single-use, unexpired email verification token for a pending (email_status = 0) user.
+	 * Suspended users (email_status = -1) cannot reactivate themselves (SEC-16).
+	 */
+	public function verifyEmailByHash(string $validation_hash): bool {
+		$clean = trim($validation_hash);
+		if ($clean === '' || strlen($clean) > 128) {
+			return false;
+		}
+		AuthSecurityService::ensureSchema($this->database->pdo);
+		$stmt = $this->database->pdo->prepare(
+			"UPDATE users
+			 SET email_status = 1,
+			     validation_hash = NULL,
+			     validation_hash_expires_at = NULL,
+			     updated = NOW()
+			 WHERE validation_hash = :h
+			   AND email_status = 0
+			   AND (validation_hash_expires_at IS NULL OR validation_hash_expires_at > NOW())"
+		);
+		$stmt->execute([':h' => Helpers::hashOpaqueToken($clean)]);
+		return $stmt->rowCount() === 1;
 	}
 
 	/**

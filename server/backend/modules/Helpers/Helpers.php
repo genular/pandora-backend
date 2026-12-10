@@ -362,7 +362,7 @@ class Helpers {
 	 * @param  [type] $filePath
 	 * @return [type]           [description]
 	 */
-	public function validateCSVFileHeader($filePath) {
+	public function validateCSVFileHeader($filePath, bool $allowSystemPrefix = false) {
 
 	    $this->logger->addDebug("==> INFO: PANDORA\Helpers\Helpers\validateCSVFileHeader: filePath: " . $filePath);
 
@@ -370,12 +370,13 @@ class Helpers {
 	    $this->logger->addDebug("==> Starting path and file details extraction.");
 	    $path_parts = pathinfo($filePath);
 
+	    $isSystemFile = $allowSystemPrefix && (substr($path_parts['filename'], 0, 10) === "genSysFile");
 	    $data = array(
 	        'info' => $path_parts,
 	        'dirname' => $path_parts['dirname'],
 	        'basename' => $path_parts['basename'],
 	        'filename' => $path_parts['filename'],
-	        'item_type' => (substr($path_parts['filename'], 0, 10) !== "genSysFile") ? 1 : 2,
+	        'item_type' => $isSystemFile ? 2 : 1,
 	        'extension' => isset($path_parts['extension']) ? '.' . strtolower($path_parts['extension']) : '',
 	        'mime_type' => mime_content_type($filePath),
 	        'filesize' => filesize($filePath),
@@ -795,21 +796,30 @@ class Helpers {
 		$envMap = [
 			'app_key' => 'PANDORA_APP_KEY',
 			'trusted_proxies' => 'PANDORA_TRUSTED_PROXIES',
+			'trust_cloudflare_headers' => 'PANDORA_TRUST_CLOUDFLARE_HEADERS',
+			'allow_http_system_reset' => 'PANDORA_ALLOW_HTTP_SYSTEM_RESET',
+			'agy_api_bin' => ['PANDORA_AGY_API_BIN', 'AGY_API_BIN'],
+			'agy_api_url' => ['PANDORA_AGY_API_URL', 'AGY_API_URL'],
+			'agy_api_socket' => ['PANDORA_AGY_API_SOCKET', 'AGY_API_SOCKET'],
+			'agy_api_key' => ['PANDORA_AGY_API_KEY', 'AGY_API_KEY'],
+			'agy_api_access' => ['PANDORA_AGY_API_ACCESS', 'AGY_API_ACCESS'],
 		];
 
 		if (isset($envMap[$key])) {
-			$envName = $envMap[$key];
-			if (isset($_SERVER[$envName]) && is_string($_SERVER[$envName])) {
-				$trimmed = trim($_SERVER[$envName]);
-				if ($trimmed !== '') {
-					return $trimmed;
+			$envNames = is_array($envMap[$key]) ? $envMap[$key] : [$envMap[$key]];
+			foreach ($envNames as $envName) {
+				if (isset($_SERVER[$envName]) && is_string($_SERVER[$envName])) {
+					$trimmed = trim($_SERVER[$envName]);
+					if ($trimmed !== '') {
+						return $trimmed;
+					}
 				}
-			}
-			$envVal = getenv($envName);
-			if (is_string($envVal)) {
-				$trimmed = trim($envVal);
-				if ($trimmed !== '') {
-					return $trimmed;
+				$envVal = getenv($envName);
+				if (is_string($envVal)) {
+					$trimmed = trim($envVal);
+					if ($trimmed !== '') {
+						return $trimmed;
+					}
 				}
 			}
 		}
@@ -832,6 +842,9 @@ class Helpers {
 
 		if (array_key_exists($key, self::$securityConfigCache)) {
 			$val = self::$securityConfigCache[$key];
+			if (is_bool($val)) {
+				return $val;
+			}
 			if (is_array($val) && count($val) > 0) {
 				return $val;
 			}
@@ -844,6 +857,307 @@ class Helpers {
 		}
 
 		return $default;
+	}
+
+	/**
+	 * Parse a boolean security config flag safely (defaults strictly to $default).
+	 */
+	public static function getSecurityBool(string $key, bool $default = false): bool {
+		$val = self::getSecurityConfig($key, null);
+		if (is_bool($val)) {
+			return $val;
+		}
+		if (is_string($val)) {
+			$lower = strtolower(trim($val));
+			if (in_array($lower, ['1', 'true', 'yes', 'on'], true)) {
+				return true;
+			}
+			if (in_array($lower, ['0', 'false', 'no', 'off'], true)) {
+				return false;
+			}
+		}
+		return $default;
+	}
+
+	/**
+	 * Resolve private non-world-writable runtime scratch directory outside /tmp.
+	 * Works consistently across bare-metal, Docker (/mnt/runtime or /mnt/usrdata/runtime),
+	 * and debootstrap deployments.
+	 */
+	public static function resolveRuntimePath(?\Noodlehaus\Config $config = null, string $subDir = ''): string {
+		$base = '';
+		$envPath = getenv('PANDORA_RUNTIME_PATH');
+		if (!is_string($envPath) || trim($envPath) === '') {
+			$envPath = (isset($_SERVER['PANDORA_RUNTIME_PATH']) && is_string($_SERVER['PANDORA_RUNTIME_PATH']))
+				? $_SERVER['PANDORA_RUNTIME_PATH']
+				: '';
+		}
+		if (trim($envPath) !== '') {
+			$base = rtrim(trim($envPath), '/');
+		}
+
+		if ($base === '') {
+			$cfg = $config;
+			if ($cfg === null) {
+				$configPath = realpath(__DIR__ . '/../../../../config.yml');
+				if ($configPath !== false && is_readable($configPath)) {
+					try {
+						$cfg = new \Noodlehaus\Config($configPath);
+					} catch (\Throwable $e) {
+						$cfg = null;
+					}
+				}
+			}
+			if ($cfg !== null) {
+				$cfgRuntime = $cfg->get('default.storage.runtime_path', '');
+				if (is_string($cfgRuntime) && trim($cfgRuntime) !== '') {
+					$base = rtrim(trim($cfgRuntime), '/');
+				}
+				if ($base === '') {
+					$dataPath = $cfg->get('default.storage.local.data_path', '');
+					if (is_string($dataPath) && trim($dataPath) !== '' && trim($dataPath) !== 'PLACEHOLDER') {
+						$parent = dirname(rtrim(trim($dataPath), '/'));
+						$candidate = $parent . '/runtime';
+						if (is_dir($candidate) || (is_dir($parent) && is_writable($parent))) {
+							$base = $candidate;
+						}
+					}
+				}
+			}
+		}
+
+		if ($base === '') {
+			$repoRoot = realpath(__DIR__ . '/../../../..');
+			$base = ($repoRoot !== false ? $repoRoot : dirname(__DIR__, 4)) . '/runtime';
+		}
+
+		if (!is_dir($base)) {
+			@mkdir($base, 02770, true);
+			@chmod($base, 02770);
+		}
+
+		$cleanSub = trim(str_replace('\\', '/', $subDir), '/');
+		if ($cleanSub === '') {
+			return $base;
+		}
+		if (strpos($cleanSub, '..') !== false || strpos($cleanSub, "\0") !== false) {
+			throw new \InvalidArgumentException('Invalid runtime subdirectory.');
+		}
+		$full = $base . '/' . $cleanSub;
+		if (!is_dir($full)) {
+			@mkdir($full, 02770, true);
+			@chmod($full, 02770);
+		}
+		return $full;
+	}
+
+	/**
+	 * Deterministic prefixed SHA-256 digest for opaque bearer/recovery/verification tokens at rest.
+	 */
+	public static function hashOpaqueToken(string $token): string {
+		return 'sha256:' . hash('sha256', $token);
+	}
+
+	/**
+	 * Return true when a stored string matches our versioned encrypted envelope marker.
+	 */
+	public static function isEncryptedEnvelope(string $value): bool {
+		return (bool) preg_match('/\Aenc:v\d+:/i', ltrim($value));
+	}
+
+	/**
+	 * Neutralize spreadsheet formula (DDE) injection for text cells while preserving
+	 * signed numeric values unchanged for downstream statistical/ML tools (SEC-27).
+	 */
+	public static function neutralizeCsvCell($value) {
+		if (!is_string($value) || $value === '') {
+			return $value;
+		}
+		$first = $value[0];
+		if ($first === '=' || $first === '+' || $first === '-' || $first === '@' || $first === "\t" || $first === "\r") {
+			if (preg_match('/\A[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\z/', trim($value))) {
+				return $value;
+			}
+			return "'" . $value;
+		}
+		return $value;
+	}
+
+	/**
+	 * Validate an outbound HTTPS endpoint URL and deny loopback/private/link-local/reserved IPs (SEC-29).
+	 */
+	public static function validateExternalHttpsUrl(string $url): bool {
+		$trimmed = trim($url);
+		if ($trimmed === '' || strlen($trimmed) > 512) {
+			return false;
+		}
+		$parts = parse_url($trimmed);
+		if (!is_array($parts)) {
+			return false;
+		}
+		$scheme = isset($parts['scheme']) ? strtolower((string) $parts['scheme']) : '';
+		if ($scheme !== 'https') {
+			return false;
+		}
+		if (isset($parts['user']) || isset($parts['pass'])) {
+			return false;
+		}
+		$host = isset($parts['host']) ? trim((string) $parts['host'], '[]') : '';
+		if ($host === '' || strtolower($host) === 'localhost' || substr(strtolower($host), -6) === '.local') {
+			return false;
+		}
+		if (filter_var($host, FILTER_VALIDATE_IP)) {
+			return filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+		}
+		$ips = @gethostbynamel($host);
+		$aaaa = function_exists('dns_get_record') ? @dns_get_record($host, DNS_AAAA) : false;
+		$allIps = is_array($ips) ? $ips : [];
+		if (is_array($aaaa)) {
+			foreach ($aaaa as $rec) {
+				if (!empty($rec['ipv6'])) {
+					$allIps[] = $rec['ipv6'];
+				}
+			}
+		}
+		if (count($allIps) === 0) {
+			return false;
+		}
+		foreach ($allIps as $ip) {
+			if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Validate a tar / tar.gz archive and safely extract regular files without invoking a shell.
+	 * Rejects symlinks, hardlinks, FIFOs, devices, absolute paths, traversal segments, and zip bombs (SEC-06).
+	 *
+	 * @return array{ok: bool, files: string[], error: string}
+	 */
+	public static function safeExtractTar(string $tarBin, string $archivePath, string $destDir, int $maxBytes = 2147483648, int $maxFiles = 500): array {
+		if (!is_file($archivePath) || is_link($archivePath)) {
+			return ['ok' => false, 'files' => [], 'error' => 'Archive missing or invalid'];
+		}
+		$runProc = static function (array $cmd): array {
+			$descriptors = [
+				0 => ['pipe', 'r'],
+				1 => ['pipe', 'w'],
+				2 => ['pipe', 'w'],
+			];
+			$proc = @proc_open($cmd, $descriptors, $pipes, null, null, ['bypass_shell' => true]);
+			if (!is_resource($proc)) {
+				return ['code' => -1, 'stdout' => '', 'stderr' => 'proc_open failed'];
+			}
+			fclose($pipes[0]);
+			$stdout = stream_get_contents($pipes[1]);
+			$stderr = stream_get_contents($pipes[2]);
+			fclose($pipes[1]);
+			fclose($pipes[2]);
+			$code = proc_close($proc);
+			return ['code' => (int) $code, 'stdout' => (string) $stdout, 'stderr' => (string) $stderr];
+		};
+
+		$listRes = $runProc([$tarBin, '-tvf', $archivePath]);
+		if ($listRes['code'] !== 0) {
+			return ['ok' => false, 'files' => [], 'error' => 'Failed to inspect archive'];
+		}
+
+		$lines = preg_split('/\r\n|\r|\n/', trim($listRes['stdout']));
+		$fileCount = 0;
+		$totalBytes = 0;
+		$expectedRelFiles = [];
+		foreach ($lines as $line) {
+			if ($line === '') {
+				continue;
+			}
+			$fileCount++;
+			if ($fileCount > $maxFiles) {
+				return ['ok' => false, 'files' => [], 'error' => 'Archive exceeds maximum entry count'];
+			}
+			$typeChar = $line[0];
+			if ($typeChar !== '-' && $typeChar !== 'd') {
+				return ['ok' => false, 'files' => [], 'error' => 'Archive contains disallowed entry type'];
+			}
+			// GNU tar -tvf format: <mode> <owner/group> <size> <YYYY-MM-DD> <HH:MM> <name>
+			if (!preg_match('/\A[-d][rwxstST-]{9}[.+@]?\s+\S+\s+(\d+)\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(.+)\z/', $line, $m)) {
+				return ['ok' => false, 'files' => [], 'error' => 'Unrecognized archive entry listing'];
+			}
+			$size = (int) $m[1];
+			$name = $m[2];
+			if ($size < 0 || $totalBytes + $size > $maxBytes) {
+				return ['ok' => false, 'files' => [], 'error' => 'Archive exceeds maximum extracted size'];
+			}
+			$totalBytes += $size;
+			if (
+				$name === '' ||
+				$name[0] === '/' ||
+				strpos($name, '\\') !== false ||
+				strpos($name, "\0") !== false ||
+				strpos($name, ' -> ') !== false ||
+				preg_match('/(?:^|\/)\.\.(?:\/|$)/', $name)
+			) {
+				return ['ok' => false, 'files' => [], 'error' => 'Archive contains unsafe path'];
+			}
+			if ($typeChar === '-') {
+				$cleanRel = ltrim(preg_replace('/\A\.\//', '', $name), '/');
+				if ($cleanRel !== '') {
+					$expectedRelFiles[] = $cleanRel;
+				}
+			}
+		}
+
+		if (!is_dir($destDir) && !@mkdir($destDir, 0700, true)) {
+			return ['ok' => false, 'files' => [], 'error' => 'Failed to create extraction directory'];
+		}
+		@chmod($destDir, 0700);
+		$realDest = realpath($destDir);
+		if ($realDest === false) {
+			return ['ok' => false, 'files' => [], 'error' => 'Invalid extraction directory'];
+		}
+
+		$extRes = $runProc([$tarBin, '-xf', $archivePath, '-C', $realDest, '--no-same-owner', '--no-same-permissions', '--no-overwrite-dir']);
+		if ($extRes['code'] !== 0) {
+			return ['ok' => false, 'files' => [], 'error' => 'Failed to extract archive'];
+		}
+
+		$verifiedFiles = [];
+		$iter = new \RecursiveIteratorIterator(
+			new \RecursiveDirectoryIterator($realDest, \FilesystemIterator::SKIP_DOTS),
+			\RecursiveIteratorIterator::SELF_FIRST
+		);
+		foreach ($iter as $entry) {
+			$entryPath = $entry->getPathname();
+			if (is_link($entryPath)) {
+				@unlink($entryPath);
+				return ['ok' => false, 'files' => [], 'error' => 'Symlink detected in extracted archive'];
+			}
+			$realEntry = realpath($entryPath);
+			if ($realEntry === false || strpos($realEntry, $realDest . DIRECTORY_SEPARATOR) !== 0) {
+				return ['ok' => false, 'files' => [], 'error' => 'Extracted entry escaped destination directory'];
+			}
+			if (is_file($realEntry)) {
+				@chmod($realEntry, 0600);
+				$verifiedFiles[] = $realEntry;
+			}
+		}
+
+		// Preserve tar entry ordering where matched
+		$ordered = [];
+		$verifiedSet = array_flip($verifiedFiles);
+		foreach ($expectedRelFiles as $rel) {
+			$cand = realpath($realDest . DIRECTORY_SEPARATOR . $rel);
+			if ($cand !== false && isset($verifiedSet[$cand])) {
+				$ordered[] = $cand;
+				unset($verifiedSet[$cand]);
+			}
+		}
+		foreach (array_keys($verifiedSet) as $rem) {
+			$ordered[] = $rem;
+		}
+
+		return ['ok' => true, 'files' => $ordered, 'error' => ''];
 	}
 
 	/**
@@ -891,14 +1205,15 @@ class Helpers {
 	}
 
 	/**
-	 * Encrypt a plaintext string using authenticated AES-256-GCM.
+	 * Encrypt a plaintext string using authenticated AES-256-GCM bound to optional AAD.
 	 * Fails closed with RuntimeException when no valid 32-byte key is configured.
 	 *
 	 * @param string      $plaintext
 	 * @param string|null $rawKey
-	 * @return string Envelope formatted as "enc:v1:<base64(iv|tag|ciphertext)>".
+	 * @param string      $aad       Context binding (e.g. "table:col:uid=<id>")
+	 * @return string Envelope formatted as "enc:v2:<base64(iv|tag|ciphertext)>".
 	 */
-	public static function encryptAtRest(string $plaintext, ?string $rawKey = null): string {
+	public static function encryptAtRest(string $plaintext, ?string $rawKey = null, string $aad = ''): string {
 		$key = self::resolveAppKey($rawKey);
 		if ($key === null) {
 			throw new \RuntimeException('PANDORA_APP_KEY / default.security.app_key is not configured or invalid (expected 32-byte base64:... or 64-char hex).');
@@ -906,23 +1221,28 @@ class Helpers {
 
 		$iv = random_bytes(12);
 		$tag = '';
-		$ciphertext = openssl_encrypt($plaintext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, '', 16);
+		$ciphertext = openssl_encrypt($plaintext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, $aad, 16);
 		if (!is_string($ciphertext) || strlen($tag) !== 16) {
 			throw new \RuntimeException('Failed to encrypt value with AES-256-GCM.');
 		}
 
-		return 'enc:v1:' . base64_encode($iv . $tag . $ciphertext);
+		return 'enc:v2:' . base64_encode($iv . $tag . $ciphertext);
 	}
 
 	/**
-	 * Decrypt an "enc:v1:..." AES-256-GCM envelope.
+	 * Decrypt an "enc:v2:..." AES-256-GCM envelope verifying the supplied AAD context.
+	 * Legacy "enc:v1:..." envelopes (without AAD) are rejected unless $allowLegacyV1 is explicitly true.
 	 *
 	 * @param string      $ciphertext
 	 * @param string|null $rawKey
+	 * @param string      $aad
+	 * @param bool        $allowLegacyV1
 	 * @return string|null Plaintext on success, or null if invalid/tampered/unconfigured.
 	 */
-	public static function decryptAtRest(string $ciphertext, ?string $rawKey = null): ?string {
-		if (strpos($ciphertext, 'enc:v1:') !== 0) {
+	public static function decryptAtRest(string $ciphertext, ?string $rawKey = null, string $aad = '', bool $allowLegacyV1 = false): ?string {
+		$isV2 = (strpos($ciphertext, 'enc:v2:') === 0);
+		$isV1 = ($allowLegacyV1 && strpos($ciphertext, 'enc:v1:') === 0);
+		if (!$isV2 && !$isV1) {
 			return null;
 		}
 
@@ -939,7 +1259,7 @@ class Helpers {
 		$iv = substr($raw, 0, 12);
 		$tag = substr($raw, 12, 16);
 		$ct = (strlen($raw) > 28) ? substr($raw, 28) : '';
-		$plain = openssl_decrypt($ct, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+		$plain = openssl_decrypt($ct, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, $isV2 ? $aad : '');
 
 		return ($plain === false) ? null : $plain;
 	}
@@ -1057,53 +1377,42 @@ class Helpers {
 	 * @return [type]       [description]
 	 */
 	public function createDirectory($uri) {
-
-		$chunks = explode('/', $uri);
-		// remove first element since its empty
-		array_splice($chunks, 0, 1);
-
-		$recursive_paths = [];
-
-		foreach ($chunks as $i => $chunk) {
-			$recursive_paths[] = '/' . implode('/', array_slice($chunks, 0, $i + 1));
-
+		$uri = rtrim((string) $uri, '/');
+		if ($uri === '' || strpos($uri, "\0") !== false) {
+			return FALSE;
 		}
-		$recursive_paths = array_unique($recursive_paths);
-		foreach ($recursive_paths as $path) {
-			if (!file_exists($path) || !is_dir($path)) {
-				if (!mkdir($path, 0777, true)) {
-					return FALSE;
-				}
-				if (!chmod($path, 0777)) {
-					return FALSE;
-				}
-			}
+		if (is_dir($uri)) {
+			return true;
 		}
-
+		if (!@mkdir($uri, 02770, true) && !is_dir($uri)) {
+			return FALSE;
+		}
+		@chmod($uri, 02770);
 		return true;
 	}
 
 	/**
-	 * Recursively deletes directory. Remove all files, folders and their sub-folders
+	 * Recursively deletes directory without following symlinks.
 	 * @param  string $dir
 	 * @return [type]      [description]
 	 */
 	public function rrmdir($dir) {
-		if (is_dir($dir)) {
-			$objects = scandir($dir);
-			foreach ($objects as $object) {
-				if ($object != "." && $object != "..") {
-					if (filetype($dir . "/" . $object) == "dir") {
-						$this->rrmdir($dir . "/" . $object);
-					} else {
-						unlink($dir . "/" . $object);
+		if (is_dir($dir) && !is_link($dir)) {
+			$objects = @scandir($dir);
+			if (is_array($objects)) {
+				foreach ($objects as $object) {
+					if ($object != "." && $object != "..") {
+						$full = $dir . "/" . $object;
+						if (!is_link($full) && is_dir($full)) {
+							$this->rrmdir($full);
+						} else {
+							@unlink($full);
+						}
 					}
-
 				}
 			}
-			reset($objects);
-			if (is_dir($dir)) {
-				rmdir($dir);
+			if (is_dir($dir) && !is_link($dir)) {
+				@rmdir($dir);
 			}
 		}
 	}
@@ -1130,97 +1439,6 @@ class Helpers {
 		$filename = trim($filename, '.-_');
 
 		return strtolower($filename);
-	}
-	
-
-
-	/**
-	 * Copy remote file over HTTP one small chunk at a time.
-	 * https://stackoverflow.com/questions/4000483/how-download-big-file-using-php-low-memory-usage
-	 *
-	 * @param $infile The full URL to the remote file
-	 * @param $outfile The path where to save the file
-	 */
-	public function copyfile_chunked($infile, $outfile) {
-		$chunksize = 10 * (1024 * 1024); // 10 Megs
-		/**
-		 * parse_url breaks a part a URL into it's parts, i.e. host, path,
-		 * query string, etc.
-		 */
-		$parts = parse_url($infile);
-		$i_handle = fsockopen($parts['host'], 80, $errstr, $errcode, 5);
-		$o_handle = fopen($outfile, 'wb');
-
-		if ($i_handle == false || $o_handle == false) {
-			return false;
-		}
-
-		if (!empty($parts['query'])) {
-			$parts['path'] .= '?' . $parts['query'];
-		}
-
-		/**
-		 * Send the request to the server for the file
-		 */
-		$request = "GET {$parts['path']} HTTP/1.1\r\n";
-		$request .= "Host: {$parts['host']}\r\n";
-		$request .= "User-Agent: Mozilla/5.0\r\n";
-		$request .= "Keep-Alive: 115\r\n";
-		$request .= "Connection: keep-alive\r\n\r\n";
-		fwrite($i_handle, $request);
-
-		/**
-		 * Now read the headers from the remote server. We'll need
-		 * to get the content length.
-		 */
-		$headers = array();
-		while (!feof($i_handle)) {
-			$line = fgets($i_handle);
-			if ($line == "\r\n") {
-				break;
-			}
-
-			$headers[] = $line;
-		}
-
-		/**
-		 * Look for the Content-Length header, and get the size
-		 * of the remote file.
-		 */
-		$length = 0;
-		foreach ($headers as $header) {
-			if (stripos($header, 'Content-Length:') === 0) {
-				$length = (int) str_replace('Content-Length: ', '', $header);
-				break;
-			}
-		}
-
-		/**
-		 * Start reading in the remote file, and writing it to the
-		 * local file one chunk at a time.
-		 */
-		$cnt = 0;
-		while (!feof($i_handle)) {
-			$buf = '';
-			$buf = fread($i_handle, $chunksize);
-			$bytes = fwrite($o_handle, $buf);
-			if ($bytes == false) {
-				return false;
-			}
-			$cnt += $bytes;
-
-			/**
-			 * We're done reading when we've reached the conent length
-			 */
-			if ($cnt >= $length) {
-				break;
-			}
-
-		}
-
-		fclose($i_handle);
-		fclose($o_handle);
-		return $cnt;
 	}
 
 	/**

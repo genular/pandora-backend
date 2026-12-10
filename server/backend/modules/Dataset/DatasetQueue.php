@@ -12,6 +12,8 @@ use \Medoo\Medoo;
 use \Monolog\Logger;
 use \PANDORA\Helpers\Helpers as Helpers;
 use \PANDORA\Models\ModelsPackages as ModelsPackages;
+use \PANDORA\Models\TelemetryService;
+use \PANDORA\System\StudyDesignSchemaService;
 
 class DatasetQueue {
 	protected $table_name = "dataset_queue";
@@ -173,10 +175,23 @@ class DatasetQueue {
 			$counter = $counter + $serverGroups;
 		} while ($counter < $totalPackages);
 
+		StudyDesignSchemaService::ensureForMedoo($this->database);
+
 		/** hash of selected files details */
 		$outcomeMode = $submitData["outcomeMode"] ?? "classification";
 		$survivalTimeColumn = $submitData["survivalTimeColumn"] ?? null;
 		$groupColumn = $submitData["groupColumn"] ?? null;
+		$timeSeriesDate = $submitData["timeSeriesDate"] ?? ($submitData["time_series"] ?? []);
+		$batchColumn = $submitData["batchColumn"] ?? null;
+		$batchAdjustMethod = isset($submitData["batchAdjustMethod"]) && is_scalar($submitData["batchAdjustMethod"]) && trim((string) $submitData["batchAdjustMethod"]) !== ''
+			? trim((string) $submitData["batchAdjustMethod"])
+			: "none";
+		$residualizeCovariates = (isset($submitData["residualizeCovariates"]) && is_array($submitData["residualizeCovariates"]))
+			? array_values($submitData["residualizeCovariates"])
+			: [];
+		$cvConfig = (isset($submitData["cvConfig"]) && is_array($submitData["cvConfig"]))
+			? $submitData["cvConfig"]
+			: null;
 		$imbalanceSampling = $submitData["imbalanceSampling"] ?? "none";
 		$permuteLabels = !empty($submitData["permuteLabels"]);
 
@@ -187,7 +202,7 @@ class DatasetQueue {
 			? trim((string) $submitData["display_filename"])
 			: ('dataset_' . (string) ($submitData["selectedFiles"][0] ?? '0'));
 
-		$queueHashString = $user_id . $selectedFilesHash . json_encode($allSelectedFeatures) . json_encode($allOtherSelections) . json_encode($submitData["selectedPreProcess"]) . json_encode($submitData["selectedPartitionSplit"]) . json_encode($submitData["selectedPackages"]) . json_encode($submitData["backwardSelection"]) . json_encode($submitData["extraction"]) . $outcomeMode . $imbalanceSampling . ($permuteLabels ? "1" : "0") . json_encode($groupColumn) . json_encode($survivalTimeColumn);
+		$queueHashString = $user_id . $selectedFilesHash . json_encode($allSelectedFeatures) . json_encode($allOtherSelections) . json_encode($submitData["selectedPreProcess"]) . json_encode($submitData["selectedPartitionSplit"]) . json_encode($submitData["selectedPackages"]) . json_encode($submitData["backwardSelection"]) . json_encode($submitData["extraction"]) . $outcomeMode . $imbalanceSampling . ($permuteLabels ? "1" : "0") . json_encode($groupColumn) . json_encode($survivalTimeColumn) . json_encode($timeSeriesDate) . json_encode($batchColumn) . $batchAdjustMethod . json_encode($residualizeCovariates) . json_encode($cvConfig);
 		// TODO: development override
 		$queueHash = hash('sha256', $queueHashString . time());
 
@@ -206,12 +221,16 @@ class DatasetQueue {
 					"outcome" => $submitData["selectedOutcome"],
 					"classes" => $submitData["selectedClasses"],
 					"formula" => $submitData["selectedFormula"],
-					"time_series" => $submitData["timeSeriesDate"],
+					"time_series" => $timeSeriesDate,
 					"preProcess" => $submitData["selectedPreProcess"],
 					"partitionSplit" => $submitData["selectedPartitionSplit"],
 					"outcomeMode" => $outcomeMode,
 					"survivalTimeColumn" => $survivalTimeColumn,
 					"groupColumn" => $groupColumn,
+					"batchColumn" => $batchColumn,
+					"batchAdjustMethod" => $batchAdjustMethod,
+					"residualizeCovariates" => $residualizeCovariates,
+					"cvConfig" => $cvConfig,
 					"imbalanceSampling" => $imbalanceSampling,
 					"permuteLabels" => $permuteLabels]),
 				"impute" => intval($isImpute),
@@ -258,6 +277,7 @@ class DatasetQueue {
 	 * @return [type]          [description]
 	 */
 	public function getDetailsByID($pqid, $user_id) {
+		StudyDesignSchemaService::ensureForMedoo($this->database);
 
 		$sql = "SELECT
 	                dataset_queue.id    AS id,
@@ -269,14 +289,18 @@ class DatasetQueue {
 	                dataset_queue.packages   AS packages,
 	                dataset_queue.impute   AS impute,
 	                dataset_queue.processing_time    AS queueProcessingTime,
+	                dataset_queue.progress_json      AS progress_json,
 	                dataset_queue.status AS status,
 	                dataset_queue.extraction AS queueExtraction,
 	                dataset_queue.backwardSelection AS backwardSelection,
 	                dataset_queue.sparsity AS sparsity,
 	                users.username  AS username,
 	                COUNT(DISTINCT dataset_resamples.id) AS resamplesTotal,
-	                COUNT(models.id) AS modelsTotal,
-	                SUM(CASE WHEN models.status > 0 THEN 1 ELSE 0 END) AS modelsSuccess
+	                SUM(CASE WHEN models.status IN (0, 1, 3) THEN 1 ELSE 0 END) AS modelsTotal,
+	                SUM(CASE WHEN models.status = 1 THEN 1 ELSE 0 END) AS modelsSuccess,
+	                SUM(CASE WHEN models.status = 0 THEN 1 ELSE 0 END) AS modelsFailed,
+	                SUM(CASE WHEN models.status = 2 THEN 1 ELSE 0 END) AS modelsRunning,
+	                SUM(CASE WHEN models.status = 3 THEN 1 ELSE 0 END) AS modelsSkipped
 
 	            FROM dataset_queue
 
@@ -310,7 +334,10 @@ class DatasetQueue {
 	 * @return [type]          [description]
 	 */
 	public function getDatasetQueueList($user_id, $page, $limit, $sort, $filters = []) {
+		StudyDesignSchemaService::ensureForMedoo($this->database);
 
+		$page = max(1, (int) $page);
+		$limit = max(1, min(200, (int) $limit));
 		$start_limit = (($page - 1) * $limit);
 		$end_limit = $limit;
 
@@ -319,6 +346,7 @@ class DatasetQueue {
 				    dataset_queue.created   AS created,
 				    dataset_queue.updated   AS updated,
 				    dataset_queue.processing_time    AS queueProcessingTime,
+				    dataset_queue.progress_json      AS progress_json,
 				    dataset_queue.status AS status,
 				    dataset_queue.extraction AS queueExtraction,
 				    dataset_queue.sparsity AS sparsity,
@@ -327,8 +355,11 @@ class DatasetQueue {
 				    dataset_queue.name AS queueName,
 				    users.username  AS username,
 				    COUNT(DISTINCT(dataset_resamples.id)) AS resamplesTotal,
-				    COUNT(models.id) AS modelsTotal,
-				    SUM(CASE WHEN models.status > 0 THEN 1 ELSE 0 END) AS modelsSuccess
+				    SUM(CASE WHEN models.status IN (0, 1, 3) THEN 1 ELSE 0 END) AS modelsTotal,
+				    SUM(CASE WHEN models.status = 1 THEN 1 ELSE 0 END) AS modelsSuccess,
+				    SUM(CASE WHEN models.status = 0 THEN 1 ELSE 0 END) AS modelsFailed,
+				    SUM(CASE WHEN models.status = 2 THEN 1 ELSE 0 END) AS modelsRunning,
+				    SUM(CASE WHEN models.status = 3 THEN 1 ELSE 0 END) AS modelsSkipped
 
 				FROM dataset_queue
 
@@ -371,6 +402,12 @@ class DatasetQueue {
 		])->fetchAll(\PDO::FETCH_ASSOC);
 
 		$details = $this->Helpers->castArrayValues($details);
+
+		if (is_array($details)) {
+			foreach ($details as $idx => $row) {
+				$details[$idx]['progressSummary'] = TelemetryService::summarizeProgressJson($row['progress_json'] ?? null);
+			}
+		}
 
 		return ($details);
 	}

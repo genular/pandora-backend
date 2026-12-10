@@ -234,6 +234,7 @@ calculate_tsne <- function(dataset, settings, fileHeader, removeGroups = TRUE){
 
     raw_max_iter <- suppressWarnings(as.numeric(settings$max_iter))
     max_iter <- if (length(raw_max_iter) == 1L && !is.na(raw_max_iter) && is.finite(raw_max_iter) && raw_max_iter > 0) raw_max_iter else default_max_iter
+    max_iter <- as.integer(min(3000, max(50, round(max_iter))))
 
     raw_eta <- suppressWarnings(as.numeric(settings$eta))
     eta <- if (length(raw_eta) == 1L && !is.na(raw_eta) && is.finite(raw_eta) && raw_eta > 0) raw_eta else default_eta
@@ -288,21 +289,26 @@ calculate_tsne <- function(dataset, settings, fileHeader, removeGroups = TRUE){
     } else {
         print("No GPU detected or cuML not available. Falling back to Rtsne.")
 
-        tsne.norm <- Rtsne::Rtsne(
-            as.matrix(tsne_data),
-            dims = 2,
-            perplexity = perplexity,
-            pca = TRUE,
-            pca_center = TRUE,
-            pca_scale = pca.scale,
-            check_duplicates = FALSE,
-            initial_dims = initial_dims,
-            max_iter = max_iter,
-            theta = theta,
-            eta = eta,
-            exaggeration_factor = exaggeration_factor,
-            verbose = FALSE,
-            num_threads = cpu_cores
+        tsne.norm <- R.utils::withTimeout(
+            Rtsne::Rtsne(
+                as.matrix(tsne_data),
+                dims = 2,
+                perplexity = perplexity,
+                pca = TRUE,
+                pca_center = TRUE,
+                pca_scale = pca.scale,
+                check_duplicates = FALSE,
+                initial_dims = initial_dims,
+                max_iter = max_iter,
+                theta = theta,
+                eta = eta,
+                exaggeration_factor = exaggeration_factor,
+                verbose = FALSE,
+                num_threads = cpu_cores
+            ),
+            elapsed = 120,
+            cpu = Inf,
+            onTimeout = "error"
         )
 
         info.norm <- info.norm %>% mutate(tsne1 = tsne.norm$Y[, 1], tsne2 = tsne.norm$Y[, 2])
@@ -393,7 +399,7 @@ plot_tsne_color_by <- function(info.norm, groupingVariable = NULL, colorVariable
     }
 
     if (has_group) {
-        plotData <- plotData + facet_wrap(stats::as.formula(paste0("~ `", gsub("`", "", groupingVariable), "`")))
+        plotData <- plotData + facet_wrap(ggplot2::vars(.data[[groupingVariable]]))
     }
 
     plotData <- plotData +
@@ -1428,6 +1434,10 @@ auto_simon_ml <- function(dataset_ml, settings, manage_cluster = TRUE) {
     if (is_var_empty(settings$outcome) == TRUE) {
         settings$outcome <- "immunaut"
     }
+    settings$outcome <- as.character(settings$outcome)[1L]
+    if (is.na(settings$outcome) || !grepl("^[A-Za-z0-9_.]+$", settings$outcome)) {
+        stop("Invalid outcome column identifier.")
+    }
 
     if (is_var_empty(settings$selectedColumnsSIMON) == TRUE) {
         settings$selectedColumnsSIMON <- NULL
@@ -1437,9 +1447,8 @@ auto_simon_ml <- function(dataset_ml, settings, manage_cluster = TRUE) {
         settings$excludedColumns <- NULL
     }
 
-    if (is_var_empty(settings$trainingTimeout) == TRUE) {
-        settings$trainingTimeout <- 180
-    }
+    raw_tt <- suppressWarnings(as.numeric(if (is_var_empty(settings$trainingTimeout)) 120 else settings$trainingTimeout)[1L])
+    settings$trainingTimeout <- if (is.na(raw_tt) || !is.finite(raw_tt) || raw_tt <= 0) 120 else min(120, max(5, raw_tt))
 
     if (is_var_empty(settings$preProcessDataset) == TRUE || is.logical(settings$preProcessDataset)) {
         settings$preProcessDataset <- NULL
@@ -1450,6 +1459,9 @@ auto_simon_ml <- function(dataset_ml, settings, manage_cluster = TRUE) {
     if (is_var_empty(settings$selectedPackages) == TRUE) {
         settings$selectedPackages <- c("naive_bayes", "rpart")
     }
+    pkgs_clean <- unique(trimws(as.character(unlist(settings$selectedPackages))))
+    pkgs_clean <- pkgs_clean[!is.na(pkgs_clean) & grepl("^[A-Za-z0-9._-]+$", pkgs_clean)]
+    settings$selectedPackages <- utils::head(pkgs_clean, 12L)
     
     ## If the outcome column is not found, return an error
     if (!settings$outcome %in% colnames(dataset_ml)) {
@@ -1580,7 +1592,10 @@ auto_simon_ml <- function(dataset_ml, settings, manage_cluster = TRUE) {
 
     model_list <- list()
     train_metric <- if (is_binary_classification) "ROC" else "AUC"
-    train_formula <- stats::as.formula(paste0("`", settings$outcome, "` ~ ."))
+    if (!grepl("^[A-Za-z0-9_.]+$", settings$outcome) || !(settings$outcome %in% colnames(dataset_ml))) {
+        stop("Invalid outcome column identifier for model training formula.")
+    }
+    train_formula <- stats::as.formula(bquote(.(as.name(settings$outcome)) ~ .), env = environment())
 
     # Iterate through each model in selectedPackages for training and evaluation
     for (model_name in settings$selectedPackages) {
@@ -1823,6 +1838,7 @@ pick_best_cluster_simon <- function(dataset, tsne_clust, tsne_calc, settings) {
         dataset_ml <- dataset_ml[, c("immunaut", setdiff(names(dataset_ml), "immunaut"))]
 
         # Train models on current cluster configuration and calculate average AUROC
+        settings$outcome <- "immunaut"
         ml_results <- auto_simon_ml(dataset_ml, settings, manage_cluster = FALSE)
         model_auroc_table <- data.frame(Model = character(), AUROC = numeric(), stringsAsFactors = FALSE)
 

@@ -25,9 +25,15 @@ class System {
 	protected $Helpers;
 
 	protected $tables = [
+		"auth_captcha_challenges",
+		"auth_rate_limits",
+		"admin_invite_codes",
 		"dataset_proportions",
 		"dataset_queue",
 		"dataset_resamples",
+		"dataset_resamples_components",
+		"dataset_resamples_mappings",
+		"download_tokens",
 		"models",
 		// "models_packages",
 		"models_performance",
@@ -35,7 +41,9 @@ class System {
 		"models_variables",
 		"organization",
 		"organization_details",
+		"temp_artifacts",
 		"users",
+		"users_api_keys",
 		"users_apps",
 		"users_details",
 		"users_files",
@@ -137,7 +145,11 @@ class System {
 	public function reset() {
 		foreach ($this->tables as $table) {
 			$this->logger->addInfo("==> INFO: PANDORA\System deleting records from: " . $table);
-			$this->database->delete($table, []);
+			try {
+				$this->database->delete($table, []);
+			} catch (\Throwable $e) {
+				$this->logger->addWarning("==> WARN: PANDORA\System reset skipped table {$table}: " . $e->getMessage());
+			}
 		}
 	}
 
@@ -248,7 +260,7 @@ class System {
 
 	    do {
 	        try {
-	            $res = $this->HTTPClient->request('GET', $endpoint, ['verify' => false, 'allow_redirects' => true, 'connect_timeout' => 1200, 'timeout' => 1200, 'debug' => false]);
+	            $res = $this->HTTPClient->request('GET', $endpoint, ['verify' => true, 'allow_redirects' => false, 'connect_timeout' => 15, 'timeout' => 120, 'debug' => false]);
 	            if ($res->getStatusCode() === 200) {
 	                if ($res->getBody()) {
 	                    $data = $res->getBody()->getContents();
@@ -411,10 +423,10 @@ class System {
 			try {
 				// 1st get documentation URL
 				$requestResults = $this->HTTPClient->request('POST', "https://www.rdocumentation.org/rstudio/view?viewer_pane=1",
-					['verify' => false,
-						'allow_redirects' => true,
-						'connect_timeout' => 1200,
-						'timeout' => 1200,
+					['verify' => true,
+						'allow_redirects' => false,
+						'connect_timeout' => 10,
+						'timeout' => 30,
 						'debug' => false,
 						'headers' =>
 						[
@@ -427,13 +439,16 @@ class System {
 
 				if ($requestResults->getStatusCode() === 200) {
 					$htmlPage = $requestResults->getBody()->getContents();
-					$htmlParser->loadHTML($htmlPage);
+					$prevLibxml = libxml_use_internal_errors(true);
+					$htmlParser->loadHTML($htmlPage, LIBXML_NONET | LIBXML_COMPACT);
+					libxml_clear_errors();
+					libxml_use_internal_errors($prevLibxml);
 
 					$sections = $htmlParser->getElementsByTagName('section');
 					foreach ($sections as $section) {
-						// get the class attr
+						// get the class attr (strictly validate relative path on rdocumentation.org)
 						$attribute = $section->getAttribute('data-uri');
-						if ($attribute !== "") {
+						if ($attribute !== "" && preg_match('/\A\/[A-Za-z0-9._\/-]{1,200}\z/', $attribute) && strpos($attribute, '..') === false) {
 							$packageDocumentationURL = "https://www.rdocumentation.org" . $attribute;
 							if (($pos = strpos($attribute, "versions/")) !== FALSE) {
 								$latestPackageVersion = substr($attribute, $pos);
@@ -446,11 +461,11 @@ class System {
 
 			// 2nd Download documentation from URL
 			if ($packageDocumentationURL !== "") {
-				$requestResults = $this->HTTPClient->request('GET', $packageDocumentationURL . "/topics/" . $package_name,
-					['verify' => false,
-						'allow_redirects' => true,
-						'connect_timeout' => 1200,
-						'timeout' => 1200,
+				$requestResults = $this->HTTPClient->request('GET', $packageDocumentationURL . "/topics/" . rawurlencode((string) $package_name),
+					['verify' => true,
+						'allow_redirects' => false,
+						'connect_timeout' => 10,
+						'timeout' => 30,
 						'debug' => false,
 						'headers' =>
 						[
@@ -461,7 +476,10 @@ class System {
 
 				if ($requestResults->getStatusCode() === 200) {
 					$packageDocumentation = $requestResults->getBody()->getContents();
-					$htmlParser->loadHTML($packageDocumentation);
+					$prevLibxml = libxml_use_internal_errors(true);
+					$htmlParser->loadHTML($packageDocumentation, LIBXML_NONET | LIBXML_COMPACT);
+					libxml_clear_errors();
+					libxml_use_internal_errors($prevLibxml);
 
 					$finder = new \DomXPath($htmlParser);
 					$classname = "container";
@@ -488,40 +506,42 @@ class System {
 	}
 
 	public function checkRegistrationKey($validationValue){
-		if(strtolower($validationValue) === base64_decode("YXRvbWljbGFi")){
-			$recordAvaliable = true;
-		}else{
-			$url = 'https://pandora.atomic-lab.org/wp-json/custom/v1/registration-check';
-			$api_key = $validationValue;
-			$url_with_api_key = $url . '?api_key=' . urlencode($api_key);
-
-			$options = array(
-			    'ssl' => array(
-			        'verify_peer'       => true,
-			        'verify_peer_name'  => true,
-			        'allow_self_signed' => false,
-			    ),
-			    'http' => array(
-			        'method'  => 'GET',
-			        'timeout' => 25,
-			    ),
-			);
-
-			$context = stream_context_create($options);
-			$check_response = @file_get_contents($url_with_api_key, false, $context);
-
-			if ($check_response === FALSE) {
-			    // If there's a timeout or no internet, set $recordAvaliable to true
-			    $recordAvaliable = true;
-			} else {
-			    $check_response_data = json_decode($check_response, true);			
-			    if (isset($check_response_data['status']) && $check_response_data['status'] === 'success') {
-			        $recordAvaliable = true;
-			    } else {
-			        $recordAvaliable = false;
-			    }
-			}
+		$api_key = trim((string) $validationValue);
+		if ($api_key === '' || strlen($api_key) > 128 || strtolower($api_key) === base64_decode("YXRvbWljbGFi")) {
+			return false;
 		}
-		return $recordAvaliable;
+		$url = 'https://pandora.atomic-lab.org/wp-json/custom/v1/registration-check';
+		$url_with_api_key = $url . '?api_key=' . urlencode($api_key);
+
+		$options = array(
+		    'ssl' => array(
+		        'verify_peer'       => true,
+		        'verify_peer_name'  => true,
+		        'allow_self_signed' => false,
+		    ),
+		    'http' => array(
+		        'method'          => 'GET',
+		        'timeout'         => 5,
+		        'ignore_errors'   => true,
+		        'follow_location' => 0,
+		    ),
+		);
+
+		$context = stream_context_create($options);
+		$http_response_header = [];
+		$check_response = @file_get_contents($url_with_api_key, false, $context);
+		if ($check_response === FALSE) {
+		    // Fail closed on network failure or timeout (SEC-15)
+		    return false;
+		}
+		$statusOk = false;
+		if (isset($http_response_header[0]) && preg_match('/\AHTTP\/\S+\s+2\d\d\b/', $http_response_header[0])) {
+		    $statusOk = true;
+		}
+		if (!$statusOk) {
+		    return false;
+		}
+		$check_response_data = json_decode($check_response, true);
+		return (is_array($check_response_data) && isset($check_response_data['status']) && $check_response_data['status'] === 'success');
 	}
 }

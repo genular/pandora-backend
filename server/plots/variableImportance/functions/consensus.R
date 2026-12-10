@@ -26,14 +26,19 @@ cons_resolve_cache_dir <- function() {
 }
 
 cons_atomic_write_csv <- function(df, path) {
+    if (exists("pandora_neutralize_csv_df", mode = "function")) {
+        df <- pandora_neutralize_csv_df(df)
+    }
     if (exists("atomicWriteCSV", mode = "function")) {
         return(atomicWriteCSV(df, path, row.names = FALSE))
     }
-    dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
+    dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0770")
     tmp <- paste0(path, ".tmp.", Sys.getpid(), ".", sample.int(1e6, 1L))
     on.exit(if (file.exists(tmp)) unlink(tmp), add = TRUE)
     data.table::fwrite(df, file = tmp, row.names = FALSE)
+    try(suppressWarnings(Sys.chmod(tmp, mode = "0660", use_umask = FALSE)), silent = TRUE)
     file.rename(tmp, path)
+    try(suppressWarnings(Sys.chmod(path, mode = "0660", use_umask = FALSE)), silent = TRUE)
 }
 
 cons_atomic_save_rds <- function(obj, path) {

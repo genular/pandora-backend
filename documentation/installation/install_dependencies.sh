@@ -27,18 +27,26 @@ MODS[pandora_frontend]=y
 
 ## Defaults
 declare -A B_CONF
-B_CONF[salt]=$(LC_CTYPE=C tr -dc A-Za-z0-9 < /dev/urandom | head -c 8)
-B_CONF[secret]=$(LC_CTYPE=C tr -dc A-Za-z0-9 < /dev/urandom | head -c 16)
+B_CONF[salt]=$(openssl rand -hex 16)
+B_CONF[secret]=$(openssl rand -hex 32)
+B_CONF[app_key]=$(openssl rand -hex 32)
 
 B_CONF[details_title]="PANDORA"
 B_CONF[details_email]="atomic.research.lab@gmail.com"
 
 B_CONF[data_path]="/mnt/data"
+B_CONF[runtime_path]="${PANDORA_RUNTIME_PATH:-/mnt/runtime}"
 
 B_CONF[database_host]="localhost"
 B_CONF[database_port]=3306
 B_CONF[database_user]="genular"
-B_CONF[database_password]="genular"
+if [ -n "${MYSQL_APP_PASSWORD:-}" ]; then
+    B_CONF[database_password]="${MYSQL_APP_PASSWORD}"
+elif [ -r /root/.my-app.cnf ]; then
+    B_CONF[database_password]=$(sed -n 's/^password=//p' /root/.my-app.cnf | head -n 1)
+else
+    B_CONF[database_password]="genular"
+fi
 B_CONF[database_dbname]="genular"
 
 B_CONF[analysis_url]="http://localhost:3012"
@@ -572,6 +580,7 @@ if [ "${MODS[pandora_cron]}" == y ] || [ "${MODS[pandora_plots]}" == y ] || [ "$
             sudo Rscript -e "devtools::install_github('mtennekes/tabplot')"
 
             sudo Rscript -e "devtools::install_github('ggobi/ggally')"
+            sudo Rscript -e "install.packages(c('iml', 'pdp', 'lime', 'import', 'yaImpute', 'partykit', 'viridis', 'viridisLite', 'ggrepel', 'patchwork'), repo = 'https://cloud.r-project.org/')"
         fi
 
         if [ "${MODS[pandora_cron]}" == y ] ; then
@@ -795,6 +804,8 @@ if [ "${MODS[pandora_api]}" == y ] || [ "${MODS[pandora_cron]}" == y ] || [ "${M
                 git pull origin master --rebase
 
                 cp config.example.yml config.yml
+                chmod 0640 config.yml
+                sudo chown "$USER:www-data" config.yml
                 cp ecosystem.config.example.js ecosystem.config.js
 
                 sed -i 's|const backendPath = PLACEHOLDER|const backendPath = '"\"$GIT_BACKEND_LOCAL\""'|g' "ecosystem.config.js"
@@ -804,6 +815,8 @@ if [ "${MODS[pandora_api]}" == y ] || [ "${MODS[pandora_cron]}" == y ] || [ "${M
                 sed -i 's|salt: PLACEHOLDER|salt: '"\"${B_CONF[salt]}\""'|g' "config.yml"
                 
                 sed -i 's|secret: SECRET_PLACEHOLDER|secret: '"\"${B_CONF[secret]}\""'|g' "config.yml"
+                sed -i 's|app_key: ""|app_key: '"\"${B_CONF[app_key]}\""'|' "config.yml"
+                sed -i 's|runtime_path: ""|runtime_path: '"\"${B_CONF[runtime_path]}\""'|' "config.yml"
                 sed -i 's|data_path: PLACEHOLDER|data_path: '"\"${B_CONF[data_path]}\""'|g' "config.yml"
 
                 sed -i 's|host: PLACEHOLDER|host: '"\"${B_CONF[database_host]}\""'|g' "config.yml"
@@ -820,26 +833,33 @@ if [ "${MODS[pandora_api]}" == y ] || [ "${MODS[pandora_cron]}" == y ] || [ "${M
 
                 cd server/backend/ || exit 1
 
-                chmod 777 "$GIT_BACKEND_LOCAL/server/backend/public"
-                chmod 777 "$GIT_BACKEND_LOCAL/server/backend/public/assets"
+                chmod 0755 "$GIT_BACKEND_LOCAL/server/backend/public"
+                chmod 2775 "$GIT_BACKEND_LOCAL/server/backend/public/assets"
 
                 echo "${red}Installing dependencies..${clear}"
                 echo ""
-                /usr/bin/php8.2 /usr/local/bin/composer install --ignore-platform-reqs
+                /usr/bin/php8.2 /usr/local/bin/composer install --no-dev --ignore-platform-reqs
 
                 ## Create logs directory
-                mkdir "$GIT_BACKEND_LOCAL/server/backend/source/logs"
+                mkdir -p "$GIT_BACKEND_LOCAL/server/backend/source/logs"
                 touch "$GIT_BACKEND_LOCAL/server/backend/source/logs/pandora.log"
-                chmod -R 777 "$GIT_BACKEND_LOCAL/server/backend/source/logs"
+                chmod 2770 "$GIT_BACKEND_LOCAL/server/backend/source/logs"
+                chmod 0660 "$GIT_BACKEND_LOCAL/server/backend/source/logs/pandora.log"
                 
-                chmod 777 "$GIT_BACKEND_LOCAL/server/backend/public/downloads"
+                chmod 0750 "$GIT_BACKEND_LOCAL/server/backend/public/downloads"
+
+                ## Create private runtime scratch directory (outside /tmp)
+                sudo mkdir -p "${B_CONF[data_path]}" "${B_CONF[runtime_path]}"/{downloads,plots_cache,php_cache,php_sessions,uploads,locks,extract}
+                sudo chown -hR "$USER:www-data" "${B_CONF[data_path]}" "${B_CONF[runtime_path]}"
+                sudo chmod 2770 "${B_CONF[data_path]}" "${B_CONF[runtime_path]}" "${B_CONF[runtime_path]}"/{downloads,plots_cache,php_cache,php_sessions,uploads,locks,extract}
 
                 touch "/var/log/pandora-cron.log"
-                chmod 777 "/var/log/pandora-cron.log"
+                chmod 0640 "/var/log/pandora-cron.log"
 
-                chmod -R 777 "$GIT_BACKEND_LOCAL/cron/main.R"
+                chmod 0750 "$GIT_BACKEND_LOCAL/cron/main.R"
 
-                sudo chown -hR $USER:www-data "/var/www/genular"
+                sudo chown -hR "$USER:www-data" "/var/www/genular"
+                chmod 0640 "$GIT_BACKEND_LOCAL/config.yml"
 
                 echo ""
                 echo "${red}Backend installation is successful.${clear}"
@@ -855,8 +875,8 @@ if [ "${MODS[pandora_api]}" == y ] || [ "${MODS[pandora_cron]}" == y ] || [ "${M
     echo "${red}"
     echo "# Since you will run analysis here on shared server you need to create cron task that will check for any new queues to process"
     echo "# We suggest creating crontab task like this"
-    echo "chmod 777 /var/www/genular/pandora-backend/cron/main.R"
-    echo "*/2 * * * * /usr/bin/flock -n ${B_CONF[data_path]}/pandora_cron.pid /var/www/genular/pandora-backend/cron/main.R > /var/log/pandora-cron.log 2>&1"
+    echo "chmod 0750 /var/www/genular/pandora-backend/cron/main.R"
+    echo "*/2 * * * * /usr/bin/flock -n ${B_CONF[runtime_path]}/locks/pandora_cron.pid /var/www/genular/pandora-backend/cron/main.R > /var/log/pandora-cron.log 2>&1"
     echo "${clear}"
 fi
 
@@ -885,7 +905,7 @@ echo ""
 if [ "$install_database" == y ] ; then
     if [ -d "$GIT_BACKEND_LOCAL" ]; then
         echo "${yellow}Starting database import${clear}"
-        mysql -u ${B_CONF[database_user]} -p${B_CONF[database_password]} -h ${B_CONF[database_host]} ${B_CONF[database_dbname]} < "$GIT_BACKEND_LOCAL/documentation/installation/schema.sql"
+        MYSQL_PWD="${B_CONF[database_password]}" mysql -u "${B_CONF[database_user]}" -h "${B_CONF[database_host]}" "${B_CONF[database_dbname]}" < "$GIT_BACKEND_LOCAL/documentation/installation/schema.sql"
         sleep 10
         echo "${yellow}Database import done${clear}"
     else

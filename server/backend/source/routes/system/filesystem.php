@@ -106,9 +106,12 @@ $app->post('/backend/system/filesystem/upload', function (Request $request, Resp
 	$uploadPath = "uploads";
 
 	if ($request->getHeader('U-Path')) {
-		$uploadPath = $request->getHeader('U-Path');
-		// get first element from array
-		$uploadPath = $uploadPath[0];
+		$rawUploadPath = (string) ($request->getHeader('U-Path')[0] ?? 'uploads');
+		$sanitizedUploadPath = \PANDORA\System\FileSystem::sanitizeRelativeSubdir($rawUploadPath);
+		if ($sanitizedUploadPath === null) {
+			return $response->withJson(['success' => false, 'message' => ['invalid_upload_path']], 400);
+		}
+		$uploadPath = $sanitizedUploadPath === '' ? 'uploads' : $sanitizedUploadPath;
 	}
 
 	$this->get('Monolog\Logger')->debug("PANDORA '/backend/system/filesystem/upload' uploadPath " . $uploadPath);
@@ -127,9 +130,15 @@ $app->post('/backend/system/filesystem/upload', function (Request $request, Resp
 			}
 			$uploaded_path = $file['tmp_name'];
 			$filename = (isset($file['filename'])) ? $file['filename'] : $file['name'];
+			if ($ResumableUpload->parseAllowedFilename((string) $filename) === false) {
+				return $response->withJson(['success' => false, 'message' => ['unsupported_file_type']], 400);
+			}
 			// Check if chunk upload
 			if (isset($post['dzuuid'])) {
-				$chunks_res = $ResumableUpload->resumableUpload($uploaded_path, $filename, $post);
+				$chunks_res = $ResumableUpload->resumableUpload($uploaded_path, $filename, $post, (int) $user_id);
+				if (!empty($chunks_res['errors'])) {
+					return $response->withJson(['success' => false, 'message' => $chunks_res['errors']], 400);
+				}
 				if ($chunks_res['final'] === true) {
 					// Last chunk uploaded and file constructed
 					$success = true;
@@ -138,18 +147,20 @@ $app->post('/backend/system/filesystem/upload', function (Request $request, Resp
 				}
 			} else {
 				// File is not chunk is complete file
-				$uploaded_path = $ResumableUpload->moveUploadedFile($uploaded_path, $filename);
+				$uploaded_path = $ResumableUpload->moveUploadedFile($uploaded_path, $filename, (int) $user_id);
 				if ($uploaded_path !== false) {
 					$success = true;
 					$message[] = 'upload_success_whole';
+				} else {
+					return $response->withJson(['success' => false, 'message' => $ResumableUpload->getErrors()], 400);
 				}
 			}
 		}
 	}
 
     if ($success === true) {
-        // Step 1: Validate File Header and Rename Columns
-        $details = $Helpers->validateCSVFileHeader($uploaded_path);
+        // Step 1: Validate File Header and Rename Columns (disallow user genSysFile spoofing, SEC-06)
+        $details = $Helpers->validateCSVFileHeader($uploaded_path, false);
         
         if (is_array($details) && count($details["message"]) === 0) {
             $rowsCount = isset($details['rows_total']) ? (int) $details['rows_total'] : null;
@@ -328,9 +339,21 @@ $app->get('/backend/system/filesystem/directory-create/{submitData:.*}', functio
         $submitData = json_decode(base64_decode(urldecode($args['submitData'])), true);
     }
 
-    // Extract current and subdirectory names from the submitted data
-    $currentDirectory = $submitData['currentDirectory'] ?? false;
-    $subDirectory = $submitData['subDirectory'] ?? false;
+    // Extract and strictly validate current and subdirectory names (SEC-12)
+    $rawCurrent = isset($submitData['currentDirectory']) ? (string) $submitData['currentDirectory'] : '';
+    $rawSub = isset($submitData['subDirectory']) ? (string) $submitData['subDirectory'] : '';
+    $currentDirectory = \PANDORA\System\FileSystem::sanitizeRelativeSubdir($rawCurrent);
+    if ($currentDirectory === '') {
+        $currentDirectory = 'uploads';
+    }
+    $subDirectory = \PANDORA\System\FileSystem::sanitizeRelativeSubdir($rawSub);
+    if (
+        $currentDirectory === null ||
+        $subDirectory === null || $subDirectory === '' ||
+        strpos($subDirectory, '/') !== false
+    ) {
+        return $response->withJson(["success" => false, "message" => "Invalid directory name."], 400);
+    }
 
     // Prepare the directory details for database insertion
     $details = [
@@ -344,8 +367,8 @@ $app->get('/backend/system/filesystem/directory-create/{submitData:.*}', functio
         'details' => [] // Additional details, if any
     ];
 
-    // Construct the remote path for the new directory
-    $remote_path = "users/" . $user_id . "/" . $currentDirectory . "/" . $subDirectory;
+    // Construct the jailed remote path for the new directory
+    $remote_path = "users/" . (int) $user_id . "/" . $currentDirectory . "/" . $subDirectory;
 
     // Attempt to insert the directory reference into the database
     $message = $UsersFiles->insertFileToDatabase($user_id, $details, $remote_path);
@@ -421,9 +444,9 @@ $app->get('/backend/system/filesystem/preview-file/{submitData:.*}', function (R
         return $response->withJson(['success' => false, 'message' => 'Failed to download file.'], 500);
     }
 
-    // Set up pagination variables
-    $currentPage = $submitData['page'] ?? 1;
-    $linesPerPage = $submitData['rows'] ?? 100;
+    // Set up clamped pagination variables (SEC-22)
+    $currentPage = max(1, min(100000, (int) ($submitData['page'] ?? 1)));
+    $linesPerPage = max(1, min(200, (int) ($submitData['rows'] ?? 100)));
     $offset = ($currentPage - 1) * $linesPerPage;
 
     // Obtain header mapping for original column names
@@ -486,105 +509,85 @@ $app->get('/backend/system/filesystem/preview-file/{submitData:.*}', function (R
  * 
  * @return Response Triggers a browser action to close the window, indicating the end of the process.
  */
+/**
+ * Legacy raw-path GET local-upload retired (SEC-11). Use POST /backend/system/filesystem/local-upload with objectHash.
+ */
 $app->get('/backend/system/filesystem/local-upload/{local_file_path:.*}/{new_file_name:.*}', function (Request $request, Response $response, array $args) {
-	$success = false;
-	$uploaded_path = false;
-	$message = array();
-	
-
-	$FileSystem = $this->get('PANDORA\System\FileSystem');
-	$UsersFiles = $this->get('PANDORA\Users\UsersFiles');
-	$ResumableUpload = $this->get('PANDORA\System\ResumableUpload');
-
-	$Helpers = $this->get('PANDORA\Helpers\Helpers');
-
-	$user_details = $request->getAttribute('user');
-	$user_id = $user_details['user_id'];
-
-	$local_file_path = $request->getAttribute('local_file_path');
-	$local_file_path = base64_decode($local_file_path);
-
-
-	$new_file_name = $request->getAttribute('new_file_name');
-	$new_file_name = base64_decode($new_file_name);
-
-	// Use PHP's temporary directory as the destination and validate source resides under /tmp
-	$destination_directory = sys_get_temp_dir();
-	$resolved_tmp = realpath($destination_directory);
-	$resolved_local = is_string($local_file_path) && $local_file_path !== '' ? realpath($local_file_path) : false;
-
-	if ($resolved_local !== false && $resolved_tmp !== false && strpos($resolved_local, $resolved_tmp . DIRECTORY_SEPARATOR) === 0 && is_file($resolved_local)) {
-		$new_full_path = $destination_directory . DIRECTORY_SEPARATOR . uniqid('local_up_', true) . '_' . basename($resolved_local);
-		if (copy($resolved_local, $new_full_path)) {
-			$success = true;
-			// make a new copy of the file
-			$uploaded_path = $ResumableUpload->moveUploadedFile($new_full_path, $new_file_name);
-			if ($uploaded_path === false && file_exists($new_full_path)) {
-				@unlink($new_full_path);
-				$success = false;
-			}
-		}
-	}
-
-	// File upload is finished!
-	if ($success === true) {
-		// Validate File Header and rename it to standardize column names!
-		$details = $Helpers->validateCSVFileHeader($uploaded_path);
-
-
-		if (is_array($details) && count($details["message"]) === 0) {
-			$renamed_path = $Helpers->renamePathToHash($details);
-			// Compress original file to GZ archive format
-			$gzipped_path = $Helpers->compressPath($renamed_path);
-			// Upload compressed file to the Storage
-			$remote_path = $FileSystem->uploadFile($user_id, $gzipped_path, "uploads");
-			// Save reference to Database
-			$file_id = $UsersFiles->insertFileToDatabase($user_id, $details, $remote_path);
-
-
-			if (isset($uploaded_path) && is_string($uploaded_path) && file_exists($uploaded_path)) {
-				@unlink($uploaded_path);
-			}
-			if (file_exists($renamed_path)) {
-				@unlink($renamed_path);
-			}
-			if (file_exists($gzipped_path)) {
-				@unlink($gzipped_path);
-			}
-
-			$file_details = $UsersFiles->getFileDetails($file_id, ["id", "size", "display_filename", "extension", "mime_type", "item_type"], true);
-
-			if ($file_details !== false) {
-				$message = array(
-					"id" => $file_details["id"],
-					"size" => $file_details["size"],
-					"display_filename" => $file_details["display_filename"],
-					"extension" => $file_details["extension"],
-					"mime_type" => $file_details["mime_type"],
-					"item_type" => $file_details["item_type"],
-				);
-			}
-		} else {
-			$success = false;
-			$message = is_array($details) ? $details["message"] : ["file_processing_error"];
-			if (isset($uploaded_path) && is_string($uploaded_path) && file_exists($uploaded_path)) {
-				@unlink($uploaded_path);
-			}
-		}
-	}
-	
-    // check if HTTP_X_TOKEN is present specifically in request URL
-    $token = $request->getQueryParam('HTTP_X_TOKEN');
-    if ($token) {
-        return $response->withHeader('Content-Type', 'text/html')->write('<script>window.close();</script>');
-    }else{
-        $message["details"] = (isset($details) && is_array($details) && isset($details["details"])) ? $details["details"] : [];
-        return $response->withJson(["success" => $success, "message" => $message]);
-    }
+	return $response->withJson([
+		'success' => false,
+		'message' => ['Direct path upload via GET is disabled. Use POST /backend/system/filesystem/local-upload with an authorized objectHash.'],
+	], 405);
 });
 
 /**
- * Registers a local temp CSV file (by validated /tmp path or plots_cache objectHash) into user workspace.
+ * Streams a short-lived, per-user staged file outside webroot registered in download_tokens (SEC-01).
+ */
+$app->get('/backend/system/filesystem/fetch-download/{token:[a-fA-F0-9]{48,128}}', function (Request $request, Response $response, array $args) {
+	$Config = $this->get('Noodlehaus\Config');
+	$Medoo = $this->get('Medoo\Medoo');
+	$FileSystem = $this->get('PANDORA\System\FileSystem');
+
+	$user_details = $request->getAttribute('user');
+	$user_id = (int) ($user_details['user_id'] ?? 0);
+	$rawToken = isset($args['token']) ? trim((string) $args['token']) : '';
+	if ($user_id <= 0 || !preg_match('/\A[a-fA-F0-9]{48,128}\z/', $rawToken)) {
+		return $response->withJson(['success' => false, 'message' => 'Not found'], 404);
+	}
+
+	\PANDORA\System\AuthSecurityService::ensureSchema($Medoo->pdo);
+	$FileSystem->pruneExpiredDownloadTokens();
+
+	$stmt = $Medoo->pdo->prepare(
+		"SELECT file_path, download_name, mime_type
+		 FROM download_tokens
+		 WHERE token_hash = :th
+		   AND uid = :uid
+		   AND expires_at > NOW()
+		 LIMIT 1"
+	);
+	$stmt->execute([
+		':th' => hash('sha256', $rawToken),
+		':uid' => $user_id,
+	]);
+	$row = $stmt->fetch(\PDO::FETCH_ASSOC);
+	if (!is_array($row) || empty($row['file_path'])) {
+		return $response->withJson(['success' => false, 'message' => 'Download link expired or not found'], 404);
+	}
+
+	$downloadsRoot = realpath(\PANDORA\Helpers\Helpers::resolveRuntimePath($Config, 'downloads'));
+	$dataRoot = realpath((string) $Config->get('default.storage.local.data_path', ''));
+	$candidate = (string) $row['file_path'];
+	if (is_link($candidate) || !is_file($candidate)) {
+		return $response->withJson(['success' => false, 'message' => 'File not found'], 404);
+	}
+	$realFile = realpath($candidate);
+	$inDownloads = ($realFile !== false && $downloadsRoot !== false && strpos($realFile, $downloadsRoot . DIRECTORY_SEPARATOR) === 0);
+	$inData = ($realFile !== false && $dataRoot !== false && strpos($realFile, $dataRoot . DIRECTORY_SEPARATOR) === 0);
+	if (!$inDownloads && !$inData) {
+		return $response->withJson(['success' => false, 'message' => 'Access denied'], 403);
+	}
+
+	$fh = @fopen($realFile, 'rb');
+	if ($fh === false) {
+		return $response->withJson(['success' => false, 'message' => 'Unable to read file'], 500);
+	}
+	$safeName = \PANDORA\System\FileSystem::sanitizeDownloadFilename((string) ($row['download_name'] ?? 'download.tar.gz'));
+	$fileSize = @filesize($realFile);
+	$stream = new \Slim\Http\Stream($fh);
+	$resp = $response
+		->withHeader('Content-Type', 'application/octet-stream')
+		->withHeader('Content-Disposition', 'attachment; filename="' . $safeName . '"')
+		->withHeader('X-Content-Type-Options', 'nosniff')
+		->withHeader('Cache-Control', 'private, no-store');
+	if (is_int($fileSize) && $fileSize >= 0) {
+		$resp = $resp->withHeader('Content-Length', (string) $fileSize);
+	}
+	return $resp->withBody($stream);
+});
+
+/**
+ * Registers a user-owned plots/export CSV artifact (strictly by objectHash verified via temp_artifacts
+ * or private uid_<uid> plots_cache subdir) into the caller's workspace (SEC-11).
  */
 $app->post('/backend/system/filesystem/local-upload', function (Request $request, Response $response, array $args) {
 	$success = false;
@@ -593,79 +596,122 @@ $app->post('/backend/system/filesystem/local-upload', function (Request $request
 	$details = null;
 
 	$Config = $this->get('Noodlehaus\Config');
+	$Medoo = $this->get('Medoo\Medoo');
 	$FileSystem = $this->get('PANDORA\System\FileSystem');
 	$UsersFiles = $this->get('PANDORA\Users\UsersFiles');
 	$ResumableUpload = $this->get('PANDORA\System\ResumableUpload');
 	$Helpers = $this->get('PANDORA\Helpers\Helpers');
 
 	$user_details = $request->getAttribute('user');
-	$user_id = $user_details['user_id'];
+	$user_id = (int) ($user_details['user_id'] ?? 0);
 
 	$body = $request->getParsedBody();
 	if (!is_array($body)) {
-		$raw_body = (string)$request->getBody();
+		$raw_body = (string) $request->getBody();
 		$decoded = json_decode($raw_body, true);
 		$body = is_array($decoded) ? $decoded : array();
 	}
 
-	$local_file_path = isset($body['local_file_path']) ? trim((string)$body['local_file_path']) : '';
-	$object_hash = isset($body['objectHash']) ? trim((string)$body['objectHash']) : '';
-	$new_file_name = isset($body['new_file_name']) ? trim((string)$body['new_file_name']) : '';
-
-	if ($local_file_path === '' && $object_hash !== '') {
-		if (strpos($object_hash, '..') === false && preg_match('/^[A-Za-z0-9_.-]+$/', $object_hash)) {
-			$salt = (string)$Config->get('default.salt');
-			$local_file_path = sys_get_temp_dir() . DIRECTORY_SEPARATOR . $salt . DIRECTORY_SEPARATOR . 'plots_cache' . DIRECTORY_SEPARATOR . basename($object_hash) . '.csv';
-		}
+	// Ignore raw client local_file_path completely (SEC-11)
+	$object_hash = isset($body['objectHash']) ? trim((string) $body['objectHash']) : '';
+	if ($object_hash === '' && isset($body['artifactToken'])) {
+		$object_hash = trim((string) $body['artifactToken']);
+	}
+	$new_file_name = '';
+	if (isset($body['fileName']) && is_string($body['fileName'])) {
+		$new_file_name = trim($body['fileName']);
+	} elseif (isset($body['new_file_name']) && is_string($body['new_file_name'])) {
+		$new_file_name = trim($body['new_file_name']);
 	}
 
-	$destination_directory = sys_get_temp_dir();
-	$resolved_tmp = realpath($destination_directory);
-	$resolved_local = $local_file_path !== '' ? realpath($local_file_path) : false;
+	$notFound = static function () use ($response) {
+		return $response->withJson(['success' => false, 'message' => ['artifact_not_found']], 404);
+	};
 
-	if ($resolved_local !== false && $resolved_tmp !== false && strpos($resolved_local, $resolved_tmp . DIRECTORY_SEPARATOR) === 0 && is_file($resolved_local)) {
-		if ($new_file_name === '') {
-			$new_file_name = basename($resolved_local);
-		}
-		$new_full_path = $destination_directory . DIRECTORY_SEPARATOR . uniqid('local_up_', true) . '_' . basename($resolved_local);
-		if (copy($resolved_local, $new_full_path)) {
-			$uploaded_path = $ResumableUpload->moveUploadedFile($new_full_path, $new_file_name);
-			if ($uploaded_path !== false) {
-				$success = true;
-			} else {
-				$message = ["local_file_copy_failed"];
-				if (file_exists($new_full_path)) {
-					@unlink($new_full_path);
-				}
+	if ($user_id <= 0 || !preg_match('/\A[A-Za-z0-9._-]{16,128}\z/', $object_hash) || strpos($object_hash, '..') !== false) {
+		return $notFound();
+	}
+
+	\PANDORA\System\AuthSecurityService::ensureSchema($Medoo->pdo);
+	$userPlotsDir = \PANDORA\Helpers\Helpers::resolveRuntimePath($Config, 'plots_cache/uid_' . $user_id);
+	$resolvedUserDir = realpath($userPlotsDir);
+	$resolved_local = false;
+
+	$stmt = $Medoo->pdo->prepare(
+		"SELECT file_path FROM temp_artifacts WHERE object_hash = :h AND uid = :uid AND expires_at > NOW() LIMIT 1"
+	);
+	$stmt->execute([':h' => $object_hash, ':uid' => $user_id]);
+	$artRow = $stmt->fetch(\PDO::FETCH_ASSOC);
+	if (is_array($artRow) && !empty($artRow['file_path'])) {
+		$cand = (string) $artRow['file_path'];
+		if (!is_link($cand) && is_file($cand)) {
+			$rc = realpath($cand);
+			$plotsRoot = realpath(\PANDORA\Helpers\Helpers::resolveRuntimePath($Config, 'plots_cache'));
+			if ($rc !== false && $plotsRoot !== false && strpos($rc, $plotsRoot . DIRECTORY_SEPARATOR) === 0) {
+				$resolved_local = $rc;
 			}
-		} else {
-			$message = ["local_file_copy_failed"];
 		}
-	} else {
-		$message = ["invalid_local_file_path"];
+	} elseif ($resolvedUserDir !== false) {
+		$fallbackCand = $resolvedUserDir . DIRECTORY_SEPARATOR . basename($object_hash) . '.csv';
+		if (!is_link($fallbackCand) && is_file($fallbackCand)) {
+			$mtime = @filemtime($fallbackCand);
+			$rc = realpath($fallbackCand);
+			if ($rc !== false && strpos($rc, $resolvedUserDir . DIRECTORY_SEPARATOR) === 0 && $mtime !== false && (time() - $mtime) <= 86400) {
+				$resolved_local = $rc;
+			}
+		}
 	}
 
-	if ($success === true) {
-		$details = $Helpers->validateCSVFileHeader($uploaded_path);
+	if ($resolved_local === false) {
+		return $notFound();
+	}
+	$srcExt = strtolower(pathinfo($resolved_local, PATHINFO_EXTENSION));
+	if (!in_array($srcExt, ['csv', 'tsv'], true)) {
+		return $notFound();
+	}
 
+	if ($new_file_name === '') {
+		$new_file_name = 'derived_dataset.' . $srcExt;
+	}
+	$parsedName = $ResumableUpload->parseAllowedFilename($new_file_name);
+	if ($parsedName === false || !in_array($parsedName['ext'], ['.csv', '.tsv'], true)) {
+		return $response->withJson(['success' => false, 'message' => ['invalid_file_name']], 400);
+	}
+
+	$stageDir = \PANDORA\Helpers\Helpers::resolveRuntimePath($Config, 'uploads/u_' . $user_id);
+	$new_full_path = $stageDir . DIRECTORY_SEPARATOR . 'local_up_' . bin2hex(random_bytes(8)) . $parsedName['ext'];
+	$renamed_path = null;
+	$gzipped_path = null;
+
+	try {
+		$in = @fopen($resolved_local, 'rb');
+		$out = @fopen($new_full_path, 'wb');
+		if ($in === false || $out === false) {
+			if (is_resource($in)) fclose($in);
+			if (is_resource($out)) fclose($out);
+			return $response->withJson(['success' => false, 'message' => ['local_file_copy_failed']], 500);
+		}
+		$copied = stream_copy_to_stream($in, $out, \PANDORA\System\ResumableUpload::MAX_TOTAL_BYTES + 1);
+		fclose($in);
+		fclose($out);
+		if ($copied === false || $copied > \PANDORA\System\ResumableUpload::MAX_TOTAL_BYTES) {
+			return $response->withJson(['success' => false, 'message' => ['local_file_copy_failed']], 400);
+		}
+
+		$uploaded_path = $ResumableUpload->moveUploadedFile($new_full_path, $parsedName['base'] . $parsedName['ext'], $user_id);
+		if ($uploaded_path === false) {
+			return $response->withJson(['success' => false, 'message' => ['local_file_copy_failed']], 400);
+		}
+
+		$details = $Helpers->validateCSVFileHeader($uploaded_path, false);
 		if (is_array($details) && count($details["message"]) === 0) {
 			$renamed_path = $Helpers->renamePathToHash($details);
 			$gzipped_path = $Helpers->compressPath($renamed_path);
-			$remote_path = $FileSystem->uploadFile($user_id, $gzipped_path, "uploads");
+			$remote_path = $FileSystem->uploadFile($user_id, $gzipped_path, "uploads", false);
 			$file_id = $UsersFiles->insertFileToDatabase($user_id, $details, $remote_path);
-
-			if (isset($uploaded_path) && is_string($uploaded_path) && file_exists($uploaded_path)) {
-				@unlink($uploaded_path);
-			}
-			if (file_exists($renamed_path)) {
-				@unlink($renamed_path);
-			}
-			if (file_exists($gzipped_path)) {
-				@unlink($gzipped_path);
-			}
-
 			$file_details = $UsersFiles->getFileDetails($file_id, ["id", "size", "display_filename", "extension", "mime_type", "item_type"], true);
 			if ($file_details !== false) {
+				$success = true;
 				$message = array(
 					"id" => $file_details["id"],
 					"size" => $file_details["size"],
@@ -679,7 +725,7 @@ $app->post('/backend/system/filesystem/local-upload', function (Request $request
 					? sprintf(' (%d samples x %d columns)', (int) $details['rows_total'], (int) $details['columns_total'])
 					: '';
 				$this->get('PANDORA\System\UserActivityLogger')->log(
-					(int) $user_id,
+					$user_id,
 					'api-backend',
 					'SUCCESS',
 					sprintf('Saved derived cohort dataset "%s" (#%d)%s to workspace', $dispName, (int) $file_details["id"], $dimTxt),
@@ -689,10 +735,12 @@ $app->post('/backend/system/filesystem/local-upload', function (Request $request
 				);
 			}
 		} else {
-			$success = false;
 			$message = is_array($details) ? $details["message"] : ["file_processing_error"];
-			if (isset($uploaded_path) && is_string($uploaded_path) && file_exists($uploaded_path)) {
-				@unlink($uploaded_path);
+		}
+	} finally {
+		foreach ([$new_full_path, $uploaded_path, $renamed_path, $gzipped_path] as $tmpP) {
+			if (is_string($tmpP) && $tmpP !== '' && (is_file($tmpP) || is_link($tmpP))) {
+				@unlink($tmpP);
 			}
 		}
 	}
@@ -824,37 +872,47 @@ $app->get('/backend/system/filesystem/delete/{submitData:.*}', function (Request
 	if (isset($submitData['selectedFiles'])) {
 		foreach ($submitData['selectedFiles'] as $selectedFilesKey => $selectedFilesValue) {
 
-			$fileID = (int) $selectedFilesValue['fileId'];
-			$fileType = (int) $selectedFilesValue['item_type']; // 1 - file, 3 - directory
+			$fileID = (int) ($selectedFilesValue['fileId'] ?? 0);
+			// Always read authoritative item_type and file_path from DB (never trust client item_type, SEC-12)
+			$file_details = ($fileID > 0) ? $UsersFiles->getFileDetails($fileID, ["uid", "file_path", "item_type"], false) : false;
+			$expectedPrefix = 'users/' . (int) $user_id . '/';
+			$storedPath = is_array($file_details) ? (string) ($file_details['file_path'] ?? '') : '';
+			$pathSafe = ($storedPath !== '' && strpos($storedPath, $expectedPrefix) === 0 && strpos($storedPath, '..') === false && strpos($storedPath, "\0") === false);
 
-			$file_details = $UsersFiles->getFileDetails($fileID, ["uid", "file_path"], false);
-
-			if (is_array($file_details) && isset($file_details["uid"]) && $user_id == $file_details["uid"]) {
-
-				if($fileType === 1){
-					$message = $FileSystem->deleteFileByID($fileID, $file_details["file_path"]);	
-				}else if($fileType === 3){
-					
-					$selectedDirectory = $file_details["file_path"];
+			if (is_array($file_details) && isset($file_details["uid"]) && (int) $user_id === (int) $file_details["uid"] && $pathSafe) {
+				$fileType = (int) ($file_details["item_type"] ?? 0);
+				if ($fileType === 1 || $fileType === 2) {
+					$message = $FileSystem->deleteFileByID($fileID, $storedPath);
+				} else if ($fileType === 3) {
+					$selectedDirectory = rtrim($storedPath, '/');
 					$data = $UsersFiles->getAllFilesByUserID($user_id, $selectedDirectory, false, "DESC", "id", true);
 
-					// Remove item if current path is not the root item path
-					foreach ($data as $item_id => $item){
-						if((int)$item['item_type'] === 1){
-							$item_directory_prefix = pathinfo($item['file_path'], PATHINFO_DIRNAME);	
-						}else if((int)$item['item_type'] === 3){
-							$item_directory_prefix = $item['file_path'];
+					foreach ($data as $item_id => $item) {
+						$itemPath = (string) ($item['file_path'] ?? '');
+						if (strpos($itemPath, $expectedPrefix) !== 0 || strpos($itemPath, '..') !== false) {
+							unset($data[$item_id]);
+							continue;
+						}
+						if ((int) $item['item_type'] === 1 || (int) $item['item_type'] === 2) {
+							$item_directory_prefix = pathinfo($itemPath, PATHINFO_DIRNAME);
+						} else if ((int) $item['item_type'] === 3) {
+							$item_directory_prefix = rtrim($itemPath, '/');
+						} else {
+							unset($data[$item_id]);
+							continue;
 						}
 
-						if($selectedDirectory !== $item_directory_prefix){
+						if ($selectedDirectory !== $item_directory_prefix) {
 							unset($data[$item_id]);
 						}
 					}
 
 					foreach ($data as $item) {
-						$message = $FileSystem->deleteFileByID($item["id"], $item["file_path"]);	
+						$message = $FileSystem->deleteFileByID((int) $item["id"], (string) $item["file_path"]);
 					}
 					$message = true;
+				} else {
+					$message = false;
 				}
 				
 
@@ -941,24 +999,42 @@ $app->get('/backend/system/filesystem/download/{submitData:.*}', function (Reque
         switch ($downloadType) {
             case 'queue':
                 $recordDetails = $DatasetQueue->getDetailsByID($recordID, $user_id);
+                if (!is_array($recordDetails) || empty($recordDetails['id'])) {
+                    return $response->withJson(["success" => false, "message" => "Access denied or queue not found."], 403);
+                }
                 $queueID = $recordDetails["id"];
                 break;
 
             case 'resample':
                 $recordDetails = $DatasetResamples->getDetailsByID($recordID, $user_id);
+                if (!is_array($recordDetails) || empty($recordDetails['queueID'])) {
+                    return $response->withJson(["success" => false, "message" => "Access denied or resample not found."], 403);
+                }
                 $queueID = $recordDetails["queueID"];
                 break;
 
             case 'models':
                 $recordDetails = $Models->getDetailsByID($recordID, $user_id);
+                if (!is_array($recordDetails) || empty($recordDetails)) {
+                    return $response->withJson(["success" => false, "message" => "Access denied or model not found."], 403);
+                }
                 break;
 
             case 'userFile':
-                // For user files, recordID might be an array or a single ID
-                if (is_array($recordID)) {
-                    $downloadIDs = $recordID;
-                } else {
-                    $downloadIDs = [$recordID];
+                // Strictly verify ownership of every requested userFile ID (SEC-08)
+                $rawIds = is_array($recordID) ? $recordID : [$recordID];
+                $AdminService = $this->get('PANDORA\System\AdminService');
+                $isAdmin = $AdminService->isGlobalAdmin((int) $user_id);
+                $downloadIDs = [];
+                foreach ($rawIds as $rid) {
+                    $fid = (int) $rid;
+                    if ($fid <= 0 || (!$isAdmin && !$UsersFiles->isOwner((int) $user_id, $fid))) {
+                        return $response->withJson(["success" => false, "message" => "Access denied for requested file."], 403);
+                    }
+                    $downloadIDs[] = $fid;
+                }
+                if (count($downloadIDs) === 0) {
+                    return $response->withJson(["success" => false, "message" => "No valid file IDs provided."], 400);
                 }
                 break;
 
@@ -1054,21 +1130,40 @@ $app->get('/backend/system/filesystem/download/{submitData:.*}', function (Reque
                     }
                 }
 
-                // Compress the file for download
-                $this->get('Monolog\Logger')->info("Compressing file for download: " . $fileInput);
-                $download_url = $FileSystem->compressFileOrDirectory($fileInput, $display_filename);
+                // Compress the file safely into private per-user runtime storage with a short-lived auth token (SEC-01, SEC-04)
+                $download_url = $FileSystem->compressFileOrDirectory($fileInput, $display_filename, (int) $user_id);
 
-                if ($download_url !== false) {
-                    $local_download_url = $backend_server_url . "/backend/system/filesystem/local-upload/" . urlencode(base64_encode($fileInput)) . "/" . urlencode(base64_encode($download_filename));
-                    if (!empty($user_details['session_id']) && ($user_details['auth_type'] ?? 'session') === 'session') {
-                        $local_download_url .= "?HTTP_X_TOKEN=" . urlencode($user_details['session_id']);
+                $localObjectHash = null;
+                if ($download_url !== false && is_string($fileInput) && is_file($fileInput) && !is_link($fileInput)) {
+                    if (strtolower(pathinfo($download_filename, PATHINFO_EXTENSION)) === 'csv') {
+                        $userPlotsDir = \PANDORA\Helpers\Helpers::resolveRuntimePath($config, 'plots_cache/uid_' . (int) $user_id);
+                        $artHash = 'dl_' . bin2hex(random_bytes(20));
+                        $artPath = $userPlotsDir . DIRECTORY_SEPARATOR . $artHash . '.csv';
+                        if (@copy($fileInput, $artPath)) {
+                            @chmod($artPath, 0640);
+                            $Medoo = $this->get('Medoo\Medoo');
+                            \PANDORA\System\AuthSecurityService::ensureSchema($Medoo->pdo);
+                            $insArt = $Medoo->pdo->prepare(
+                                "INSERT INTO temp_artifacts (object_hash, uid, file_path, mime_type, expires_at, created_at)
+                                 VALUES (:h, :uid, :fp, 'text/csv', DATE_ADD(NOW(), INTERVAL 3600 SECOND), NOW())"
+                            );
+                            $insArt->execute([':h' => $artHash, ':uid' => (int) $user_id, ':fp' => realpath($artPath) ?: $artPath]);
+                            $localObjectHash = $artHash;
+                        }
                     }
+                    @unlink($fileInput);
 
-                    $downloadLinks[] = [
-                        "filename" => $display_filename,
+                    $linkEntry = [
+                        "filename" => \PANDORA\System\FileSystem::sanitizeDownloadFilename($display_filename),
                         "download_url" => $download_url,
-                        "local_download_url" => $local_download_url
+                        "local_download_url" => $download_url,
                     ];
+                    if ($localObjectHash !== null) {
+                        $linkEntry["objectHash"] = $localObjectHash;
+                    }
+                    $downloadLinks[] = $linkEntry;
+                } elseif (is_string($fileInput) && is_file($fileInput)) {
+                    @unlink($fileInput);
                 }
             }
         }
@@ -1357,20 +1452,32 @@ $app->post('/backend/system/filesystem/clean-file', function (Request $request, 
     $origStem = (string) ($fileRecord['display_filename'] ?? 'dataset');
     $defaultStem = $origStem . '_cleaned';
     $rawOut = (isset($body['output_filename']) && is_string($body['output_filename'])) ? trim($body['output_filename']) : '';
+    if ($rawOut !== '') {
+        // Strictly reject shell metacharacters, path separators, leading dashes, and traversal (SEC-04)
+        if (
+            strpos($rawOut, '..') !== false ||
+            strpos($rawOut, '/') !== false ||
+            strpos($rawOut, '\\') !== false ||
+            strpos($rawOut, "\0") !== false ||
+            !preg_match('/\A[A-Za-z0-9][A-Za-z0-9._-]{0,159}\z/', $rawOut)
+        ) {
+            return $response->withJson(['success' => false, 'message' => 'Invalid output filename. Use only letters, numbers, dots, hyphens, and underscores.'], 400);
+        }
+    }
     $candidate = ($rawOut !== '') ? $rawOut : $defaultStem;
     $candidate = basename(str_replace('\\', '/', $candidate));
-    $candidate = (string) preg_replace('/[\x00-\x1F\x7F\/\\\\:*?"<>|]+/', '_', $candidate);
     $candidate = (string) preg_replace('/(?:\.tar\.gz|\.(?:csv|tsv|txt|xlsx|xls))$/i', '', $candidate);
-    $candidate = trim($candidate, " .");
-    if ($candidate === '' || $candidate === '.' || $candidate === '..') {
-        $fallback = (string) preg_replace('/[\x00-\x1F\x7F\/\\\\:*?"<>|]+/', '_', $defaultStem);
-        $fallback = trim($fallback, " .");
+    $candidate = (string) preg_replace('/[^A-Za-z0-9._-]+/', '_', $candidate);
+    $candidate = ltrim(trim($candidate, " ."), '-');
+    if ($candidate === '' || $candidate === '.' || $candidate === '..' || strpos($candidate, '..') !== false) {
+        $fallback = (string) preg_replace('/[^A-Za-z0-9._-]+/', '_', $defaultStem);
+        $fallback = ltrim(trim($fallback, " ."), '-');
         $candidate = ($fallback !== '' && $fallback !== '.' && $fallback !== '..') ? $fallback : 'dataset_cleaned';
     }
-    if (strlen($candidate) > 180) {
-        $candidate = substr($candidate, 0, 180);
+    if (strlen($candidate) > 155) {
+        $candidate = substr($candidate, 0, 155);
     }
-    if (substr($candidate, 0, 10) === 'genSysFile') {
+    if (stripos($candidate, 'genSysFile') === 0) {
         $candidate = 'cleaned_' . $candidate;
     }
 
@@ -1395,7 +1502,8 @@ $app->post('/backend/system/filesystem/clean-file', function (Request $request, 
         $finalStem = $candidate . '_' . $suffix;
     }
 
-    $tmpDir = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'pandora_doctor_' . bin2hex(random_bytes(8));
+    $tmpBase = \PANDORA\Helpers\Helpers::resolveRuntimePath($this->get('Noodlehaus\Config'), 'extract');
+    $tmpDir = $tmpBase . DIRECTORY_SEPARATOR . 'pandora_doctor_' . bin2hex(random_bytes(8));
     if (!@mkdir($tmpDir, 0700, true) && !is_dir($tmpDir)) {
         return $response->withJson(['success' => false, 'message' => 'Failed to create temporary working directory.'], 500);
     }

@@ -80,15 +80,24 @@ normalize_clustering_settings <- function(settings, default_space_mode = "embedd
     if (is_var_empty(settings$knn_clusters) == TRUE) {
         settings$knn_clusters <- as.integer(default_knn)
     } else {
-        settings$knn_clusters <- max(2L, suppressWarnings(as.integer(settings$knn_clusters)[1L]))
+        settings$knn_clusters <- suppressWarnings(as.integer(settings$knn_clusters)[1L])
         if (is.na(settings$knn_clusters)) settings$knn_clusters <- as.integer(default_knn)
+        settings$knn_clusters <- max(2L, min(500L, settings$knn_clusters))
     }
 
     if (is_var_empty(settings$resolution_increments) == TRUE) {
         settings$resolution_increments <- c(0.05, 0.1, 0.2, 0.4)
+    } else {
+        ri <- suppressWarnings(as.numeric(unlist(settings$resolution_increments)))
+        ri <- unique(ri[is.finite(ri) & ri >= 0.001 & ri <= 5.0])
+        settings$resolution_increments <- if (length(ri) > 0L) utils::head(ri, 10L) else c(0.05, 0.1, 0.2, 0.4)
     }
     if (is_var_empty(settings$min_modularities) == TRUE) {
         settings$min_modularities <- c(0.4, 0.6, 0.8)
+    } else {
+        mm <- suppressWarnings(as.numeric(unlist(settings$min_modularities)))
+        mm <- unique(mm[is.finite(mm) & mm >= 0 & mm <= 1])
+        settings$min_modularities <- if (length(mm) > 0L) utils::head(mm, 8L) else c(0.4, 0.6, 0.8)
     }
     if (is_var_empty(settings$target_clusters_range) == TRUE) {
         settings$target_clusters_range <- c(3, 6)
@@ -104,10 +113,13 @@ normalize_clustering_settings <- function(settings, default_space_mode = "embedd
     }
     if (is_var_empty(settings$selectedPackages) == TRUE) {
         settings$selectedPackages <- c("rf", "ranger", "rpart", "glmnet", "naive_bayes", "lda")
+    } else {
+        sp <- unique(trimws(as.character(unlist(settings$selectedPackages))))
+        sp <- sp[!is.na(sp) & grepl("^[A-Za-z0-9._-]+$", sp)]
+        settings$selectedPackages <- if (length(sp) > 0L) utils::head(sp, 12L) else c("naive_bayes", "rpart")
     }
-    if (is_var_empty(settings$trainingTimeout) == TRUE) {
-        settings$trainingTimeout <- 360
-    }
+    raw_tt_cl <- suppressWarnings(as.numeric(if (is_var_empty(settings$trainingTimeout)) 120 else settings$trainingTimeout)[1L])
+    settings$trainingTimeout <- if (is.na(raw_tt_cl) || !is.finite(raw_tt_cl) || raw_tt_cl <= 0) 120 else min(120, max(5, raw_tt_cl))
     if (is_var_empty(settings$clustLinkage) == TRUE) {
         settings$clustLinkage <- "ward.D2"
     }
@@ -526,12 +538,19 @@ auto_simon_ml_shared <- function(dataset_ml, settings, manage_cluster = TRUE) {
     if (is_var_empty(settings$seed) == TRUE || !is.numeric(settings$seed)) settings$seed <- 1337
     set.seed(settings$seed)
     if (is_var_empty(settings$outcome) == TRUE) settings$outcome <- "immunaut"
+    settings$outcome <- as.character(settings$outcome)[1L]
+    if (is.na(settings$outcome) || !grepl("^[A-Za-z0-9_.]+$", settings$outcome)) {
+        stop("Invalid outcome column identifier.")
+    }
     if (is_var_empty(settings$selectedColumnsSIMON) == TRUE) settings$selectedColumnsSIMON <- NULL
     if (is_var_empty(settings$excludedColumns) == TRUE) settings$excludedColumns <- NULL
-    if (is_var_empty(settings$trainingTimeout) == TRUE) settings$trainingTimeout <- 180
+    raw_tt_s <- suppressWarnings(as.numeric(if (is_var_empty(settings$trainingTimeout)) 120 else settings$trainingTimeout)[1L])
+    settings$trainingTimeout <- if (is.na(raw_tt_s) || !is.finite(raw_tt_s) || raw_tt_s <= 0) 120 else min(120, max(5, raw_tt_s))
     if (is_var_empty(settings$preProcessDataset) == TRUE || is.logical(settings$preProcessDataset)) settings$preProcessDataset <- NULL
     if (is_var_empty(settings$selectedPartitionSplit) == TRUE) settings$selectedPartitionSplit <- 0.7
     if (is_var_empty(settings$selectedPackages) == TRUE) settings$selectedPackages <- c("naive_bayes", "rpart")
+    sp_s <- unique(trimws(as.character(unlist(settings$selectedPackages))))
+    settings$selectedPackages <- utils::head(sp_s[!is.na(sp_s) & grepl("^[A-Za-z0-9._-]+$", sp_s)], 12L)
 
     if (!settings$outcome %in% colnames(dataset_ml)) {
         stop(paste("Outcome column", settings$outcome, "not found in the dataset."))
@@ -624,7 +643,10 @@ auto_simon_ml_shared <- function(dataset_ml, settings, manage_cluster = TRUE) {
 
     model_list <- list()
     train_metric <- if (is_binary_classification) "ROC" else "AUC"
-    train_formula <- stats::as.formula(paste0("`", settings$outcome, "` ~ ."))
+    if (!grepl("^[A-Za-z0-9_.]+$", settings$outcome) || !(settings$outcome %in% colnames(dataset_ml))) {
+        stop("Invalid outcome column identifier for model training formula.")
+    }
+    train_formula <- stats::as.formula(bquote(.(as.name(settings$outcome)) ~ .), env = environment())
 
     for (model_name in settings$selectedPackages) {
         tryCatch({
@@ -830,6 +852,7 @@ run_editing_clustering <- function(info_df, cluster_coords, emb_2d, dim1_col, di
             ds_ml$pandora_cluster <- in_range[[i]]$info.norm$pandora_cluster
             ds_ml <- dplyr::rename(ds_ml, immunaut = pandora_cluster)
             ds_ml <- ds_ml[, c("immunaut", setdiff(names(ds_ml), "immunaut")), drop = FALSE]
+            settings$outcome <- "immunaut"
             ml_res <- tryCatch(auto_simon_ml_shared(ds_ml, settings, manage_cluster = FALSE), error = function(e) NULL)
             if (!is.null(ml_res) && length(ml_res$models) > 0L) {
                 vals <- vapply(ml_res$models, function(mm) {

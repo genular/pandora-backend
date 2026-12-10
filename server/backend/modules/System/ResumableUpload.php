@@ -4,25 +4,33 @@
  * @Author: LogIN-
  * @Date:   2018-04-03 12:22:33
  * @Last Modified by:   LogIN-
- * @Last Modified time: 2019-03-27 14:36:10
+ * @Last Modified time: 2026-12-09 00:00:00
  */
 namespace PANDORA\System;
-use Noodlehaus\Config as Config;
 
-// PSR 7 standard.
+use Noodlehaus\Config as Config;
 use \Medoo\Medoo;
 use \Monolog\Logger;
 use \PANDORA\Helpers\Helpers as Helpers;
 
+/**
+ * Hardened chunked & single-file upload handler (SEC-05, SEC-06, SEC-13, SEC-22).
+ * Enforces strict dzuuid allowlist, per-user upload jails inside PANDORA's private runtime dir,
+ * strict extension allowlist, streaming chunk reassembly, and stale chunk pruning.
+ */
 class ResumableUpload {
+	public const MAX_CHUNKS = 2048;
+	public const MAX_CHUNK_BYTES = 134217728; // 128 MB
+	public const MAX_TOTAL_BYTES = 1073741824; // 1 GB
+	public const ALLOWED_EXTENSIONS = ['.csv', '.tsv', '.txt', '.xlsx', '.xls', '.csv.gz', '.tsv.gz', '.fcs'];
+
 	protected $database;
 	protected $logger;
 	protected $Config;
 	protected $Helpers;
 
 	protected $errors = [];
-	// Used for saving temporary uploaded files
-	private $temp_dir = "/tmp";
+	private $temp_dir;
 
 	public function __construct(
 		Medoo $database,
@@ -34,207 +42,395 @@ class ResumableUpload {
 		$this->logger = $logger;
 		$this->Config = $Config;
 		$this->Helpers = $Helpers;
-
-		$this->temp_dir = sys_get_temp_dir() . "/" . $this->Config->get('default.salt') . "/uploads";
-
-		$this->logger->addDebug("==> INFO: PANDORA\System\ResumableUpload constructed: " . $this->temp_dir);
-		// Create temporary directory if it doesn't exists
-		if (!file_exists($this->temp_dir)) {
-			$check = $this->Helpers->createDirectory($this->temp_dir);
-			$this->logger->addInfo("==> INFO: PANDORA\System\ResumableUpload created directory: " . $check);
-		}
+		$this->temp_dir = Helpers::resolveRuntimePath($this->Config, 'uploads');
 	}
+
+	public function getErrors(): array {
+		return is_array($this->errors) ? $this->errors : [$this->errors];
+	}
+
 	/**
-	 * Moves the uploaded file to the upload directory and assigns it a unique name
-	 * to avoid overwriting an existing uploaded file.
-	 * @param file $uploaded file uploaded file to move
+	 * Resolve sanitized base name and allowed compound extension (blocks .tar.gz, .tgz, .tar, .php, genSysFile prefix).
+	 *
+	 * @return array{base: string, ext: string}|false
 	 */
-	function moveUploadedFile($tmp_file_path, $filename) {
-		$filename = $this->Helpers->sanitizeFileName($filename); # remove problematic symbols
-
-		$info = pathinfo($filename);
-		$extension = isset($info['extension']) ? '.' . strtolower($info['extension']) : '';
-		$filename = $info['filename'];
-
-		$saveName = $this->getNextAvailableFilename($this->temp_dir, $filename, $extension);
-		$savePath = $this->temp_dir . "/" . $saveName . $extension;
-		
-		$this->logger->addInfo("==> INFO: PANDORA\System\ResumableUpload move_uploaded_file: " . $tmp_file_path. " - " . $savePath);
-
-	    // Use `is_uploaded_file` to check if the file was uploaded via HTTP POST
-	    if (is_uploaded_file($tmp_file_path)) {
-	        // If true, use `move_uploaded_file` to securely move the uploaded file
-	        $resp = move_uploaded_file($tmp_file_path, $savePath);
-	    } else {
-	        // For files not uploaded via HTTP POST, use `rename` to move the file
-	        $resp = rename($tmp_file_path, $savePath);
-	    }
-		if ($resp) {
-			$this->logger->addInfo("==> INFO: PANDORA\System\ResumableUpload file moved: " . $resp);
-			// Read data with file_get_contents then use mb_convert_encoding to convert to UTF-8
-			$fileContent = file_get_contents($savePath);
-			$fileContent = mb_convert_encoding($fileContent, "UTF-8", "auto");
-			file_put_contents($savePath, $fileContent);
-
-			return $savePath;
-		} else {
-			$this->logger->addInfo("==> INFO: PANDORA\System\ResumableUpload file not moved: " . $resp);
+	public function parseAllowedFilename(string $rawFilename) {
+		$rawBase = basename(str_replace('\\', '/', $rawFilename));
+		if ($rawBase === '' || strpos($rawBase, "\0") !== false) {
 			return false;
 		}
-	} 
-
-	/**
-	 * [resumableUpload description]
-	 * @param  [string] $tmp_file_path [description]
-	 * @param  [string] $filename      [description]
-	 * @param  [array] $post          [description]
-	 * @return [array]                [description]
-	 */
-	public function resumableUpload($tmp_file_path, $filename, $post) {
-		$successes = array();
-		$warnings = array();
-
-		$identifier = (isset($post['dzuuid'])) ? trim($post['dzuuid']) : '';
-		$file_chunks_folder = $this->temp_dir . "/" . $identifier;
-		if (!is_dir($file_chunks_folder)) {
-			$this->Helpers->createDirectory($file_chunks_folder);
-			$this->logger->addInfo("==> INFO: PANDORA\System\ResumableUpload created file_chunks_folder: " . $file_chunks_folder);
+		if (stripos($rawBase, 'genSysFile') === 0) {
+			return false;
 		}
-
-		$filename = $this->Helpers->sanitizeFileName($filename); # remove problematic symbols
-
-		$info = pathinfo($filename);
-		$extension = isset($info['extension']) ? '.' . strtolower($info['extension']) : '';
-		$filename = $info['filename'];
-		$totalSize = (isset($post['dztotalfilesize'])) ? (int) $post['dztotalfilesize'] : 0;
-		$totalChunks = (isset($post['dztotalchunkcount'])) ? (int) $post['dztotalchunkcount'] : 0;
-		$chunkInd = (isset($post['dzchunkindex'])) ? (int) $post['dzchunkindex'] : 0;
-		$chunkSize = (isset($post['dzchunksize'])) ? (int) $post['dzchunksize'] : 0;
-		$startByte = (isset($post['dzchunkbyteoffset'])) ? (int) $post['dzchunkbyteoffset'] : 0;
-		$chunk_file = "$file_chunks_folder/{$filename}.part{$chunkInd}";
-
-		if (!move_uploaded_file($tmp_file_path, $chunk_file)) {
-			$this->errors[] = array('text' => 'Move error', 'name' => $filename, 'index' => $chunkInd);
+		$sanitized = $this->Helpers->sanitizeFileName($rawBase);
+		if ($sanitized === '' || stripos($sanitized, 'gensysfile') === 0) {
+			return false;
 		}
-
-		if (count($this->errors) == 0 and $new_path = $this->checkAllParts($file_chunks_folder,
-			$filename,
-			$extension,
-			$totalSize,
-			$totalChunks,
-			$successes, $warnings)) {
-			return array('final' => true, 'path' => $new_path, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings);
+		$lower = strtolower($sanitized);
+		// Reject tarball uploads outright so raw archives are never extracted downstream (SEC-06)
+		if (preg_match('/\.(?:tar|tgz|tar\.gz|tar\.bz2|tar\.xz|tbz2|txz)\z/', $lower)) {
+			return false;
 		}
-
-		return array('final' => false, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings);
-	}
-
-	/**
-	 * [checkAllParts description]
-	 * @param  [type] $file_chunks_folder [description]
-	 * @param  [type] $filename           [description]
-	 * @param  [type] $extension          [description]
-	 * @param  [type] $totalSize          [description]
-	 * @param  [type] $totalChunks        [description]
-	 * @param  [type] &$successes         [description]
-	 * @param  [type] &$warnings          [description]
-	 * @return [type]                     [description]
-	 */
-	public function checkAllParts($file_chunks_folder,
-		$filename,
-		$extension,
-		$totalSize,
-		$totalChunks,
-		&$successes, &$warnings) {
-		// reality: count all the parts of this file
-		$parts = glob("$file_chunks_folder/*");
-		$successes[] = count($parts) . " of $totalChunks parts done so far in $file_chunks_folder";
-
-		// check if all the parts present, and create the final destination file
-		if (count($parts) == $totalChunks) {
-			$loaded_size = 0;
-
-			foreach ($parts as $file) {
-				$loaded_size += filesize($file);
-			}
-
-			if ($loaded_size >= $totalSize and $new_path = $this->createFileFromChunks(
-				$file_chunks_folder,
-				$filename,
-				$extension,
-				$totalSize,
-				$totalChunks,
-				$successes, $warnings) and count($this->errors) == 0) {
-				$this->cleanUp($file_chunks_folder);
-
-				return $new_path;
+		$matchedExt = '';
+		foreach (self::ALLOWED_EXTENSIONS as $ext) {
+			if (substr($lower, -strlen($ext)) === $ext) {
+				if (strlen($ext) > strlen($matchedExt)) {
+					$matchedExt = $ext;
+				}
 			}
 		}
-		return false;
+		if ($matchedExt === '') {
+			return false;
+		}
+		$base = trim(substr($sanitized, 0, strlen($sanitized) - strlen($matchedExt)), '.-_');
+		$base = preg_replace('/[^a-z0-9._-]/i', '_', $base);
+		if ($base === '' || strlen($base) > 150 || stripos($base, 'gensysfile') === 0) {
+			return false;
+		}
+		return ['base' => $base, 'ext' => $matchedExt];
 	}
 
-	/**
-	 * [cleanUp description]
-	 * @param  [type] $file_chunks_folder [description]
-	 * @return [type]                     [description]
-	 */
-	public function cleanUp($file_chunks_folder) {
-		// rename the temporary directory (to avoid access from other concurrent chunks uploads) and than delete it
-		if (rename($file_chunks_folder, $file_chunks_folder . '_UNUSED')) {
-			$this->Helpers->rrmdir($file_chunks_folder . '_UNUSED');
-		} else {
-			$this->Helpers->rrmdir($file_chunks_folder);
+	private function resolveUserBaseDir(int $uid): ?string {
+		$sub = ($uid > 0) ? ('u_' . $uid) : 'u_0';
+		$dir = $this->temp_dir . '/' . $sub;
+		if (!is_dir($dir) && !$this->Helpers->createDirectory($dir)) {
+			return null;
+		}
+		$realBase = realpath($this->temp_dir);
+		$realUser = realpath($dir);
+		if ($realBase === false || $realUser === false || strpos($realUser, $realBase . DIRECTORY_SEPARATOR) !== 0) {
+			return null;
+		}
+		$this->maybePruneStaleUploads($realUser);
+		return $realUser;
+	}
+
+	private function maybePruneStaleUploads(string $userDir): void {
+		try {
+			if (random_int(1, 25) !== 1) {
+				return;
+			}
+			$cutoff = time() - 86400;
+			$entries = @scandir($userDir);
+			if (!is_array($entries)) {
+				return;
+			}
+			foreach ($entries as $entry) {
+				if ($entry === '.' || $entry === '..') {
+					continue;
+				}
+				$full = $userDir . DIRECTORY_SEPARATOR . $entry;
+				$mtime = @filemtime($full);
+				if ($mtime !== false && $mtime < $cutoff) {
+					if (!is_link($full) && is_dir($full)) {
+						$this->Helpers->rrmdir($full);
+					} else {
+						@unlink($full);
+					}
+				}
+			}
+		} catch (\Throwable $ignored) {
 		}
 	}
 
 	/**
-	 * Check if all the parts exist, and
-	 * gather all the parts of the file together
-	 * @param string $file_chunks_folder - the temporary directory holding all the parts of the file
-	 * @param string $fileName - the original file name
-	 * @param string $totalSize - original file size (in bytes)
+	 * Stream a .csv.gz or .tsv.gz single-member gzip file to a plain sibling file with decompressed byte cap.
 	 */
-	public function createFileFromChunks($file_chunks_folder, $fileName, $extension, $total_size, $total_chunks,
-		&$successes, &$warnings) {
-		$saveName = $this->getNextAvailableFilename($this->temp_dir, $fileName, $extension);
+	private function gunzipSingleMember(string $gzPath, string $plainPath, int $maxBytes = 2147483648): bool {
+		$in = @gzopen($gzPath, 'rb');
+		if ($in === false) {
+			return false;
+		}
+		$out = @fopen($plainPath, 'wb');
+		if ($out === false) {
+			gzclose($in);
+			return false;
+		}
+		$written = 0;
+		$ok = true;
+		while (!gzeof($in)) {
+			$buf = gzread($in, 65536);
+			if ($buf === false) {
+				$ok = false;
+				break;
+			}
+			$len = strlen($buf);
+			if ($len > 0) {
+				$written += $len;
+				if ($written > $maxBytes) {
+					$ok = false;
+					break;
+				}
+				if (fwrite($out, $buf) !== $len) {
+					$ok = false;
+					break;
+				}
+			}
+		}
+		gzclose($in);
+		fclose($out);
+		@unlink($gzPath);
+		if (!$ok || $written === 0) {
+			@unlink($plainPath);
+			return false;
+		}
+		@chmod($plainPath, 0660);
+		return true;
+	}
 
+	/**
+	 * Moves a single uploaded file into the caller's isolated upload directory.
+	 */
+	public function moveUploadedFile($tmp_file_path, $filename, int $uid = 0) {
+		$parsed = $this->parseAllowedFilename((string) $filename);
+		if ($parsed === false) {
+			$this->errors[] = 'Unsupported or invalid file extension.';
+			return false;
+		}
+		$userDir = $this->resolveUserBaseDir($uid);
+		if ($userDir === null) {
+			$this->errors[] = 'Upload staging directory unavailable.';
+			return false;
+		}
+		$size = @filesize($tmp_file_path);
+		if ($size === false || $size > self::MAX_TOTAL_BYTES) {
+			$this->errors[] = 'Uploaded file exceeds maximum allowed size.';
+			return false;
+		}
+
+		$base = $parsed['base'];
+		$extension = $parsed['ext'];
+		$saveName = $this->getNextAvailableFilename($userDir, $base, $extension);
 		if (!$saveName) {
 			return false;
 		}
+		$savePath = $userDir . '/' . $saveName . $extension;
 
-		$fp = fopen($this->temp_dir . "/" . $saveName . $extension, 'w');
-		if ($fp === false) {
-			$this->errors[] = 'cannot create the destination file';
-			$this->logger->addInfo("==> INFO: PANDORA\System\ResumableUpload - Cannot create the destination file");
+		if (is_uploaded_file($tmp_file_path)) {
+			$resp = move_uploaded_file($tmp_file_path, $savePath);
+		} else {
+			$resp = !is_link($tmp_file_path) && rename($tmp_file_path, $savePath);
+		}
+		if (!$resp) {
 			return false;
 		}
+		@chmod($savePath, 0660);
 
-		for ($i = 0; $i < $total_chunks; $i++) {
-			fwrite($fp, file_get_contents($file_chunks_folder . '/' . $fileName . '.part' . $i));
+		if ($extension === '.csv.gz' || $extension === '.tsv.gz') {
+			$plainExt = substr($extension, 0, -3);
+			$plainName = $this->getNextAvailableFilename($userDir, $base, $plainExt);
+			if (!$plainName) {
+				@unlink($savePath);
+				return false;
+			}
+			$plainPath = $userDir . '/' . $plainName . $plainExt;
+			if (!$this->gunzipSingleMember($savePath, $plainPath)) {
+				$this->errors[] = 'Invalid or oversized gzip file.';
+				return false;
+			}
+			$savePath = $plainPath;
+			$extension = $plainExt;
 		}
-		fclose($fp);
 
-		return $this->temp_dir . "/" . $saveName . $extension;
+		if (in_array($extension, ['.csv', '.tsv', '.txt'], true) && @filesize($savePath) <= 67108864) {
+			$raw = @file_get_contents($savePath);
+			if (is_string($raw) && !mb_check_encoding($raw, 'UTF-8')) {
+				$converted = mb_convert_encoding($raw, 'UTF-8', 'UTF-8, ISO-8859-1, Windows-1252');
+				if (is_string($converted)) {
+					file_put_contents($savePath, $converted, LOCK_EX);
+				}
+			}
+		}
+
+		return $savePath;
 	}
 
 	/**
-	 * [getNextAvailableFilename description]
-	 * @param  [type] $rel_path       [description]
-	 * @param  [type] $orig_file_name [description]
-	 * @param  [type] $extension      [description]
-	 * @return [type]                 [description]
+	 * Safely accepts a Dropzone chunked upload bound to the authenticated user and validated UUID.
 	 */
-	public function getNextAvailableFilename($rel_path, $orig_file_name, $extension) {
+	public function resumableUpload($tmp_file_path, $filename, $post, int $uid = 0) {
+		$this->errors = [];
+		$successes = [];
+		$warnings = [];
 
-		if (file_exists($rel_path . "/" . $orig_file_name . $extension)) {
-			$i = 0;
-			while (file_exists($rel_path . "/" . $orig_file_name . "_" . (++$i) . $extension) and $i < 10000) {}
-			if ($i >= 10000) {
-				$this->errors = "Can not create unique name for saving file " . $orig_file_name . $extension;
-				$this->logger->addInfo("==> INFO: PANDORA\System\ResumableUpload - Cannot create unique name for saving file " . $orig_file_name . $extension);
+		$identifier = isset($post['dzuuid']) ? trim((string) $post['dzuuid']) : '';
+		if (!preg_match('/\A[a-fA-F0-9-]{8,64}\z/', $identifier)) {
+			$this->errors[] = ['text' => 'Invalid upload identifier'];
+			return ['final' => false, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings];
+		}
+
+		$parsed = $this->parseAllowedFilename((string) $filename);
+		if ($parsed === false) {
+			$this->errors[] = ['text' => 'Unsupported or invalid file extension'];
+			return ['final' => false, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings];
+		}
+
+		$totalSize = isset($post['dztotalfilesize']) ? (int) $post['dztotalfilesize'] : 0;
+		$totalChunks = isset($post['dztotalchunkcount']) ? (int) $post['dztotalchunkcount'] : 0;
+		$chunkInd = isset($post['dzchunkindex']) ? (int) $post['dzchunkindex'] : -1;
+
+		if ($totalChunks < 1 || $totalChunks > self::MAX_CHUNKS) {
+			$this->errors[] = ['text' => 'Invalid total chunk count'];
+			return ['final' => false, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings];
+		}
+		if ($chunkInd < 0 || $chunkInd >= $totalChunks) {
+			$this->errors[] = ['text' => 'Invalid chunk index'];
+			return ['final' => false, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings];
+		}
+		if ($totalSize < 0 || $totalSize > self::MAX_TOTAL_BYTES) {
+			$this->errors[] = ['text' => 'Total file size exceeds allowed limit'];
+			return ['final' => false, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings];
+		}
+		$tmpSize = @filesize($tmp_file_path);
+		if ($tmpSize === false || $tmpSize > self::MAX_CHUNK_BYTES) {
+			$this->errors[] = ['text' => 'Chunk size exceeds allowed limit'];
+			return ['final' => false, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings];
+		}
+
+		$userDir = $this->resolveUserBaseDir($uid);
+		if ($userDir === null) {
+			$this->errors[] = ['text' => 'Upload staging directory unavailable'];
+			return ['final' => false, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings];
+		}
+
+		$file_chunks_folder = $userDir . DIRECTORY_SEPARATOR . $identifier;
+		if (!is_dir($file_chunks_folder) && !$this->Helpers->createDirectory($file_chunks_folder)) {
+			$this->errors[] = ['text' => 'Failed to create chunk directory'];
+			return ['final' => false, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings];
+		}
+		$realFolder = realpath($file_chunks_folder);
+		if ($realFolder === false || is_link($file_chunks_folder) || strpos($realFolder, $userDir . DIRECTORY_SEPARATOR) !== 0) {
+			$this->errors[] = ['text' => 'Invalid chunk directory'];
+			return ['final' => false, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings];
+		}
+
+		$base = $parsed['base'];
+		$extension = $parsed['ext'];
+		$partPrefix = hash('sha256', $base . $extension);
+		$chunk_file = $realFolder . DIRECTORY_SEPARATOR . $partPrefix . '.part' . $chunkInd;
+
+		if (!is_uploaded_file($tmp_file_path) || !move_uploaded_file($tmp_file_path, $chunk_file)) {
+			$this->errors[] = ['text' => 'Move error', 'name' => $base, 'index' => $chunkInd];
+			return ['final' => false, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings];
+		}
+		@chmod($chunk_file, 0660);
+
+		$loaded_size = 0;
+		$present = 0;
+		for ($i = 0; $i < $totalChunks; $i++) {
+			$p = $realFolder . DIRECTORY_SEPARATOR . $partPrefix . '.part' . $i;
+			if (!is_link($p) && is_file($p)) {
+				$sz = @filesize($p);
+				if ($sz === false) {
+					break;
+				}
+				$loaded_size += $sz;
+				$present++;
+			}
+		}
+		$successes[] = $present . ' of ' . $totalChunks . ' parts received';
+
+		if ($loaded_size > self::MAX_TOTAL_BYTES) {
+			$this->cleanUp($realFolder, $userDir);
+			$this->errors[] = ['text' => 'Assembled file size exceeds allowed limit'];
+			return ['final' => false, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings];
+		}
+
+		if ($present === $totalChunks && ($totalSize === 0 || $loaded_size >= $totalSize)) {
+			$new_path = $this->createFileFromChunks($realFolder, $userDir, $partPrefix, $base, $extension, $totalChunks);
+			if ($new_path !== false && count($this->errors) === 0) {
+				$this->cleanUp($realFolder, $userDir);
+				return ['final' => true, 'path' => $new_path, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings];
+			}
+		}
+
+		return ['final' => false, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings];
+	}
+
+	public function cleanUp(string $file_chunks_folder, ?string $expectedParent = null): void {
+		$parent = $expectedParent !== null ? realpath($expectedParent) : realpath($this->temp_dir);
+		$real = realpath($file_chunks_folder);
+		if ($parent === false || $real === false || is_link($file_chunks_folder)) {
+			return;
+		}
+		if (strpos($real, $parent . DIRECTORY_SEPARATOR) !== 0 || $real === $parent) {
+			return;
+		}
+		$trash = $real . '_UNUSED_' . bin2hex(random_bytes(4));
+		if (@rename($real, $trash)) {
+			$this->Helpers->rrmdir($trash);
+		} else {
+			$this->Helpers->rrmdir($real);
+		}
+	}
+
+	private function createFileFromChunks(string $realFolder, string $userDir, string $partPrefix, string $base, string $extension, int $totalChunks) {
+		$saveName = $this->getNextAvailableFilename($userDir, $base, $extension);
+		if (!$saveName) {
+			return false;
+		}
+		$destPath = $userDir . DIRECTORY_SEPARATOR . $saveName . $extension;
+		$fp = @fopen($destPath, 'wb');
+		if ($fp === false) {
+			$this->errors[] = 'Cannot create the destination file';
+			return false;
+		}
+		$written = 0;
+		for ($i = 0; $i < $totalChunks; $i++) {
+			$partPath = $realFolder . DIRECTORY_SEPARATOR . $partPrefix . '.part' . $i;
+			if (is_link($partPath) || !is_file($partPath)) {
+				fclose($fp);
+				@unlink($destPath);
+				$this->errors[] = 'Missing chunk during reassembly';
 				return false;
 			}
-			return $orig_file_name . "_" . $i;
+			$in = @fopen($partPath, 'rb');
+			if ($in === false) {
+				fclose($fp);
+				@unlink($destPath);
+				$this->errors[] = 'Failed to read chunk';
+				return false;
+			}
+			$copied = stream_copy_to_stream($in, $fp, self::MAX_TOTAL_BYTES - $written + 1);
+			fclose($in);
+			if ($copied === false || ($written + $copied) > self::MAX_TOTAL_BYTES) {
+				fclose($fp);
+				@unlink($destPath);
+				$this->errors[] = 'Uploaded file exceeds maximum allowed size';
+				return false;
+			}
+			$written += $copied;
+		}
+		fclose($fp);
+		@chmod($destPath, 0660);
+
+		if ($extension === '.csv.gz' || $extension === '.tsv.gz') {
+			$plainExt = substr($extension, 0, -3);
+			$plainName = $this->getNextAvailableFilename($userDir, $base, $plainExt);
+			if (!$plainName) {
+				@unlink($destPath);
+				return false;
+			}
+			$plainPath = $userDir . DIRECTORY_SEPARATOR . $plainName . $plainExt;
+			if (!$this->gunzipSingleMember($destPath, $plainPath)) {
+				$this->errors[] = 'Invalid or oversized gzip file';
+				return false;
+			}
+			return $plainPath;
+		}
+
+		return $destPath;
+	}
+
+	public function getNextAvailableFilename($rel_path, $orig_file_name, $extension) {
+		if (file_exists($rel_path . '/' . $orig_file_name . $extension)) {
+			$i = 0;
+			while (file_exists($rel_path . '/' . $orig_file_name . '_' . (++$i) . $extension) && $i < 10000) {}
+			if ($i >= 10000) {
+				$this->errors[] = 'Cannot create unique name for uploaded file';
+				return false;
+			}
+			return $orig_file_name . '_' . $i;
 		}
 		return $orig_file_name;
 	}

@@ -59,6 +59,7 @@ CREATE TABLE `dataset_queue` (
   `packages` longtext DEFAULT NULL COMMENT 'JSON - Packages/Models to use in the process with their tunning parametars\n{\n packageID: \n serverGroup:\n}',
   `status` tinyint(6) DEFAULT NULL COMMENT '0 Created\n1 User confirmed - and resamples active\n2 User canceled - Inactive\n3 Marked for processing - cron job must pick it up\n4 R Processing\n5 R Finished - Sucess\n6 R Finished - Errors\n7 User Paused\n8 User resumed',
   `processing_time` int(11) DEFAULT 0 COMMENT 'Total processing time - miliseconds',
+  `progress_json` longtext DEFAULT NULL COMMENT 'Live JSON telemetry snapshot written by cron/main.R',
   `servers_total` int(11) DEFAULT 0 COMMENT 'Total number of created cloud servers that needs to do processing',
   `created` datetime DEFAULT NULL COMMENT 'Initial Created time',
   `created_ip_address` varchar(15) DEFAULT NULL,
@@ -87,6 +88,10 @@ CREATE TABLE `dataset_resamples` (
   `selectedOptions` longtext DEFAULT NULL COMMENT 'JSON Remapped Predictor Variables for specific intersection if extraction is used',
   `datapoints` int(11) DEFAULT NULL COMMENT '(Features * rows)',
   `problemType` tinyint(6) DEFAULT NULL COMMENT 'Type of problem:\n1- classification\n2- regression\n3- nn\n4- survival',
+  `group_column` varchar(255) DEFAULT NULL COMMENT 'Original display name of Subject/Donor grouping column if set',
+  `batch_column` varchar(255) DEFAULT NULL COMMENT 'Original display name of train-only batch adjustment column if set',
+  `batch_method` varchar(32) DEFAULT NULL COMMENT 'none|eb_combat|location_only|ols_residualize|combat_plus_ols',
+  `time_column` varchar(255) DEFAULT NULL COMMENT 'Original display name of longitudinal timepoint column if tagged',
   `status` tinyint(6) DEFAULT NULL COMMENT '0 Created\n1 Deselected\n2 Selected\n3 R train/test partitions created\n4 R cron started processing\n5 Finished Success\n6 Finished Errors',
   `servers_finished` int(11) DEFAULT 0 COMMENT 'Total number of cloud servers that finished processing',
   `processing_time` int(11) DEFAULT NULL COMMENT 'Total processing time in miliseconds',
@@ -142,8 +147,11 @@ CREATE TABLE `models` (
   `ufid` int(11) DEFAULT NULL COMMENT 'users_files_id - where is model data saved',
   `mpid` int(11) DEFAULT NULL COMMENT 'Model Packages ID',
   `mv_hash` char(32) DEFAULT NULL COMMENT 'models_variables MD5 signature hash',
-  `status` tinyint(6) DEFAULT NULL COMMENT 'Analysis status\n0 - Model Failure\n1- Sucess',
+  `status` tinyint(6) DEFAULT NULL COMMENT 'Analysis status\n0 - Model Failure\n1 - Success\n2 - Running\n3 - Skipped',
   `error` longtext DEFAULT NULL COMMENT 'JSON encoded array of errors',
+  `started_at` datetime DEFAULT NULL COMMENT 'Timestamp when model fit started',
+  `stage` varchar(32) DEFAULT NULL COMMENT 'queued|loading|training|evaluating|saving|done|failed|skipped',
+  `error_code` varchar(64) DEFAULT NULL COMMENT 'Normalized error/skip code (TIMEOUT, PKG_MISSING, ZERO_VARIANCE, etc.)',
   `training_time` int(11) DEFAULT NULL COMMENT 'Only model training time - miliseconds',
   `processing_time` int(11) DEFAULT NULL COMMENT 'Total models processing time. Training, testing etc.. - miliseconds',
   `credits` int(11) DEFAULT NULL COMMENT 'Used credits in specific analysis',
@@ -379,7 +387,8 @@ CREATE TABLE `users` (
   `username` varchar(255) DEFAULT NULL,
   `password` varchar(255) DEFAULT NULL,
   `salt` char(16) DEFAULT NULL,
-  `validation_hash` char(32) DEFAULT NULL COMMENT 'Email Validation hash',
+  `validation_hash` varchar(128) DEFAULT NULL COMMENT 'Email Validation hash (sha256:<hex>)',
+  `validation_hash_expires_at` datetime DEFAULT NULL COMMENT 'Email validation / password reset token expiry',
   `email_status` tinyint(1) DEFAULT NULL COMMENT '1 - Confirmed\n0 - Unconfirmed',
   `created` datetime DEFAULT NULL,
   `updated` datetime DEFAULT NULL
@@ -415,9 +424,11 @@ CREATE TABLE `users_details` (
   `email` varchar(255) DEFAULT NULL,
   `phone` varchar(255) DEFAULT NULL,
   `account_type` tinyint(1) DEFAULT NULL COMMENT '1 - Global Administrator\n2 - User\n3 - Organization Administrator\n4 - Organization User',
-  `registration_key` char(32) DEFAULT NULL COMMENT 'API Key used for registration',
+  `registration_key` varchar(128) DEFAULT NULL COMMENT 'API / recovery key hash (sha256:<hex>)',
   `llm_api_key` text DEFAULT NULL COMMENT 'LLM API Key',
   `llm_api_endpoint` varchar(255) DEFAULT NULL COMMENT 'LLM API Endpoint URL',
+  `llm_provider` varchar(32) DEFAULT 'api' COMMENT 'AI provider (api or agy_api)',
+  `llm_model` varchar(128) DEFAULT NULL COMMENT 'Preferred AI model identifier',
   `created` datetime DEFAULT NULL,
   `updated` datetime DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci COMMENT='All details regardion to specific User';
@@ -482,7 +493,7 @@ CREATE TABLE `users_organization` (
 CREATE TABLE `users_sessions` (
   `id` int(11) NOT NULL,
   `uid` int(11) DEFAULT NULL COMMENT 'User ID',
-  `session` char(64) DEFAULT NULL COMMENT 'Session Token',
+  `session` varchar(128) DEFAULT NULL COMMENT 'Session Token hash (sha256:<hex>)',
   `remote_ip` varchar(45) DEFAULT NULL COMMENT 'IP used for Login',
   `created` datetime DEFAULT NULL COMMENT 'Session created Time',
   `last_seen` datetime DEFAULT NULL COMMENT 'Last activity timestamp',
@@ -537,7 +548,8 @@ ALTER TABLE `dataset_resamples_mappings`
 ALTER TABLE `models`
   ADD PRIMARY KEY (`id`),
   ADD UNIQUE KEY `models_unique` (`drid`,`mpid`),
-  ADD KEY `models_ufidx` (`ufid`);
+  ADD KEY `models_ufidx` (`ufid`),
+  ADD KEY `idx_models_drid_status` (`drid`,`status`);
 
 --
 -- Indexes for table `models_packages`
@@ -649,7 +661,8 @@ ALTER TABLE `users_apps`
 --
 ALTER TABLE `users_details`
   ADD PRIMARY KEY (`id`),
-  ADD UNIQUE KEY `uid_UNIQUE` (`uid`);
+  ADD UNIQUE KEY `uid_UNIQUE` (`uid`),
+  ADD UNIQUE KEY `uniq_users_details_email` (`email`);
 
 --
 -- Indexes for table `users_files`
@@ -959,6 +972,43 @@ CREATE TABLE IF NOT EXISTS `users_api_keys` (
   KEY `idx_users_api_keys_uid_created` (`uid`, `created_at`),
   KEY `idx_users_api_keys_expires` (`expires_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `download_tokens`
+--
+
+CREATE TABLE IF NOT EXISTS `download_tokens` (
+  `id` BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  `token_hash` CHAR(64) NOT NULL UNIQUE,
+  `uid` INT NOT NULL,
+  `file_path` VARCHAR(1024) NOT NULL,
+  `download_name` VARCHAR(255) NOT NULL,
+  `mime_type` VARCHAR(128) NOT NULL DEFAULT 'application/octet-stream',
+  `delete_after_expiry` TINYINT(1) NOT NULL DEFAULT 1,
+  `expires_at` DATETIME NOT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY `idx_download_uid_exp` (`uid`, `expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `temp_artifacts`
+--
+
+CREATE TABLE IF NOT EXISTS `temp_artifacts` (
+  `id` BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  `object_hash` VARCHAR(128) NOT NULL,
+  `uid` INT NOT NULL,
+  `file_path` VARCHAR(1024) NOT NULL,
+  `mime_type` VARCHAR(128) NOT NULL DEFAULT 'application/octet-stream',
+  `expires_at` DATETIME NOT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY `uniq_temp_artifact_hash_uid` (`object_hash`, `uid`),
+  KEY `idx_temp_artifact_exp` (`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 COMMIT;
 

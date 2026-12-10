@@ -514,7 +514,7 @@
       "paired_cohort_slug": "berry_tb_uk_transcriptomics",
       "paired_cohort_label": "Berry TB Whole-Blood Transcriptome - UK Discovery",
       "format": "Bulk Transcriptomics · External Validation · HGNC",
-      "description": "Independent high-TB-burden South African whole-blood cohort (n=51: 20 Active TB, 31 Latent TB) aligned to the exact same 250 HGNC gene symbols as the Berry UK Discovery cohort for cross-geography External Cohort Prediction.",
+      "description": "Independent high-TB-burden South African whole-blood cohort (n=51: 20 Active TB, 31 Healthy Controls; tb_status: Active_TB vs Non_TB) aligned to the exact same 250 HGNC gene symbols as the Berry UK Discovery cohort for cross-geography External Cohort Prediction.",
       "source": "NCBI GEO GSE19491 / GPL6947",
       "references": "Berry M.P.R. et al., Nature 466, 973-977 (2010)",
       "doi": "10.1038/nature09247",

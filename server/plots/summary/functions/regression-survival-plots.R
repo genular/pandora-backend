@@ -47,7 +47,7 @@ plot_regression_obs_pred <- function(df, metrics_df, title, subtitle, settings, 
             m <- as.character(metrics_df$Method[i])
             if (m %in% methods_vec) {
                 label_map[m] <- sprintf(
-                    "%s (RMSE=%.3f, R\u00b2=%.3f, r=%.3f)",
+                    "%s (RMSE=%.3f, R^2=%.3f, r=%.3f)",
                     m,
                     metrics_df$RMSE[i],
                     metrics_df$Rsquared[i],
@@ -303,7 +303,7 @@ plot_survival_km_with_nar <- function(surv_df, stats_meta, title, settings, tmp_
     if (is.finite(lr_val)) ann_parts <- c(ann_parts, sprintf("Log-Rank p = %s", format.pval(lr_val, digits = 3, eps = 1e-4)))
     if (is.finite(hr_val)) {
         if (is.finite(hr_lo) && is.finite(hr_hi)) {
-            ann_parts <- c(ann_parts, sprintf("HR = %.2f (95%% CI %.2f\u2013%.2f)", hr_val, hr_lo, hr_hi))
+            ann_parts <- c(ann_parts, sprintf("HR = %.2f (95%% CI %.2f-%.2f)", hr_val, hr_lo, hr_hi))
         } else {
             ann_parts <- c(ann_parts, sprintf("HR = %.2f", hr_val))
         }
@@ -334,7 +334,7 @@ plot_survival_km_with_nar <- function(surv_df, stats_meta, title, settings, tmp_
         scale_y_continuous(limits = c(0, 1.02), breaks = seq(0, 1, by = 0.2)) +
         labs(
             title = title,
-            subtitle = "Kaplan\u2013Meier Survival by Training-Median Risk Group (95% CI, + censored)",
+            subtitle = "Kaplan-Meier Survival by Training-Median Risk Group (95% CI, + censored)",
             x = NULL,
             y = "Survival Probability",
             color = "Risk Stratum"
@@ -432,8 +432,8 @@ plot_survival_hr_forest <- function(coef_tbl, engine, title, settings, tmp_hash)
     df$feature <- factor(df$feature, levels = rev(df$feature))
     df$label_txt <- ifelse(
         is.finite(df$hr_low) & is.finite(df$hr_high),
-        sprintf("HR %.2f (%.2f\u2013%.2f)", df$hr, df$hr_low, df$hr_high),
-        sprintf("HR %.2f (\u03b2=%.3f)", df$hr, df$beta)
+        sprintf("HR %.2f (%.2f-%.2f)", df$hr, df$hr_low, df$hr_high),
+        sprintf("HR %.2f (beta=%.3f)", df$hr, df$beta)
     )
 
     hr_theme_fn <- function() safe_ggplot_theme(settings$theme, default = "theme_bw")

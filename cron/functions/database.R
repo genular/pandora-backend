@@ -31,6 +31,172 @@ getProcessingEntries <- function(){
     return(queue)
 }
 
+#' @title Idempotently verify additive study-design and model-telemetry columns/indexes exist
+#' @param pool DBI/pool connection object
+#' @return invisible(TRUE/FALSE)
+pandora_ensure_telemetry_schema <- function(pool) {
+    if (is.null(pool)) return(invisible(FALSE))
+    tryCatch({
+        col_specs <- list(
+            list(table = "dataset_queue", column = "progress_json", ddl = "ALTER TABLE `dataset_queue` ADD COLUMN `progress_json` longtext DEFAULT NULL COMMENT 'Live JSON telemetry snapshot written by cron/main.R'"),
+            list(table = "dataset_resamples", column = "group_column", ddl = "ALTER TABLE `dataset_resamples` ADD COLUMN `group_column` varchar(255) DEFAULT NULL"),
+            list(table = "dataset_resamples", column = "batch_column", ddl = "ALTER TABLE `dataset_resamples` ADD COLUMN `batch_column` varchar(255) DEFAULT NULL"),
+            list(table = "dataset_resamples", column = "batch_method", ddl = "ALTER TABLE `dataset_resamples` ADD COLUMN `batch_method` varchar(32) DEFAULT NULL"),
+            list(table = "dataset_resamples", column = "time_column", ddl = "ALTER TABLE `dataset_resamples` ADD COLUMN `time_column` varchar(255) DEFAULT NULL"),
+            list(table = "models", column = "started_at", ddl = "ALTER TABLE `models` ADD COLUMN `started_at` datetime DEFAULT NULL"),
+            list(table = "models", column = "stage", ddl = "ALTER TABLE `models` ADD COLUMN `stage` varchar(32) DEFAULT NULL"),
+            list(table = "models", column = "error_code", ddl = "ALTER TABLE `models` ADD COLUMN `error_code` varchar(64) DEFAULT NULL")
+        )
+        for (spec in col_specs) {
+            tryCatch({
+                q_chk <- pool::sqlInterpolate(
+                    pool,
+                    "SELECT COUNT(*) AS cnt FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?tbl AND COLUMN_NAME = ?col;",
+                    tbl = spec$table,
+                    col = spec$column
+                )
+                res <- DBI::dbGetQuery(pool, q_chk)
+                if (!is.data.frame(res) || nrow(res) == 0L || as.integer(res$cnt[1L]) == 0L) {
+                    DBI::dbExecute(pool, spec$ddl)
+                }
+            }, error = function(e) {
+                cat(paste0("===> WARNING: pandora_ensure_telemetry_schema failed for ", spec$table, ".", spec$column, ": ", conditionMessage(e), "\r\n"))
+            })
+        }
+        tryCatch({
+            idx_res <- DBI::dbGetQuery(
+                pool,
+                "SELECT COUNT(*) AS cnt FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'models' AND INDEX_NAME = 'idx_models_drid_status';"
+            )
+            if (!is.data.frame(idx_res) || nrow(idx_res) == 0L || as.integer(idx_res$cnt[1L]) == 0L) {
+                DBI::dbExecute(pool, "ALTER TABLE `models` ADD INDEX `idx_models_drid_status` (`drid`, `status`);")
+            }
+        }, error = function(e) {
+            cat(paste0("===> WARNING: pandora_ensure_telemetry_schema failed for idx_models_drid_status: ", conditionMessage(e), "\r\n"))
+        })
+        invisible(TRUE)
+    }, error = function(e) {
+        cat(paste0("===> WARNING: pandora_ensure_telemetry_schema failed: ", conditionMessage(e), "\r\n"))
+        invisible(FALSE)
+    })
+}
+
+#' @title Map a raw model error message to a normalized telemetry error code
+#' @param err_text Character scalar or vector of error text
+#' @return Character(1) normalized code
+pandora_classify_model_error <- function(err_text) {
+    if (is.null(err_text) || length(err_text) == 0L) return("UNKNOWN")
+    txt <- tolower(trimws(paste(as.character(err_text[!is.na(err_text)]), collapse = " ")))
+    if (!nzchar(txt)) return("UNKNOWN")
+    if (grepl("timeout|timed out|elapsed time limit|cpu time limit", txt)) return("TIMEOUT")
+    if (grepl("package.*not installed|no package called|namespace.*not available|could not load.*package|not pre-installed|pkg_missing|dependency.*unavailable", txt)) return("PKG_MISSING")
+    if (grepl("zero[- ]variance|constant|all .*predictors have zero variance|nzv", txt)) return("ZERO_VARIANCE")
+    if (grepl("rank[- ]deficien|singular|non-conformable|lapack|not positive definite", txt)) return("RANK_DEFICIENT")
+    if (grepl("converg|maxit|maximum.*iteration|separation", txt)) return("CONVERGENCE")
+    if (grepl("one class|two classes|single class|only one.*level|fewer than 2", txt)) return("SINGLE_CLASS")
+    if (grepl("cannot allocate|out of memory|memory limit|allocvector|std::bad_alloc|\\boom\\b", txt)) return("MEMORY")
+    if (grepl("save|upload|write file|file information", txt)) return("SAVE_FAILED")
+    if (grepl("unsupported|restricted|non-survival|non-regression|unknown caret model", txt)) return("UNSUPPORTED")
+    if (grepl("interrupt|killed|sigterm|sigkill|aborted", txt)) return("WORKER_INTERRUPTED")
+    "UNKNOWN"
+}
+
+#' @title Upsert real-time lifecycle status and stage for a (drid, mpid) model row
+#' @keywords internal
+db.apps.pandora.markModelStage <- function(drid, mpid, status, stage, error_code = NULL, error_msg = NULL) {
+    drid_i <- suppressWarnings(as.integer(drid)[1L])
+    mpid_i <- suppressWarnings(as.integer(mpid)[1L])
+    status_i <- suppressWarnings(as.integer(status)[1L])
+    if (is.na(drid_i) || is.na(mpid_i) || is.na(status_i)) return(invisible(FALSE))
+    stage_s <- if (is.null(stage) || length(stage) == 0L || is.na(stage[1L])) NA_character_ else as.character(stage[1L])
+    err_code_s <- if (is.null(error_code) || length(error_code) == 0L || is.na(error_code[1L]) || !nzchar(as.character(error_code[1L]))) NA_character_ else as.character(error_code[1L])
+    err_msg_s <- if (is.null(error_msg) || length(error_msg) == 0L || all(is.na(error_msg))) {
+        NA_character_
+    } else {
+        joined <- paste(as.character(error_msg[!is.na(error_msg)]), collapse = "\n")
+        if (nzchar(joined)) joined else NA_character_
+    }
+    if (identical(stage_s, "training") && is.na(err_msg_s)) {
+        err_code_s <- NA_character_
+    }
+
+    sql <- "INSERT INTO `models`
+                (`drid`, `mpid`, `status`, `stage`, `error_code`, `error`, `started_at`, `created`, `updated`)
+            VALUES
+                (?drid, ?mpid, ?status, ?stage, ?error_code, ?error, IF(?stage = 'training', NOW(), NULL), NOW(), NOW())
+            ON DUPLICATE KEY UPDATE
+                `status` = VALUES(`status`),
+                `stage` = VALUES(`stage`),
+                `error_code` = IF(VALUES(`stage`) = 'training' AND VALUES(`error`) IS NULL, NULL, VALUES(`error_code`)),
+                `error` = IF(VALUES(`stage`) = 'training' AND VALUES(`error`) IS NULL, NULL, VALUES(`error`)),
+                `started_at` = IF(VALUES(`stage`) = 'training' AND `started_at` IS NULL, NOW(), `started_at`),
+                `updated` = NOW();"
+    tryCatch({
+        q <- sqlInterpolate(
+            databasePool,
+            sql,
+            drid = drid_i,
+            mpid = mpid_i,
+            status = status_i,
+            stage = stage_s,
+            error_code = err_code_s,
+            error = err_msg_s
+        )
+        dbExecute(databasePool, q)
+        invisible(TRUE)
+    }, error = function(e) {
+        cat(paste0("===> WARNING: markModelStage failed (drid=", drid_i, ", mpid=", mpid_i, ", stage=", stage_s, "): ", conditionMessage(e), "\r\n"))
+        invisible(FALSE)
+    })
+}
+
+#' @title Persist compact JSON telemetry snapshot onto dataset_queue.progress_json
+#' @keywords internal
+db.apps.pandora.updateQueueProgress <- function(queue_id, payload_list) {
+    qid <- suppressWarnings(as.integer(queue_id)[1L])
+    if (is.na(qid) || qid <= 0L || is.null(payload_list)) return(invisible(FALSE))
+    tryCatch({
+        json_str <- as.character(jsonlite::toJSON(payload_list, auto_unbox = TRUE, null = "null", na = "null"))
+        q <- sqlInterpolate(
+            databasePool,
+            "UPDATE `dataset_queue` SET `progress_json` = ?pjson, `updated` = NOW() WHERE `id` = ?qid;",
+            pjson = json_str,
+            qid = qid
+        )
+        dbExecute(databasePool, q)
+        invisible(TRUE)
+    }, error = function(e) {
+        cat(paste0("===> WARNING: updateQueueProgress failed (queue_id=", qid, "): ", conditionMessage(e), "\r\n"))
+        invisible(FALSE)
+    })
+}
+
+#' @title Mark any orphaned running (status = 2) models in a claimed queue as failed/interrupted
+#' @keywords internal
+db.apps.pandora.recoverOrphanedRunningModels <- function(queue_id) {
+    qid <- suppressWarnings(as.integer(queue_id)[1L])
+    if (is.na(qid) || qid <= 0L) return(invisible(0L))
+    sql <- "UPDATE `models` m
+            INNER JOIN `dataset_resamples` dr ON dr.id = m.drid
+            SET m.status = 0,
+                m.stage = 'failed',
+                m.error_code = 'WORKER_INTERRUPTED',
+                m.error = COALESCE(NULLIF(m.error, ''), 'Worker process interrupted before model completed.'),
+                m.updated = NOW()
+            WHERE dr.dqid = ?qid AND m.status = 2;"
+    tryCatch({
+        q <- sqlInterpolate(databasePool, sql, qid = qid)
+        affected <- as.integer(dbExecute(databasePool, q))
+        if (!is.na(affected) && affected > 0L) {
+            cat(paste0("===> WARNING: Recovered ", affected, " orphaned running model(s) for queueID ", qid, "\r\n"))
+        }
+        invisible(affected)
+    }, error = function(e) {
+        cat(paste0("===> WARNING: recoverOrphanedRunningModels failed (queue_id=", qid, "): ", conditionMessage(e), "\r\n"))
+        invisible(0L)
+    })
+}
+
 #' @title Execute an INSERT statement and return LAST_INSERT_ID() on the SAME pooled connection
 #' @keywords internal
 dbExecuteGetLastId <- function(query, accept_counts = c(1L)) {
@@ -191,8 +357,19 @@ getDatasetResamplesMappings <- function(queueID, resampleID, class_column){
 #' @param whereColumn
 #' @param whereValue
 #' @return 
+pandora_assert_sql_ident <- function(ident, label = "identifier") {
+    val <- if (!is.null(ident) && length(ident) == 1L && !is.na(ident)) as.character(ident) else ""
+    if (!grepl("^[A-Za-z0-9_]+$", val)) {
+        stop(paste0("Invalid SQL ", label, ": ", val))
+    }
+    paste0("`", val, "`")
+}
+
 updateDatabaseField <- function(table, column, value, whereColumn, whereValue){
-    update_sql <- paste0("UPDATE ",table," SET ",column," = ?value WHERE ",whereColumn," = ?whereValue;")
+    tbl_q <- pandora_assert_sql_ident(table, "table")
+    col_q <- pandora_assert_sql_ident(column, "column")
+    whr_q <- pandora_assert_sql_ident(whereColumn, "whereColumn")
+    update_sql <- paste0("UPDATE ", tbl_q, " SET ", col_q, " = ?value WHERE ", whr_q, " = ?whereValue;")
     update_query <- sqlInterpolate(databasePool, update_sql, value=value, whereValue=whereValue)
     dbExecute(databasePool, update_query)
 }
@@ -206,8 +383,11 @@ updateDatabaseField <- function(table, column, value, whereColumn, whereValue){
 #' @param whereValue
 #' @return 
 appendDatabaseFiled <- function(table, column, value, whereColumn, whereValue){
+    tbl_q <- pandora_assert_sql_ident(table, "table")
+    col_q <- pandora_assert_sql_ident(column, "column")
+    whr_q <- pandora_assert_sql_ident(whereColumn, "whereColumn")
     value <- paste0(value, "\r\n")
-    update_sql <- paste0("UPDATE ",table," SET ",column," = if(",column," is null, ?value, concat(",column,", ?value)) WHERE ",whereColumn," = ?whereValue;")
+    update_sql <- paste0("UPDATE ", tbl_q, " SET ", col_q, " = if(", col_q, " is null, ?value, concat(", col_q, ", ?value)) WHERE ", whr_q, " = ?whereValue;")
     update_query <- sqlInterpolate(databasePool, update_sql, value=value, whereValue=whereValue)
     dbExecute(databasePool, update_query)
 }
@@ -221,7 +401,10 @@ appendDatabaseFiled <- function(table, column, value, whereColumn, whereValue){
 #' @param whereValue
 #' @return 
 incrementDatabaseFiled <- function(table, column, value, whereColumn, whereValue){
-    update_sql <- paste0("UPDATE ",table," SET ",column," = ",column," + ?value WHERE ",whereColumn," = ?whereValue;")
+    tbl_q <- pandora_assert_sql_ident(table, "table")
+    col_q <- pandora_assert_sql_ident(column, "column")
+    whr_q <- pandora_assert_sql_ident(whereColumn, "whereColumn")
+    update_sql <- paste0("UPDATE ", tbl_q, " SET ", col_q, " = ", col_q, " + ?value WHERE ", whr_q, " = ?whereValue;")
     update_query <- sqlInterpolate(databasePool, update_sql, value=value, whereValue=whereValue)
     dbExecute(databasePool, update_query)
 }
@@ -601,6 +784,8 @@ db.apps.pandora.saveMethodAnalysisData <- function(resampleID, trainModel,
                     `drid`,
                     `mpid`,
                     `status`,
+                    `stage`,
+                    `error_code`,
                     `error`,
                     `training_time`,
                     `processing_time`,
@@ -614,6 +799,8 @@ db.apps.pandora.saveMethodAnalysisData <- function(resampleID, trainModel,
                     ?drid,
                     ?mpid,
                     ?status,
+                    ?stage,
+                    ?error_code,
                     ?error,
                     ?training_time,
                     ?processing_time,
@@ -621,13 +808,17 @@ db.apps.pandora.saveMethodAnalysisData <- function(resampleID, trainModel,
                     NOW(),
                     NOW()
                 )   ON DUPLICATE KEY UPDATE
-                id=LAST_INSERT_ID(id), drid=?drid, mpid=?mpid, status=?status, error=?error, training_time=?training_time, processing_time=?processing_time, updated=NOW();"
+                id=LAST_INSERT_ID(id), drid=?drid, mpid=?mpid, status=?status, stage=?stage, error_code=?error_code, error=?error, training_time=?training_time, processing_time=?processing_time, started_at=started_at, updated=NOW();"
 
     error_param <- if (is.null(errors)) NA_character_ else as.character(errors)
+    stage_param <- if (as.integer(model_status) == 1L) "done" else "failed"
+    error_code_param <- if (as.integer(model_status) == 1L) NA_character_ else pandora_classify_model_error(error_param)
     query <- sqlInterpolate(databasePool, sql, 
         drid=as.integer(resampleID), 
         mpid=as.integer(model_details$id), 
         status=as.integer(model_status), 
+        stage=stage_param,
+        error_code=error_code_param,
         error=error_param, 
         training_time=as.integer(training_time), 
         processing_time=as.integer(processing_time))
@@ -899,6 +1090,10 @@ db.apps.pandora.saveRecursiveFeatureElimination <- function(modelData, modelPred
                     `selectedOptions`,
                     `datapoints`,
                     `problemType`,
+                    `group_column`,
+                    `batch_column`,
+                    `batch_method`,
+                    `time_column`,
                     `status`,
                     `servers_finished`,
                     `processing_time`,
@@ -922,6 +1117,10 @@ db.apps.pandora.saveRecursiveFeatureElimination <- function(modelData, modelPred
                     ?selected_options,
                     ?datapoints,
                     ?problem_type,
+                    ?group_column,
+                    ?batch_column,
+                    ?batch_method,
+                    ?time_column,
                     '3',
                     '0',
                     NULL,
@@ -929,6 +1128,14 @@ db.apps.pandora.saveRecursiveFeatureElimination <- function(modelData, modelPred
                     NOW(),
                     NOW()
                 );"
+
+    opt_chr_col <- function(df, col_name) {
+        if (!(col_name %in% names(df)) || nrow(df) == 0L || is.null(df[[col_name]][1L]) || is.na(df[[col_name]][1L])) {
+            return(NA_character_)
+        }
+        v <- as.character(df[[col_name]][1L])
+        if (nzchar(v)) v else NA_character_
+    }
 
     selectedOptions <- list(jsonlite::fromJSON(originalResample$selectedOptions, simplifyVector = TRUE))
     selectedOptions[[1]]$features <- I(as.character(modelPredictors))
@@ -947,7 +1154,11 @@ db.apps.pandora.saveRecursiveFeatureElimination <- function(modelData, modelPred
             features_total=as.numeric(length(modelPredictors)), 
             selected_options=as.character(jsonlite::toJSON(selectedOptions[[1]], auto_unbox = TRUE)), 
             datapoints=as.numeric(length(modelPredictors) * as.numeric(originalResample$samples_total)),
-            problem_type=as.integer(orig_pt)
+            problem_type=as.integer(orig_pt),
+            group_column=opt_chr_col(originalResample, "group_column"),
+            batch_column=opt_chr_col(originalResample, "batch_column"),
+            batch_method=opt_chr_col(originalResample, "batch_method"),
+            time_column=opt_chr_col(originalResample, "time_column")
         )
 
     exec_res <- dbExecuteGetLastId(query, accept_counts = c(1L))
@@ -958,9 +1169,15 @@ db.apps.pandora.saveRecursiveFeatureElimination <- function(modelData, modelPred
     return(newResampleID)
 }
 
-#' @title Fetch partition info and file paths for a resample row
+#' @title Fetch partition info and file paths for a resample row scoped strictly to queue & user
 #' @keywords internal
-db.apps.getResamplePartitionInfo <- function(resampleID) {
+db.apps.getResamplePartitionInfo <- function(parent_id, queue_id, user_id) {
+    pid <- suppressWarnings(as.integer(parent_id)[1L])
+    qid <- suppressWarnings(as.integer(queue_id)[1L])
+    uid <- suppressWarnings(as.integer(user_id)[1L])
+    if (is.na(pid) || pid <= 0L || is.na(qid) || qid <= 0L || is.na(uid) || uid <= 0L) {
+        return(data.frame())
+    }
     sql <- "SELECT
                 dr.id,
                 dr.dqid,
@@ -976,21 +1193,26 @@ db.apps.getResamplePartitionInfo <- function(resampleID) {
                 dr.selectedOptions,
                 dr.datapoints,
                 dr.problemType,
+                dr.group_column,
+                dr.batch_column,
+                dr.batch_method,
+                dr.time_column,
                 dr.status,
                 uft.file_path AS remotePathTrain,
                 ufte.file_path AS remotePathTest
             FROM dataset_resamples dr
-            LEFT JOIN users_files uft ON uft.id = dr.ufid_train
-            LEFT JOIN users_files ufte ON ufte.id = dr.ufid_test
-            WHERE dr.id = ?resampleID
+            INNER JOIN dataset_queue dq ON dq.id = dr.dqid
+            LEFT JOIN users_files uft ON uft.id = dr.ufid_train AND uft.uid = dq.uid
+            LEFT JOIN users_files ufte ON ufte.id = dr.ufid_test AND ufte.uid = dq.uid
+            WHERE dr.id = ?resampleID AND dr.dqid = ?queueID AND dq.uid = ?userID
             LIMIT 1;"
-    query <- sqlInterpolate(databasePool, sql, resampleID = as.integer(resampleID))
+    query <- sqlInterpolate(databasePool, sql, resampleID = pid, queueID = qid, userID = uid)
     dbGetQuery(databasePool, query)
 }
 
 #' @title Ensure a data_source = 3 permuted twin row exists for a post-RFE child resample
 #' @keywords internal
-db.apps.pandora.ensureRfePermutedTwin <- function(queueID, rfeResampleID, origResampleID = NULL) {
+db.apps.pandora.ensureRfePermutedTwin <- function(queueID, rfeResampleID, origResampleID = NULL, userID = NULL) {
     q_chk <- "SELECT id FROM dataset_resamples WHERE dqid = ?dqid AND data_source = 3 AND parent_resample_id IN (?rfe_id, ?orig_id) LIMIT 1;"
     orig_id_val <- if (!is.null(origResampleID) && is.finite(as.numeric(origResampleID))) as.integer(origResampleID) else as.integer(rfeResampleID)
     chk <- dbGetQuery(databasePool, sqlInterpolate(databasePool, q_chk, dqid = as.integer(queueID), rfe_id = as.integer(rfeResampleID), orig_id = orig_id_val))
@@ -998,7 +1220,8 @@ db.apps.pandora.ensureRfePermutedTwin <- function(queueID, rfeResampleID, origRe
         return(as.integer(chk$id[1]))
     }
 
-    rfe_row <- db.apps.getResamplePartitionInfo(rfeResampleID)
+    eff_uid <- if (!is.null(userID)) userID else getOption("pandora.current_uid", NA_integer_)
+    rfe_row <- db.apps.getResamplePartitionInfo(rfeResampleID, queueID, eff_uid)
     if (nrow(rfe_row) == 0L) {
         return(NULL)
     }
@@ -1012,14 +1235,24 @@ db.apps.pandora.ensureRfePermutedTwin <- function(queueID, rfeResampleID, origRe
     pt <- suppressWarnings(as.integer(rfe_row$problemType[1]))
     if (is.na(pt) || !(pt %in% c(1L, 2L, 4L))) pt <- 1L
 
+    opt_chr_col <- function(df, col_name) {
+        if (!(col_name %in% names(df)) || nrow(df) == 0L || is.null(df[[col_name]][1L]) || is.na(df[[col_name]][1L])) {
+            return(NA_character_)
+        }
+        v <- as.character(df[[col_name]][1L])
+        if (nzchar(v)) v else NA_character_
+    }
+
     ins_sql <- "INSERT INTO `dataset_resamples`
         (`id`, `dqid`, `ufid`, `ufid_train`, `ufid_test`, `data_source`, `parent_resample_id`,
          `samples_total`, `samples_training`, `samples_testing`, `features_total`, `selectedOptions`,
-         `datapoints`, `problemType`, `status`, `servers_finished`, `processing_time`, `error`, `created`, `updated`)
+         `datapoints`, `problemType`, `group_column`, `batch_column`, `batch_method`, `time_column`,
+         `status`, `servers_finished`, `processing_time`, `error`, `created`, `updated`)
         VALUES
         (NULL, ?dqid, ?ufid, NULL, NULL, 3, ?parent_resample_id,
          ?samples_total, 0, 0, ?features_total, ?selected_options,
-         ?datapoints, ?problem_type, 2, 0, NULL, NULL, NOW(), NOW());"
+         ?datapoints, ?problem_type, ?group_column, ?batch_column, ?batch_method, ?time_column,
+         2, 0, NULL, NULL, NOW(), NOW());"
 
     ins_q <- pool::sqlInterpolate(
         databasePool, ins_sql,
@@ -1030,7 +1263,11 @@ db.apps.pandora.ensureRfePermutedTwin <- function(queueID, rfeResampleID, origRe
         features_total = as.integer(rfe_row$features_total[1]),
         selected_options = as.character(jsonlite::toJSON(rfe_opts, auto_unbox = TRUE)),
         datapoints = as.integer(rfe_row$datapoints[1]),
-        problem_type = as.integer(pt)
+        problem_type = as.integer(pt),
+        group_column = opt_chr_col(rfe_row, "group_column"),
+        batch_column = opt_chr_col(rfe_row, "batch_column"),
+        batch_method = opt_chr_col(rfe_row, "batch_method"),
+        time_column = opt_chr_col(rfe_row, "time_column")
     )
     exec_res <- dbExecuteGetLastId(ins_q, accept_counts = c(1L))
     if (!is.null(exec_res$last_id)) as.integer(exec_res$last_id) else NULL

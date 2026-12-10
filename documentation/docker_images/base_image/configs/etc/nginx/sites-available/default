@@ -1,4 +1,5 @@
-# Default server configuration
+# PANDORA_HARDENED_VHOST
+# Default server configuration (frontend)
 #
 server {
 	listen placeholder_frontend_port; #FRONTEND_PORT
@@ -8,24 +9,48 @@ server {
 
 	server_name placeholder_frontend_url; #FRONTEND_URL
 
-    index index.html;
-    
-    charset utf-8;
+	server_tokens off;
+	client_max_body_size 128M;
 
-    location / {
-            try_files $uri $uri/ =404;
-    }
+	add_header X-Content-Type-Options "nosniff" always;
+	add_header X-Frame-Options "DENY" always;
+	add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+	add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+	add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: http://localhost:3010 http://localhost:3011 http://localhost:3012 http://localhost:3013; connect-src 'self' http://localhost:3010 http://localhost:3011 http://localhost:3012 http://localhost:3013; frame-src 'self' blob: http://localhost:3010 http://localhost:3011 http://localhost:3012 http://localhost:3013; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self';" always; #PANDORA_CSP
+
+	index index.html;
+	charset utf-8;
+
+	location ~* \.map$ {
+		deny all;
+		return 404;
+	}
+
+	location ~ /\. {
+		deny all;
+		access_log off;
+		log_not_found off;
+	}
+
+	location / {
+		try_files $uri $uri/ =404;
+	}
 
 	location ~* \.(?:jpg|jpeg|gif|png|ico|cur|gz|svg|mp4|ogg|ogv|webm|htc)$ {
-            expires max;
-            log_not_found off;
-    }
+		expires max;
+		log_not_found off;
+	}
 
 	# CSS and Javascript
 	location ~* \.(?:css|js)$ {
-	    add_header Cache-Control "no-store, no-cache, must-revalidate, proxy-revalidate";
-	    expires off;
-	    access_log off;
+		add_header Cache-Control "no-store, no-cache, must-revalidate, proxy-revalidate" always;
+		add_header X-Content-Type-Options "nosniff" always;
+		add_header X-Frame-Options "DENY" always;
+		add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+		add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+		add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: http://localhost:3010 http://localhost:3011 http://localhost:3012 http://localhost:3013; connect-src 'self' http://localhost:3010 http://localhost:3011 http://localhost:3012 http://localhost:3013; frame-src 'self' blob: http://localhost:3010 http://localhost:3011 http://localhost:3012 http://localhost:3013; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self';" always; #PANDORA_CSP
+		expires off;
+		access_log off;
 	}
 
 	access_log /var/log/nginx/dashboard.genular.localhost_access.log;

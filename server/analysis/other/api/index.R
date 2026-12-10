@@ -1,6 +1,13 @@
+.pandora_avail_pkgs_cache <- new.env(parent = emptyenv())
+
 #' @get /analysis/other/sam/renderOptions
 pandora$handle$analysis$other$availablePackages <- expression(
-    function(){
+    function(req = NULL, res = NULL, ...){
+        now_num <- as.numeric(Sys.time())
+        cached_at <- if (base::exists("ts", envir = .pandora_avail_pkgs_cache, inherits = FALSE)) base::get("ts", envir = .pandora_avail_pkgs_cache, inherits = FALSE) else 0
+        if (base::exists("payload", envir = .pandora_avail_pkgs_cache, inherits = FALSE) && (now_num - cached_at) < 600) {
+            return(base::get("payload", envir = .pandora_avail_pkgs_cache, inherits = FALSE))
+        }
         # Get R version information
         r_version <- paste0(R.Version()$major, ".", R.Version()$minor)
         installed_packages <- rownames(installed.packages())
@@ -56,9 +63,12 @@ pandora$handle$analysis$other$availablePackages <- expression(
 
         data[sapply(data, is.null)] <- NULL
 
-        return(list(
+        result <- list(
             status = "success",
             data = data
-        ))
+        )
+        base::assign("payload", result, envir = .pandora_avail_pkgs_cache)
+        base::assign("ts", now_num, envir = .pandora_avail_pkgs_cache)
+        return(result)
     }
 )

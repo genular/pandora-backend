@@ -156,28 +156,41 @@ class PublicDatabases {
 		if ($bundledArchive === null) {
 			return false;
 		}
-		$extractDir = rtrim(sys_get_temp_dir(), '/') . '/pandora_pub_' . bin2hex(random_bytes(6));
-		if (!@mkdir($extractDir, 0777, true) && !is_dir($extractDir)) {
+		$extractDir = \PANDORA\Helpers\Helpers::resolveRuntimePath($this->Config, 'extract') . '/pandora_pub_' . bin2hex(random_bytes(8));
+		$tarBin = $this->FileSystem->getTarBinary() ?: '/usr/bin/tar';
+		$ext = \PANDORA\Helpers\Helpers::safeExtractTar($tarBin, $bundledArchive, $extractDir);
+		if (!$ext['ok'] || count($ext['files']) === 0) {
+			if (is_dir($extractDir)) {
+				$this->Helpers->rrmdir($extractDir);
+			}
 			return false;
 		}
-		$cmd = 'tar -xzf ' . escapeshellarg($bundledArchive) . ' -C ' . escapeshellarg($extractDir) . ' 2>/dev/null';
-		@shell_exec($cmd);
-
-		$extractedCsv = $extractDir . '/' . $hash . '.csv';
-		if (!is_file($extractedCsv)) {
-			$found = glob($extractDir . '/*.csv') ?: [];
-			$extractedCsv = !empty($found) ? $found[0] : '';
+		$extractedCsv = '';
+		foreach ($ext['files'] as $f) {
+			if (basename($f) === $hash . '.csv') {
+				$extractedCsv = $f;
+				break;
+			}
 		}
-		if ($extractedCsv === '' || !is_file($extractedCsv)) {
-			@rmdir($extractDir);
+		if ($extractedCsv === '') {
+			foreach ($ext['files'] as $f) {
+				if (strtolower(pathinfo($f, PATHINFO_EXTENSION)) === 'csv') {
+					$extractedCsv = $f;
+					break;
+				}
+			}
+		}
+		if ($extractedCsv === '' || is_link($extractedCsv) || !is_file($extractedCsv)) {
+			$this->Helpers->rrmdir($extractDir);
 			return false;
 		}
-		$destCsv = $extractDir . '/' . basename($targetFileName);
+		$destCsv = $extractDir . '/' . \PANDORA\System\FileSystem::sanitizeDownloadFilename(basename($targetFileName), 'dataset.csv');
 		if ($extractedCsv !== $destCsv && !@rename($extractedCsv, $destCsv)) {
 			@copy($extractedCsv, $destCsv);
 			@unlink($extractedCsv);
 		}
-		return is_file($destCsv) ? $destCsv : false;
+		@chmod($destCsv, 0640);
+		return (!is_link($destCsv) && is_file($destCsv)) ? $destCsv : false;
 	}
 
 	/**

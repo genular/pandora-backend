@@ -63,28 +63,40 @@ class UsersSessions {
 	public function getUserIdBySessionId($sessionId) {
 		AuthSecurityService::ensureSchema($this->database->pdo);
 
+		$raw = trim((string) $sessionId);
+		if ($raw === '') {
+			return false;
+		}
+		$hashedSession = \PANDORA\Helpers\Helpers::hashOpaqueToken($raw);
+
 		$stmt = $this->database->pdo->prepare("
 			SELECT us.id, us.uid, COALESCE(u.email_status, 0) AS email_status,
+			       COALESCE(ud.account_type, 2) AS account_type,
 			       (us.last_seen IS NULL OR us.last_seen < DATE_SUB(NOW(), INTERVAL 5 MINUTE)) AS should_refresh
 			FROM users_sessions us
 			INNER JOIN users u ON us.uid = u.id
+			LEFT JOIN users_details ud ON ud.uid = u.id
 			WHERE us.session = :sess
 			  AND COALESCE(u.email_status, 0) >= 0
-			  AND (us.expires_at IS NULL OR us.expires_at > NOW())
+			  AND us.expires_at IS NOT NULL
+			  AND us.expires_at > NOW()
 			LIMIT 1
 		");
-		$stmt->execute([':sess' => (string) $sessionId]);
+		$stmt->execute([':sess' => $hashedSession]);
 		$row = $stmt->fetch(\PDO::FETCH_ASSOC);
 		if (!is_array($row) || (int) $row['email_status'] < 0) {
 			return false;
 		}
 
 		if ((int) $row['should_refresh'] === 1) {
+			$isAdmin = ((int) ($row['account_type'] ?? 2) === 1);
+			$slidingDays = $isAdmin ? 7 : 14;
+			$maxDays = $isAdmin ? 14 : 30;
 			try {
 				$upd = $this->database->pdo->prepare("
 					UPDATE users_sessions
 					SET last_seen = NOW(),
-					    expires_at = LEAST(DATE_ADD(COALESCE(created, NOW()), INTERVAL 30 DAY), DATE_ADD(NOW(), INTERVAL 14 DAY))
+					    expires_at = LEAST(DATE_ADD(COALESCE(created, NOW()), INTERVAL {$maxDays} DAY), DATE_ADD(NOW(), INTERVAL {$slidingDays} DAY))
 					WHERE id = :id
 				");
 				$upd->execute([':id' => (int) $row['id']]);
@@ -97,23 +109,27 @@ class UsersSessions {
 	}
 
 	/**
-	 * Sets new session ID for the user
+	 * Sets new session ID for the user (stored as sha256:<hex> at rest; plaintext returned once to caller)
 	 * @param [int] $userId ID of the user
 	 */
 	public function setSessionId($userId) {
 		AuthSecurityService::ensureSchema($this->database->pdo);
 
 		$sessionHash = bin2hex(random_bytes(32));
+		$storedSession = \PANDORA\Helpers\Helpers::hashOpaqueToken($sessionHash);
 		$remoteIp = substr(AuthSecurityService::resolveClientIp(), 0, 45);
 		$uid = (int) $userId;
 
+		$roleRow = $this->database->get('users_details', ['account_type [Int]'], ['uid' => $uid]);
+		$slidingDays = (is_array($roleRow) && (int) ($roleRow['account_type'] ?? 2) === 1) ? 7 : 14;
+
 		$this->database->insert("users_sessions", [
 			"uid" => $uid,
-			"session" => $sessionHash,
+			"session" => $storedSession,
 			"remote_ip" => $remoteIp !== '' ? $remoteIp : "127.0.0.1",
 			"created" => Medoo::raw("NOW()"),
 			"last_seen" => Medoo::raw("NOW()"),
-			"expires_at" => Medoo::raw("DATE_ADD(NOW(), INTERVAL 14 DAY)"),
+			"expires_at" => Medoo::raw("DATE_ADD(NOW(), INTERVAL {$slidingDays} DAY)"),
 		]);
 
 		try {

@@ -32,20 +32,50 @@ $app->get('/backend/queue/exploration/variableImportance', function (Request $re
 		$selectedOutcomeOptionsIDs = $selectedOutcomeOptionsIDs !== null && $selectedOutcomeOptionsIDs !== '' ? [$selectedOutcomeOptionsIDs] : [0];
 	}
 
-	$page = $request->getQueryParam('page', 1);
-	$page_size = $request->getQueryParam('page_size', 20);
+	$page = max(1, (int) $request->getQueryParam('page', 1));
+	$page_size = max(1, min(200, (int) $request->getQueryParam('page_size', 20)));
 	$sort = $request->getQueryParam('sort', false);
 	// Cast string to boolean
 	$sort = $sort === 'true' ? true : false;
 
 	$sort_by = $request->getQueryParam('sort_by', 'feature_name');
 
-	$ModelsVariables = $this->get('PANDORA\Models\ModelsVariables');
-	$variableImportanceData = $ModelsVariables->getVariableImportance($modelsID, intval($page), intval($page_size), $sort, $sort_by, $selectedOutcomeOptionsIDs);
-
-	$DatasetQueue = $this->get('PANDORA\Dataset\DatasetQueue');
 	/** @var \PANDORA\System\AdminService $AdminService */
 	$AdminService = $this->get('PANDORA\System\AdminService');
+	$isGlobalAdmin = $AdminService->isGlobalAdmin((int) $user_id);
+
+	// Sanitize and verify ownership of every requested model ID (SEC-08)
+	$cleanModelIds = [];
+	foreach ($modelsID as $rawMid) {
+		$mid = (int) $rawMid;
+		if ($mid > 0) {
+			$cleanModelIds[$mid] = $mid;
+		}
+	}
+	$modelsID = array_values($cleanModelIds);
+	if (count($modelsID) === 0) {
+		return $response->withJson(["success" => true, "data" => [], "total" => 0]);
+	}
+	if (!$isGlobalAdmin) {
+		$pdo = $this->get('Medoo\Medoo')->pdo;
+		$placeholders = implode(',', array_fill(0, count($modelsID), '?'));
+		$ownStmt = $pdo->prepare(
+			"SELECT COUNT(DISTINCT m.id)
+			 FROM models m
+			 INNER JOIN dataset_resamples dr ON dr.id = m.drid
+			 INNER JOIN dataset_queue dq ON dq.id = dr.dqid
+			 WHERE m.id IN ($placeholders) AND dq.uid = ?"
+		);
+		$ownStmt->execute(array_merge($modelsID, [(int) $user_id]));
+		if ((int) $ownStmt->fetchColumn() !== count($modelsID)) {
+			return $response->withJson(["success" => false, "message" => "Access denied for requested model(s)."], 403);
+		}
+	}
+
+	$ModelsVariables = $this->get('PANDORA\Models\ModelsVariables');
+	$variableImportanceData = $ModelsVariables->getVariableImportance($modelsID, $page, $page_size, $sort, $sort_by, $selectedOutcomeOptionsIDs);
+
+	$DatasetQueue = $this->get('PANDORA\Dataset\DatasetQueue');
 	$effectiveUid = $AdminService->resolveEffectiveQueueOwner((int) $user_id, (int) $pqid);
 	$queueDetails = $DatasetQueue->getDetailsByID($pqid, $effectiveUid);
 

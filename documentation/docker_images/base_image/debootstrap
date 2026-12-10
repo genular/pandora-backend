@@ -109,8 +109,23 @@ cp "$rootfsDir/../../configs/etc/apt/apt.conf.d/10-assume_yes" "$rootfsDir/etc/a
 cp "$rootfsDir/../../configs/etc/apt/apt.conf.d/20auto-upgrades" "$rootfsDir/etc/apt/apt.conf.d/20auto-upgrades"
 cp "$rootfsDir/../../configs/etc/resolv.conf" "$rootfsDir/etc/resolv.conf"
 
-cp "$rootfsDir/../../configs/root/.my.cnf" "$rootfsDir/root/.my.cnf"
-chmod 0600 "$rootfsDir/root/.my.cnf"
+# Generate random build-time MariaDB credentials (override via MYSQL_ROOT_PASSWORD / MYSQL_APP_PASSWORD if desired)
+MYSQL_ROOT_PASS="${MYSQL_ROOT_PASSWORD:-$(openssl rand -hex 24)}"
+MYSQL_APP_PASS="${MYSQL_APP_PASSWORD:-$(openssl rand -hex 24)}"
+case "$MYSQL_ROOT_PASS$MYSQL_APP_PASS" in
+	*$'\n'*|*$'\r'*)
+		echo >&2 "error: MYSQL_ROOT_PASSWORD and MYSQL_APP_PASSWORD must not contain newline characters"
+		exit 1
+		;;
+esac
+mkdir -p "$rootfsDir/root"
+old_umask=$(umask)
+umask 077
+printf '[client]\nuser=root\npassword=%s\n' "$MYSQL_ROOT_PASS" > "$rootfsDir/root/.my.cnf"
+printf '[client]\nuser=genular\npassword=%s\n' "$MYSQL_APP_PASS" > "$rootfsDir/root/.my-app.cnf"
+umask "$old_umask"
+chmod 0600 "$rootfsDir/root/.my.cnf" "$rootfsDir/root/.my-app.cnf"
+unset MYSQL_ROOT_PASS MYSQL_APP_PASS old_umask
 
 cat > "$rootfsDir/etc/hosts" << '__EOS__'
 127.0.0.1	localhost
@@ -278,11 +293,11 @@ echo "Installation of basic dependencies START"
 
 	sleep 7
 
+	MYSQL_ROOT_PASS=$(sed -n 's/^password=//p' /root/.my.cnf | head -n 1)
+	MYSQL_ROOT_PASS_SQL=$(printf '%s' "$MYSQL_ROOT_PASS" | sed "s/'/''/g")
 mysql --user=root <<_EOF_
 	FLUSH PRIVILEGES;
-	ALTER USER root@localhost IDENTIFIED VIA mysql_native_password USING PASSWORD('genular');
-	CREATE USER 'root'@'%' IDENTIFIED VIA mysql_native_password USING PASSWORD('genular');
-	GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' REQUIRE NONE WITH GRANT OPTION MAX_QUERIES_PER_HOUR 0 MAX_CONNECTIONS_PER_HOUR 0 MAX_UPDATES_PER_HOUR 0 MAX_USER_CONNECTIONS 0;
+	ALTER USER 'root'@'localhost' IDENTIFIED VIA mysql_native_password USING PASSWORD('${MYSQL_ROOT_PASS_SQL}');
 	FLUSH PRIVILEGES;
 
 	DELETE FROM mysql.user WHERE User='';
@@ -294,6 +309,7 @@ mysql --user=root <<_EOF_
 	
 	FLUSH PRIVILEGES;
 _EOF_
+	unset MYSQL_ROOT_PASS MYSQL_ROOT_PASS_SQL
 
 __EOS__
 )
@@ -307,7 +323,7 @@ cp "$rootfsDir/../../configs/etc/ssh/ssh_config" "$rootfsDir/etc/ssh/ssh_config"
 echo "Installation of basic dependencies END"
 
 mkdir -p "$rootfsDir/var/www/html"
-cp "$rootfsDir/../../configs/var/www/genular-info.php" "$rootfsDir/var/www/html/genular-info.php"
+rm -f "$rootfsDir/var/www/html/genular-info.php"
 
 cp "$rootfsDir/../../configs/etc/nginx/nginx.conf" "$rootfsDir/etc/nginx/nginx.conf"
 cp "$rootfsDir/../../configs/etc/nginx/sites-available/default" "$rootfsDir/etc/nginx/sites-available/default"
@@ -315,20 +331,21 @@ cp "$rootfsDir/../../configs/etc/nginx/sites-available/genular.conf" "$rootfsDir
 
 ## Add PANDORA analysis CRONtab file
 cp "$rootfsDir/../../configs/etc/cron.d/genular" "$rootfsDir/etc/cron.d/genular"
-chmod +x "$rootfsDir/etc/cron.d/genular"
+chown root:root "$rootfsDir/etc/cron.d/genular"
+chmod 0644 "$rootfsDir/etc/cron.d/genular"
 touch "$rootfsDir/var/log/cron.log"
 
 echo "Installation of advanced dependencies START"
 ( rootfs_chroot /bin/sh << '__EOS__'
 	
-	ln -s /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default
-	ln -s /etc/nginx/sites-available/genular.conf /etc/nginx/sites-enabled/genular.conf
+	ln -sf /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default
+	ln -sf /etc/nginx/sites-available/genular.conf /etc/nginx/sites-enabled/genular.conf
 
 	chown genular:www-data /etc/nginx/sites-available/genular.conf
 	chown genular:www-data /etc/nginx/sites-available/default
 
-	chmod 664 /etc/nginx/sites-available/genular.conf 
-	chmod 664 /etc/nginx/sites-available/default
+	chmod 0640 /etc/nginx/sites-available/genular.conf
+	chmod 0640 /etc/nginx/sites-available/default
 
 	## Change the Primary Group of a genular user
 	usermod -g www-data genular
@@ -429,18 +446,17 @@ echo "Installation of advanced dependencies START"
 	echo 'www-data ALL=(root) NOPASSWD: /usr/bin/supervisorctl' | sudo tee /etc/sudoers.d/www-data-supervisorctl
 	sudo chmod 440 /etc/sudoers.d/www-data-supervisorctl
 
-	## Socket location directory
-	mkdir -p "$rootfsDir/run/php"
+	## Socket location directory (inside chroot)
+	mkdir -p /run/php
 
-	## Set PHP session directory permissions
-	mkdir -p "/var/lib/php/sessions"
+	## Set PHP session directory permissions (inside chroot)
+	mkdir -p /var/lib/php/sessions
 	chown -hR root:www-data /var/lib/php
-	
-	chmod 777 "/var/lib/php/sessions"
-	chmod 776 "/var/lib/php"
+	chmod 0755 /var/lib/php
+	chmod 1733 /var/lib/php/sessions
 
-	mkdir -p "$rootfsDir/var/log/nginx"
-	mkdir -p "$rootfsDir/var/log/mysql"
+	mkdir -p /var/log/nginx
+	mkdir -p /var/log/mysql
 
 	sudo chown mysql:mysql /var/log/mysql
 
@@ -450,46 +466,61 @@ echo "Installation of advanced dependencies START"
 
 	echo "===> INSTALLATION step: 7"
 	
-	## Create GENULAR mysql USER
-	PASSWDDB="genular"
+	## Create GENULAR mysql USER (localhost-only, build-time generated credential)
 	MAINDB="genular"
+	if [ -r /root/.my-app.cnf ]; then
+	    PASSWDDB=$(sed -n 's/^password=//p' /root/.my-app.cnf | head -n 1)
+	else
+	    PASSWDDB=$(openssl rand -hex 24)
+	fi
+	PASSWDDB_SQL=$(printf '%s' "$PASSWDDB" | sed "s/'/''/g")
 
 	# If /root/.my.cnf exists then it won't ask for root password
 	if [ -f /root/.my.cnf ]; then
-	    mysql -e "CREATE DATABASE ${MAINDB} /*\!40100 DEFAULT CHARACTER SET utf8 */;"
-
-	    mysql -e "CREATE USER ${MAINDB}@localhost IDENTIFIED BY '${PASSWDDB}';"
+	    mysql -e "CREATE DATABASE IF NOT EXISTS ${MAINDB} /*\!40100 DEFAULT CHARACTER SET utf8mb4 */;"
+	    mysql -e "CREATE USER IF NOT EXISTS '${MAINDB}'@'localhost' IDENTIFIED BY '${PASSWDDB_SQL}';"
+	    mysql -e "ALTER USER '${MAINDB}'@'localhost' IDENTIFIED BY '${PASSWDDB_SQL}';"
 	    mysql -e "GRANT ALL PRIVILEGES ON ${MAINDB}.* TO '${MAINDB}'@'localhost';"
-
-	    mysql -e "CREATE USER '${MAINDB}'@'%' IDENTIFIED BY '${PASSWDDB}';"
-		mysql -e "GRANT ALL PRIVILEGES ON ${MAINDB}.* TO '${MAINDB}'@'%';"
-	
+	    mysql -e "DELETE FROM mysql.user WHERE User='${MAINDB}' AND Host NOT IN ('localhost', '127.0.0.1', '::1');"
 	    mysql -e "FLUSH PRIVILEGES;"
 
-	# If /root/.my.cnf doesn't exist then it'll ask for root password   
+	# If /root/.my.cnf doesn't exist then it'll ask for root password
 	else
 	    echo "Please enter root user MySQL password!"
-	    read rootpasswd
-	    mysql -uroot -p${rootpasswd} -e "CREATE DATABASE ${MAINDB} /*\!40100 DEFAULT CHARACTER SET utf8 */;"
-
-	    mysql -uroot -p${rootpasswd} -e "CREATE USER ${MAINDB}@localhost IDENTIFIED BY '${PASSWDDB}';"
-	    mysql -uroot -p${rootpasswd} -e "GRANT ALL PRIVILEGES ON ${MAINDB}.* TO '${MAINDB}'@'localhost';"
-
-	    mysql -uroot -p${rootpasswd} -e "CREATE USER ${MAINDB}@'%' IDENTIFIED BY '${PASSWDDB}';"
-	    mysql -uroot -p${rootpasswd} -e "GRANT ALL PRIVILEGES ON ${MAINDB}.* TO '${MAINDB}'@''%'';"
-
-	    mysql -uroot -p${rootpasswd} -e "FLUSH PRIVILEGES;"
+	    read -r rootpasswd
+	    MYSQL_PWD="${rootpasswd}" mysql -uroot -e "CREATE DATABASE IF NOT EXISTS ${MAINDB} /*\!40100 DEFAULT CHARACTER SET utf8mb4 */;"
+	    MYSQL_PWD="${rootpasswd}" mysql -uroot -e "CREATE USER IF NOT EXISTS '${MAINDB}'@'localhost' IDENTIFIED BY '${PASSWDDB_SQL}';"
+	    MYSQL_PWD="${rootpasswd}" mysql -uroot -e "ALTER USER '${MAINDB}'@'localhost' IDENTIFIED BY '${PASSWDDB_SQL}';"
+	    MYSQL_PWD="${rootpasswd}" mysql -uroot -e "GRANT ALL PRIVILEGES ON ${MAINDB}.* TO '${MAINDB}'@'localhost';"
+	    MYSQL_PWD="${rootpasswd}" mysql -uroot -e "DELETE FROM mysql.user WHERE User='${MAINDB}' AND Host NOT IN ('localhost', '127.0.0.1', '::1');"
+	    MYSQL_PWD="${rootpasswd}" mysql -uroot -e "FLUSH PRIVILEGES;"
+	    unset rootpasswd
 	fi
+	unset PASSWDDB PASSWDDB_SQL
 
 	## Lets try to install composer
 	cd /tmp && curl -sS https://getcomposer.org/installer -o composer-setup.php
 	php composer-setup.php --install-dir=/usr/local/bin --filename=composer
 
 
-	## We will use this directory in PANDORA to save data into
-	mkdir "/mnt/data" && chmod 777 "/mnt/data"
-	## If user mounts custom directory for data persistance we will use this one
-	mkdir "/mnt/usrdata" && chmod 777 "/mnt/usrdata"
+	## Private data, optional mount-point, and runtime scratch directories (shared via genular:www-data setgid)
+	mkdir -p /mnt/data /mnt/usrdata \
+	    /mnt/runtime/downloads \
+	    /mnt/runtime/plots_cache \
+	    /mnt/runtime/php_cache \
+	    /mnt/runtime/php_sessions \
+	    /mnt/runtime/uploads \
+	    /mnt/runtime/locks \
+	    /mnt/runtime/extract
+	chown -hR genular:www-data /mnt/data /mnt/usrdata /mnt/runtime
+	chmod 2770 /mnt/data /mnt/usrdata /mnt/runtime \
+	    /mnt/runtime/downloads \
+	    /mnt/runtime/plots_cache \
+	    /mnt/runtime/php_cache \
+	    /mnt/runtime/php_sessions \
+	    /mnt/runtime/uploads \
+	    /mnt/runtime/locks \
+	    /mnt/runtime/extract
 
 __EOS__
 )
@@ -507,6 +538,29 @@ fi
 
 
 cp "$rootfsDir/../../configs/etc/php/8.2/fpm/php.ini" "$rootfsDir/etc/php/8.2/fpm/php.ini"
+
+mkdir -p "$rootfsDir/etc/php/8.2/fpm/conf.d"
+cat > "$rootfsDir/etc/php/8.2/fpm/conf.d/99-pandora.ini" <<'__PHP_INI__'
+; PANDORA hardened PHP-FPM defaults
+display_errors = Off
+display_startup_errors = Off
+expose_php = Off
+cgi.fix_pathinfo = 0
+post_max_size = 128M
+upload_max_filesize = 128M
+session.cookie_httponly = 1
+session.cookie_samesite = Lax
+session.use_strict_mode = 1
+session.save_path = "/var/lib/php/sessions"
+; Enable session.cookie_secure = 1 when serving strictly over HTTPS/TLS
+; (left disabled by default because standalone Docker listens on http://localhost:3010)
+; session.cookie_secure = 1
+__PHP_INI__
+chmod 0644 "$rootfsDir/etc/php/8.2/fpm/conf.d/99-pandora.ini"
+
+mkdir -p "$rootfsDir/var/lib/php/sessions"
+chmod 0755 "$rootfsDir/var/lib/php"
+chmod 1733 "$rootfsDir/var/lib/php/sessions"
 
 echo "Installation of advanced dependencies END"
 # prevent upstart scripts from running during install/update
@@ -649,11 +703,19 @@ if [ -f "$rootfsDir/home/genular/install_dependencies.sh" ]; then
 	## Docker specific : adjust permissions
 	( rootfs_chroot /bin/sh << '__EOS__'
 		chown -hR genular:www-data "/var/www/genular"
+		if [ -f "/var/www/genular/pandora-backend/config.yml" ]; then
+			chown genular:www-data "/var/www/genular/pandora-backend/config.yml"
+			chmod 0640 "/var/www/genular/pandora-backend/config.yml"
+		fi
+		rm -f /var/www/genular/pandora-backend/server/backend/public/downloads/*.tar.gz
 __EOS__
 	)
+	rm -f "$rootfsDir/root/.my-app.cnf"
 	echo "Installing PANDORA deps END"
 
 fi
+
+rm -f "$rootfsDir/root/.my-app.cnf"
 
 
 # Docker mounts tmpfs at /dev and procfs at /proc so we can remove them

@@ -106,8 +106,8 @@ class AdminService
             $logsDir = dirname(__DIR__, 2) . '/source/logs';
         }
         if (!is_dir($logsDir)) {
-            @mkdir($logsDir, 0777, true);
-            @chmod($logsDir, 0777);
+            @mkdir($logsDir, 02770, true);
+            @chmod($logsDir, 02770);
         }
         $this->auditFilePath = rtrim($logsDir, '/') . '/admin_audit.jsonl';
     }
@@ -147,8 +147,8 @@ class AdminService
             ");
             $pdo->exec("
                 INSERT IGNORE INTO `admin_settings` (`setting_key`, `setting_value`, `updated_by`, `updated`) VALUES
-                ('open_registration_enabled', '1', NULL, NOW()),
-                ('allow_atomiclab_bypass', '1', NULL, NOW());
+                ('open_registration_enabled', '0', NULL, NOW()),
+                ('allow_atomiclab_bypass', '0', NULL, NOW());
             ");
             $this->tablesEnsured = true;
         } catch (\Throwable $e) {
@@ -333,7 +333,7 @@ class AdminService
                 }
                 @fclose($fp);
                 if ($isNew) {
-                    @chmod($this->auditFilePath, 0666);
+                    @chmod($this->auditFilePath, 0640);
                 }
                 $this->maybeCompactAuditFile();
             }
@@ -443,19 +443,38 @@ class AdminService
     // REGISTRATION POLICY, INVITE CODES & PASSWORD RESET HARDENING
     // =========================================================================
 
+    private static function escapeLike(string $value): string
+    {
+        return str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $value);
+    }
+
+    private static function maskInviteCode(string $code): string
+    {
+        $clean = trim($code);
+        if (strlen($clean) <= 6) {
+            return '••••';
+        }
+        return substr($clean, 0, 4) . '••••' . substr($clean, -2);
+    }
+
+    private function stopFlagPath(int $queueId): string
+    {
+        return Helpers::resolveRuntimePath($this->Config, 'locks') . '/stop_cron_analysis_' . $queueId;
+    }
+
     public function getRegistrationSettings(): array
     {
         $this->ensureTables();
         $rows = $this->database->select('admin_settings', ['setting_key', 'setting_value']);
         $map = [
-            'open_registration_enabled' => true,
-            'allow_atomiclab_bypass' => true,
+            'open_registration_enabled' => false,
+            'allow_atomiclab_bypass' => false,
         ];
         if (is_array($rows)) {
             foreach ($rows as $r) {
                 $k = (string) ($r['setting_key'] ?? '');
                 $v = (string) ($r['setting_value'] ?? '');
-                if (array_key_exists($k, $map)) {
+                if ($k === 'open_registration_enabled') {
                     $map[$k] = ($v === '1' || strtolower($v) === 'true');
                 }
             }
@@ -493,7 +512,8 @@ class AdminService
 
         // Check admin-issued invite codes first (work even when open registration is disabled)
         $stmt = $this->database->pdo->prepare("
-            SELECT id, code, assign_account_type, max_uses, uses_count, expires_at, is_active
+            SELECT id, code, assign_account_type, max_uses, uses_count, expires_at, is_active,
+                   (expires_at IS NOT NULL AND expires_at <= NOW()) AS is_expired
             FROM admin_invite_codes
             WHERE LOWER(code) = LOWER(:code)
             LIMIT 1
@@ -521,7 +541,7 @@ class AdminService
                     'reason' => 'This invite code has reached its maximum usage limit.',
                 ];
             }
-            if (!empty($invite['expires_at']) && strtotime((string) $invite['expires_at']) <= time()) {
+            if (!empty($invite['is_expired'])) {
                 return [
                     'valid' => false,
                     'mode' => 'invalid',
@@ -555,21 +575,13 @@ class AdminService
         }
 
         if (strtolower($code) === base64_decode('YXRvbWljbGFi')) {
-            if (!$settings['allow_atomiclab_bypass']) {
-                return [
-                    'valid' => false,
-                    'mode' => 'invalid',
-                    'assign_account_type' => 2,
-                    'invite_id' => null,
-                    'reason' => 'Shared bypass registration code is disabled on this instance.',
-                ];
-            }
+            // Hardcoded shared bypass code permanently disabled (SEC-15)
             return [
-                'valid' => true,
-                'mode' => 'atomiclab',
+                'valid' => false,
+                'mode' => 'invalid',
                 'assign_account_type' => 2,
                 'invite_id' => null,
-                'reason' => 'Standard user bypass code.',
+                'reason' => 'Shared bypass registration code is disabled. Please use an administrator invite code.',
             ];
         }
 
@@ -582,20 +594,25 @@ class AdminService
         ];
     }
 
-    public function consumeInviteCode(int $inviteId): void
+    public function consumeInviteCode(int $inviteId): bool
     {
         if ($inviteId <= 0) {
-            return;
+            return false;
         }
         $this->ensureTables();
+        // Atomic conditional increment defeats concurrent max_uses redemption races (SEC-17)
         $stmt = $this->database->pdo->prepare("
             UPDATE admin_invite_codes
             SET uses_count = uses_count + 1,
                 is_active = CASE WHEN max_uses > 0 AND (uses_count + 1) >= max_uses THEN 0 ELSE is_active END,
                 updated = NOW()
             WHERE id = :id
+              AND is_active = 1
+              AND (max_uses = 0 OR uses_count < max_uses)
+              AND (expires_at IS NULL OR expires_at > NOW())
         ");
         $stmt->execute([':id' => $inviteId]);
+        return $stmt->rowCount() === 1;
     }
 
     /**
@@ -706,7 +723,7 @@ class AdminService
             $actorUid,
             'invite.created',
             'Invite #' . $newId,
-            sprintf('Created invite code "%s" (role=%s, max_uses=%s)', $code, self::roleLabel($role), $maxUses === 0 ? 'unlimited' : (string) $maxUses),
+            sprintf('Created invite code "%s" (role=%s, max_uses=%s)', self::maskInviteCode((string) $code), self::roleLabel($role), $maxUses === 0 ? 'unlimited' : (string) $maxUses),
             ['invite_id' => $newId, 'role' => $role, 'max_uses' => $maxUses, 'expires_at' => $expiresAt],
             $ip
         );
@@ -728,7 +745,7 @@ class AdminService
 
         if ($action === 'update_settings') {
             $updates = [];
-            foreach (['open_registration_enabled', 'allow_atomiclab_bypass'] as $key) {
+            foreach (['open_registration_enabled'] as $key) {
                 if (array_key_exists($key, $payload)) {
                     $val = !empty($payload[$key]) ? '1' : '0';
                     $stmt = $this->database->pdo->prepare("
@@ -776,7 +793,7 @@ class AdminService
                 $actorUid,
                 'invite.toggled',
                 'Invite #' . $inviteId,
-                sprintf('%s invite code "%s"', $next === 1 ? 'Activated' : 'Deactivated', $inv['code']),
+                sprintf('%s invite code "%s"', $next === 1 ? 'Activated' : 'Deactivated', self::maskInviteCode((string) $inv['code'])),
                 ['invite_id' => $inviteId, 'is_active' => (bool) $next],
                 $ip
             );
@@ -786,7 +803,7 @@ class AdminService
                 $actorUid,
                 'invite.deleted',
                 'Invite #' . $inviteId,
-                sprintf('Deleted invite code "%s"', $inv['code']),
+                sprintf('Deleted invite code "%s"', self::maskInviteCode((string) $inv['code'])),
                 ['invite_id' => $inviteId],
                 $ip
             );
@@ -834,7 +851,7 @@ class AdminService
             LEFT JOIN users_details ud ON u.id = ud.uid
         ")->fetch(PDO::FETCH_ASSOC) ?: [];
 
-        $activeSessions = (int) $pdo->query("SELECT COUNT(*) FROM users_sessions")->fetchColumn();
+        $activeSessions = (int) $pdo->query("SELECT COUNT(*) FROM users_sessions WHERE expires_at IS NOT NULL AND expires_at > NOW()")->fetchColumn();
 
         $queueAgg = $pdo->query("
             SELECT
@@ -853,7 +870,7 @@ class AdminService
         $modelAgg = $pdo->query("
             SELECT
                 COUNT(*) AS total_models,
-                SUM(CASE WHEN status > 0 THEN 1 ELSE 0 END) AS succeeded_models,
+                SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END) AS succeeded_models,
                 SUM(CASE WHEN status = 0 OR (error IS NOT NULL AND error != '') THEN 1 ELSE 0 END) AS failed_models
             FROM models
         ")->fetch(PDO::FETCH_ASSOC) ?: [];
@@ -1065,7 +1082,8 @@ class AdminService
         $diskTotal = @disk_total_space($dataPath);
 
         $cronLogPath = '/var/log/pandora-cron.log';
-        $stopFlags = glob('/tmp/stop_cron_analysis_*') ?: [];
+        $locksDir = Helpers::resolveRuntimePath($this->Config, 'locks');
+        $stopFlags = glob($locksDir . '/stop_cron_analysis_*') ?: [];
         $stopQueueIds = [];
         foreach ($stopFlags as $sf) {
             if (preg_match('/stop_cron_analysis_(\d+)$/', $sf, $m)) {
@@ -1134,8 +1152,8 @@ class AdminService
         $where = ['1 = 1'];
         $binds = [];
         if ($search !== '') {
-            $where[] = '(u.username LIKE :q OR ud.email LIKE :q OR ud.first_name LIKE :q OR ud.last_name LIKE :q)';
-            $binds[':q'] = '%' . $search . '%';
+            $where[] = "(u.username LIKE :q ESCAPE '\\\\' OR ud.email LIKE :q ESCAPE '\\\\' OR ud.first_name LIKE :q ESCAPE '\\\\' OR ud.last_name LIKE :q ESCAPE '\\\\')";
+            $binds[':q'] = '%' . self::escapeLike($search) . '%';
         }
         if ($roleFilter !== null && in_array($roleFilter, [1, 2, 3, 4], true)) {
             $where[] = 'COALESCE(ud.account_type, 2) = :role';
@@ -1174,7 +1192,7 @@ class AdminService
                 COALESCE(ud.account_type, 2) AS account_type,
                 ud.registration_key,
                 (ud.llm_api_key IS NOT NULL AND ud.llm_api_key != '') AS has_llm_key,
-                (SELECT COUNT(*) FROM users_sessions us WHERE us.uid = u.id) AS sessions_count,
+                (SELECT COUNT(*) FROM users_sessions us WHERE us.uid = u.id AND us.expires_at IS NOT NULL AND us.expires_at > NOW()) AS sessions_count,
                 (SELECT COUNT(*) FROM users_files uf WHERE uf.uid = u.id AND COALESCE(uf.item_type, 1) IN (1, 2)) AS files_count,
                 (SELECT COALESCE(SUM(uf2.size), 0) FROM users_files uf2 WHERE uf2.uid = u.id AND COALESCE(uf2.item_type, 1) IN (1, 2)) AS storage_bytes,
                 (SELECT COUNT(*) FROM dataset_queue dq WHERE dq.uid = u.id) AS queues_count,
@@ -1202,8 +1220,9 @@ class AdminService
             $r['role_label'] = self::roleLabel($r['account_type']);
             $r['is_suspended'] = $r['email_status'] < 0;
             $r['has_llm_key'] = !empty($r['has_llm_key']);
-            $r['has_unique_recovery_key'] = !$this->isForbiddenPasswordResetKey($rk);
-            $r['recovery_key_hint'] = $rk !== '' ? (strlen($rk) > 8 ? (substr($rk, 0, 4) . '...' . substr($rk, -4)) : 'shared/legacy') : 'none';
+            $isHashedKey = (strpos($rk, 'sha256:') === 0 && strlen($rk) === 71);
+            $r['has_unique_recovery_key'] = $isHashedKey || !$this->isForbiddenPasswordResetKey($rk);
+            $r['recovery_key_hint'] = $isHashedKey ? 'configured (hashed)' : ($rk !== '' ? 'legacy' : 'none');
             $r['sessions_count'] = (int) $r['sessions_count'];
             $r['files_count'] = (int) $r['files_count'];
             $r['storage_bytes'] = (int) $r['storage_bytes'];
@@ -1259,15 +1278,17 @@ class AdminService
         $sessStmt->execute([':uid' => $targetUid]);
         $rawSessions = $sessStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
         $sessions = [];
+        $hashedCallerSess = ($callerSessionId !== '') ? Helpers::hashOpaqueToken($callerSessionId) : '';
         foreach ($rawSessions as $s) {
             $rawTok = (string) ($s['session'] ?? '');
+            $dispTok = strpos($rawTok, 'sha256:') === 0 ? substr($rawTok, 7) : $rawTok;
             $sessions[] = [
                 'id' => (int) $s['id'],
                 'uid' => (int) $s['uid'],
                 'remote_ip' => (string) ($s['remote_ip'] ?? ''),
                 'created' => $s['created'],
-                'token_preview' => substr($rawTok, 0, 8) . '...' . substr($rawTok, -4),
-                'is_current_session' => ($callerSessionId !== '' && hash_equals($rawTok, $callerSessionId)),
+                'token_preview' => 'sha256:' . substr($dispTok, 0, 8) . '...' . substr($dispTok, -4),
+                'is_current_session' => ($hashedCallerSess !== '' && hash_equals($rawTok, $hashedCallerSess)),
             ];
         }
 
@@ -1350,7 +1371,7 @@ class AdminService
             'email' => $email,
             'phone' => $phone,
             'account_type' => $role,
-            'registration_key' => $recoveryKey,
+            'registration_key' => Helpers::hashOpaqueToken($recoveryKey),
             'created' => Medoo::raw('NOW()'),
             'updated' => Medoo::raw('NOW()'),
         ]);
@@ -1453,25 +1474,35 @@ class AdminService
         $rotatedKey = null;
         if (!empty($payload['rotate_recovery_key'])) {
             $rotatedKey = self::generatePersonalRecoveryKey();
-            $detUpdates['registration_key'] = $rotatedKey;
+            $detUpdates['registration_key'] = Helpers::hashOpaqueToken($rotatedKey);
             $changes[] = 'rotated personal recovery key';
         }
 
         $this->database->update('users_details', $detUpdates, ['uid' => $targetUid]);
 
         if ($nextStatus !== $currentStatus) {
-            $this->database->update('users', [
+            $userStatusUpdate = [
                 'email_status' => $nextStatus,
                 'updated' => Medoo::raw('NOW()'),
-            ], ['id' => $targetUid]);
+            ];
+            if ($nextStatus < 0) {
+                // Clear pending email verification token so suspended user cannot self-reactivate (SEC-16)
+                $userStatusUpdate['validation_hash'] = null;
+                $userStatusUpdate['validation_hash_expires_at'] = null;
+            }
+            $this->database->update('users', $userStatusUpdate, ['id' => $targetUid]);
             $statusNames = [-1 => 'Suspended', 0 => 'Unverified', 1 => 'Active'];
             $changes[] = sprintf('status %s -> %s', $statusNames[$currentStatus] ?? (string) $currentStatus, $statusNames[$nextStatus] ?? (string) $nextStatus);
             unset($this->adminCache[$targetUid]);
 
-            // Immediately revoke active sessions when suspending an account
+            // Immediately revoke active sessions AND personal API keys when suspending an account (SEC-14)
             if ($nextStatus < 0) {
                 $this->database->delete('users_sessions', ['uid' => $targetUid]);
-                $changes[] = 'revoked active sessions';
+                try {
+                    $this->database->delete('users_api_keys', ['uid' => $targetUid]);
+                } catch (\Throwable $ignored) {
+                }
+                $changes[] = 'revoked active sessions and API keys';
             }
         }
 
@@ -1514,7 +1545,7 @@ class AdminService
         $plainToApply = $newPassword !== null ? trim($newPassword) : '';
         if ($plainToApply === '') {
             $generatedTemporary = true;
-            $plainToApply = 'Pdr!' . substr(bin2hex(random_bytes(6)), 0, 10);
+            $plainToApply = 'Pdr!' . bin2hex(random_bytes(16));
         } elseif (
             (function_exists('mb_strlen') ? mb_strlen($plainToApply, 'UTF-8') : strlen($plainToApply)) < \PANDORA\Users\Users::PASSWORD_MIN_LENGTH ||
             strlen($plainToApply) > \PANDORA\Users\Users::PASSWORD_MAX_LENGTH
@@ -1531,25 +1562,27 @@ class AdminService
             'updated' => Medoo::raw('NOW()'),
         ], ['id' => $targetUid]);
 
-        $upgradedRecoveryKey = null;
-        $curKey = is_array($targetDet) ? (string) ($targetDet['registration_key'] ?? '') : '';
-        if ($this->isForbiddenPasswordResetKey($curKey)) {
-            $upgradedRecoveryKey = self::generatePersonalRecoveryKey();
-            $this->database->update('users_details', [
-                'registration_key' => $upgradedRecoveryKey,
-                'updated' => Medoo::raw('NOW()'),
-            ], ['uid' => $targetUid]);
-        }
+        // Always rotate recovery key on admin password reset (stored hashed at rest, SEC-14, SEC-18)
+        $upgradedRecoveryKey = self::generatePersonalRecoveryKey();
+        $this->database->update('users_details', [
+            'registration_key' => Helpers::hashOpaqueToken($upgradedRecoveryKey),
+            'updated' => Medoo::raw('NOW()'),
+        ], ['uid' => $targetUid]);
 
+        $hashedCallerSess = ($callerSessionId !== '') ? Helpers::hashOpaqueToken($callerSessionId) : '';
         $revokedCount = 0;
         if ($revokeSessions) {
-            if ($callerSessionId !== '') {
+            if ($hashedCallerSess !== '') {
                 $stmt = $this->database->pdo->prepare("DELETE FROM users_sessions WHERE uid = :uid AND session != :sess");
-                $stmt->execute([':uid' => $targetUid, ':sess' => $callerSessionId]);
+                $stmt->execute([':uid' => $targetUid, ':sess' => $hashedCallerSess]);
                 $revokedCount = $stmt->rowCount();
             } else {
                 $del = $this->database->delete('users_sessions', ['uid' => $targetUid]);
                 $revokedCount = $del ? $del->rowCount() : 0;
+            }
+            try {
+                $this->database->delete('users_api_keys', ['uid' => $targetUid]);
+            } catch (\Throwable $ignored) {
             }
         }
 
@@ -1579,12 +1612,13 @@ class AdminService
         string $ip = ''
     ): array {
         $revoked = 0;
+        $hashedCallerSess = ($callerSessionId !== '') ? Helpers::hashOpaqueToken($callerSessionId) : '';
         if ($sessionRowId !== null && $sessionRowId > 0) {
             $row = $this->database->get('users_sessions', ['id [Int]', 'uid [Int]', 'session'], ['id' => $sessionRowId]);
             if (!is_array($row)) {
                 throw new \RuntimeException('Session not found.');
             }
-            if ($callerSessionId !== '' && hash_equals((string) $row['session'], $callerSessionId)) {
+            if ($hashedCallerSess !== '' && hash_equals((string) $row['session'], $hashedCallerSess)) {
                 throw new \DomainException('Cannot revoke your own active administrator session from Admin Center. Use Sign Out instead.');
             }
             $del = $this->database->delete('users_sessions', ['id' => $sessionRowId]);
@@ -1598,9 +1632,9 @@ class AdminService
                 $ip
             );
         } elseif ($targetUid !== null && $targetUid > 0) {
-            if ($callerSessionId !== '') {
+            if ($hashedCallerSess !== '') {
                 $stmt = $this->database->pdo->prepare("DELETE FROM users_sessions WHERE uid = :uid AND session != :sess");
-                $stmt->execute([':uid' => $targetUid, ':sess' => $callerSessionId]);
+                $stmt->execute([':uid' => $targetUid, ':sess' => $hashedCallerSess]);
                 $revoked = $stmt->rowCount();
             } else {
                 $del = $this->database->delete('users_sessions', ['uid' => $targetUid]);
@@ -1718,13 +1752,14 @@ class AdminService
         $where = ['1 = 1'];
         $binds = [];
         if ($search !== '') {
+            $likeVal = '%' . self::escapeLike($search) . '%';
             if (ctype_digit($search)) {
-                $where[] = '(dq.id = :qid_exact OR dq.name LIKE :q OR u.username LIKE :q)';
+                $where[] = "(dq.id = :qid_exact OR dq.name LIKE :q ESCAPE '\\\\' OR u.username LIKE :q ESCAPE '\\\\')";
                 $binds[':qid_exact'] = (int) $search;
-                $binds[':q'] = '%' . $search . '%';
+                $binds[':q'] = $likeVal;
             } else {
-                $where[] = '(dq.name LIKE :q OR u.username LIKE :q OR uf.display_filename LIKE :q)';
-                $binds[':q'] = '%' . $search . '%';
+                $where[] = "(dq.name LIKE :q ESCAPE '\\\\' OR u.username LIKE :q ESCAPE '\\\\' OR uf.display_filename LIKE :q ESCAPE '\\\\')";
+                $binds[':q'] = $likeVal;
             }
         }
         if ($uidFilter !== null && $uidFilter > 0) {
@@ -1777,7 +1812,7 @@ class AdminService
                 uf.display_filename AS datasetFilename,
                 COUNT(DISTINCT CASE WHEN dr.status != 1 AND COALESCE(dr.data_source, 1) != 2 THEN dr.id END) AS resamplesTotal,
                 COUNT(m.id) AS modelsTotal,
-                SUM(CASE WHEN m.status > 0 THEN 1 ELSE 0 END) AS modelsSuccess,
+                SUM(CASE WHEN m.status = 1 THEN 1 ELSE 0 END) AS modelsSuccess,
                 SUM(CASE WHEN m.status = 0 AND m.id IS NOT NULL THEN 1 ELSE 0 END) AS modelsFailed
             FROM dataset_queue dq
             LEFT JOIN users u ON dq.uid = u.id
@@ -1834,7 +1869,7 @@ class AdminService
             $r['packagesCount'] = count($pkgs);
             $r['permuteLabels'] = !empty($opts['permuteLabels']);
             $r['preProcess'] = (!empty($opts['preProcess']) && is_array($opts['preProcess'])) ? array_values($opts['preProcess']) : [];
-            $r['hasStopFlag'] = file_exists('/tmp/stop_cron_analysis_' . $qid);
+            $r['hasStopFlag'] = file_exists($this->stopFlagPath((int) $qid));
         }
         unset($r);
 
@@ -1902,7 +1937,7 @@ class AdminService
                 dr.processing_time AS processingTime,
                 dr.error,
                 COUNT(m.id) AS modelsTotal,
-                SUM(CASE WHEN m.status > 0 THEN 1 ELSE 0 END) AS modelsSuccess
+                SUM(CASE WHEN m.status = 1 THEN 1 ELSE 0 END) AS modelsSuccess
             FROM dataset_resamples dr
             LEFT JOIN models m ON dr.id = m.drid
             WHERE dr.dqid = :qid
@@ -2007,7 +2042,7 @@ class AdminService
                 'permuteLabels' => !empty($opts['permuteLabels']),
                 'preProcess' => (!empty($opts['preProcess']) && is_array($opts['preProcess'])) ? array_values($opts['preProcess']) : [],
                 'featuresCount' => (!empty($opts['features']) && is_array($opts['features'])) ? count($opts['features']) : 0,
-                'hasStopFlag' => file_exists('/tmp/stop_cron_analysis_' . $queueId),
+                'hasStopFlag' => file_exists($this->stopFlagPath((int) $queueId)),
             ],
             'configured_packages' => array_map(function ($p) {
                 return [
@@ -2040,7 +2075,7 @@ class AdminService
         $ownerUid = (int) $qRow['uid'];
         $qName = (string) ($qRow['name'] ?? ('Queue #' . $queueId));
         $curStatus = (int) $qRow['status'];
-        $stopFlagPath = '/tmp/stop_cron_analysis_' . $queueId;
+        $stopFlagPath = $this->stopFlagPath((int) $queueId);
 
         switch ($action) {
             case 'pause':
@@ -2048,7 +2083,7 @@ class AdminService
                     throw new \DomainException('Queue cannot be paused from status ' . $curStatus . '.');
                 }
                 @touch($stopFlagPath);
-                @chmod($stopFlagPath, 0666);
+                @chmod($stopFlagPath, 0660);
                 $this->DatasetQueue->setProcessingStatus($queueId, 7);
                 $msg = sprintf('Paused SIMON Task #%d "%s" (User #%d)', $queueId, $qName, $ownerUid);
                 break;
@@ -2063,7 +2098,7 @@ class AdminService
 
             case 'cancel':
                 @touch($stopFlagPath);
-                @chmod($stopFlagPath, 0666);
+                @chmod($stopFlagPath, 0660);
                 $this->DatasetQueue->setProcessingStatus($queueId, 2);
                 $msg = sprintf('Canceled SIMON Task #%d "%s" (User #%d)', $queueId, $qName, $ownerUid);
                 break;
@@ -2122,7 +2157,7 @@ class AdminService
             return;
         }
         $ownerUid = (int) $qRow['uid'];
-        $stopFlag = '/tmp/stop_cron_analysis_' . $queueId;
+        $stopFlag = $this->stopFlagPath((int) $queueId);
         if (file_exists($stopFlag)) {
             @unlink($stopFlag);
         }
@@ -2186,8 +2221,8 @@ class AdminService
         $where = ['COALESCE(uf.item_type, 1) IN (1, 2)'];
         $binds = [];
         if ($search !== '') {
-            $where[] = '(uf.display_filename LIKE :q OR u.username LIKE :q OR uf.file_path LIKE :q)';
-            $binds[':q'] = '%' . $search . '%';
+            $where[] = "(uf.display_filename LIKE :q ESCAPE '\\\\' OR u.username LIKE :q ESCAPE '\\\\' OR uf.file_path LIKE :q ESCAPE '\\\\')";
+            $binds[':q'] = '%' . self::escapeLike($search) . '%';
         }
         if ($uidFilter !== null && $uidFilter > 0) {
             $where[] = 'uf.uid = :uid';
@@ -2312,7 +2347,7 @@ class AdminService
     /**
      * Read-only preview of any CSV dataset (schema + first N decompressed rows) plus download link.
      */
-    public function previewFile(int $fileId, int $maxRows = 25): array
+    public function previewFile(int $fileId, int $maxRows = 25, int $actorUid = 0): array
     {
         if ($fileId <= 0) {
             throw new \InvalidArgumentException('Invalid file ID.');
@@ -2323,6 +2358,7 @@ class AdminService
             FROM users_files uf
             LEFT JOIN users u ON uf.uid = u.id
             WHERE uf.id = :fid
+              AND COALESCE(uf.item_type, 1) IN (1, 2)
             LIMIT 1
         ");
         $stmt->execute([':fid' => $fileId]);
@@ -2331,13 +2367,28 @@ class AdminService
             throw new \RuntimeException('File #' . $fileId . ' not found.');
         }
 
+        $relFilePath = ltrim(str_replace('\\', '/', (string) ($fileRow['file_path'] ?? '')), '/');
+        if ($relFilePath === '' || strpos($relFilePath, '..') !== false || strpos($relFilePath, "\0") !== false) {
+            throw new \RuntimeException('File path is invalid.');
+        }
+        $localBase = realpath((string) ($this->Config->get('default.storage.local.data_path') ?: ''));
+        if ($localBase !== false) {
+            $candFull = $localBase . DIRECTORY_SEPARATOR . $relFilePath;
+            $realFull = realpath($candFull);
+            if ($realFull !== false && (is_link($candFull) || strpos($realFull, $localBase . DIRECTORY_SEPARATOR) !== 0)) {
+                throw new \RuntimeException('File path escaped storage directory.');
+            }
+        }
+
         $details = json_decode((string) ($fileRow['details'] ?? ''), true);
         if (!is_array($details)) {
             $details = [];
         }
 
         $customName = $this->UsersFiles->getDisplayFilename((string) $fileRow['display_filename'], (string) $fileRow['extension']);
-        $downloadUrl = $this->FileSystem->getDownloadLink((string) $fileRow['file_path'], $customName);
+        $downloadUrl = ($actorUid > 0)
+            ? $this->FileSystem->getDownloadLink($relFilePath, $customName, $actorUid)
+            : false;
 
         $ext = strtolower((string) ($fileRow['extension'] ?? ''));
         $headers = [];
@@ -2754,7 +2805,7 @@ class AdminService
 
         if ($sourceFileId > 0) {
             $fileRow = $this->database->get('users_files', '*', ['id' => $sourceFileId]);
-            if (!is_array($fileRow)) {
+            if (!is_array($fileRow) || !in_array((int) ($fileRow['item_type'] ?? 0), [1, 2], true)) {
                 throw new \RuntimeException('Source workspace file not found.');
             }
             $det = json_decode((string) ($fileRow['details'] ?? ''), true) ?: [];
@@ -2763,33 +2814,40 @@ class AdminService
             $sparsity = isset($det['sparsity']) ? (float) $det['sparsity'] : $sparsity;
             $hash = md5((string) ($fileRow['file_hash'] ?: ($fileRow['id'] . '_' . $title)));
 
-            // Build 5-row CSV example snippet & copy archive to local /datasets/<hash>.csv.tar.gz if local storage is active
-            $preview = $this->previewFile($sourceFileId, 5);
+            // Build 5-row CSV example snippet with formula neutralization & copy archive safely under /datasets/ (SEC-12, SEC-27)
+            $preview = $this->previewFile($sourceFileId, 5, 0);
             if (!empty($preview['headers'])) {
-                $lines = [implode(',', array_slice($preview['headers'], 0, 12))];
+                $safeHdrs = array_map(static function ($h) {
+                    return str_replace([',', "\n", "\r"], ' ', (string) Helpers::neutralizeCsvCell((string) $h));
+                }, array_slice($preview['headers'], 0, 12));
+                $lines = [implode(',', $safeHdrs)];
                 foreach ($preview['rows'] as $pr) {
                     $vals = [];
                     foreach (array_slice($preview['headers'], 0, 12) as $hk) {
-                        $vals[] = str_replace([',', "\n", "\r"], ' ', (string) ($pr[$hk] ?? ''));
+                        $rawCell = str_replace([',', "\n", "\r"], ' ', (string) ($pr[$hk] ?? ''));
+                        $vals[] = (string) Helpers::neutralizeCsvCell($rawCell);
                     }
                     $lines[] = implode(',', $vals);
                 }
                 $exampleCsv = implode("\n", $lines);
             }
 
-            $localBase = (string) ($this->Config->get('default.storage.local.data_path') ?: '');
-            if ($localBase !== '' && is_dir($localBase) && !empty($fileRow['file_path'])) {
-                $srcFull = rtrim($localBase, '/') . '/' . ltrim((string) $fileRow['file_path'], '/');
-                $dstDir = rtrim($localBase, '/') . '/datasets';
+            $localBase = realpath((string) ($this->Config->get('default.storage.local.data_path') ?: ''));
+            $relSrc = ltrim(str_replace('\\', '/', (string) ($fileRow['file_path'] ?? '')), '/');
+            if ($localBase !== false && $relSrc !== '' && strpos($relSrc, '..') === false && strpos($relSrc, "\0") === false) {
+                $srcFull = $localBase . DIRECTORY_SEPARATOR . $relSrc;
+                $realSrc = realpath($srcFull);
+                if ($realSrc === false || is_link($srcFull) || !is_file($realSrc) || strpos($realSrc, $localBase . DIRECTORY_SEPARATOR) !== 0) {
+                    throw new \RuntimeException('Source file path escaped storage directory.');
+                }
+                $dstDir = $localBase . DIRECTORY_SEPARATOR . 'datasets';
                 if (!is_dir($dstDir)) {
-                    @mkdir($dstDir, 0777, true);
-                    @chmod($dstDir, 0777);
+                    @mkdir($dstDir, 02770, true);
+                    @chmod($dstDir, 02770);
                 }
-                if (is_file($srcFull)) {
-                    $dstFull = $dstDir . '/' . $hash . '.csv.tar.gz';
-                    @copy($srcFull, $dstFull);
-                    @chmod($dstFull, 0666);
-                }
+                $dstFull = $dstDir . DIRECTORY_SEPARATOR . $hash . '.csv.tar.gz';
+                @copy($realSrc, $dstFull);
+                @chmod($dstFull, 0660);
             }
         }
 

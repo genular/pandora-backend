@@ -452,7 +452,7 @@ prepareVariableImportance <- function(model, outcome_mapping) {
                 src_perc_cols <- if (length(matching_class_cols) > 0) matching_class_cols else colnames(imp_perc_data)
                 raw_mat <- as.matrix(imp_no_data[, src_no_cols, drop = FALSE])
                 storage.mode(raw_mat) <- "double"
-                overall_no_vec <- rowMeans(abs(raw_mat), na.rm = TRUE)
+                overall_no_vec <- base::rowMeans(base::abs(raw_mat), na.rm = TRUE)
                 overall_no_vec[!is.finite(overall_no_vec)] <- NA_real_
 
                 finite_vals <- overall_no_vec[is.finite(overall_no_vec)]
@@ -463,7 +463,7 @@ prepareVariableImportance <- function(model, outcome_mapping) {
                 } else {
                     perc_mat <- as.matrix(imp_perc_data[, src_perc_cols, drop = FALSE])
                     storage.mode(perc_mat) <- "double"
-                    overall_perc_vec <- rowMeans(perc_mat, na.rm = TRUE)
+                    overall_perc_vec <- base::rowMeans(perc_mat, na.rm = TRUE)
                     overall_perc_vec[!is.finite(overall_perc_vec)] <- NA_real_
                 }
 

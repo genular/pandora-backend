@@ -19,4 +19,6 @@ perm_server_name <- if (exists("SERVER_NAME", inherits = TRUE) && dir.exists(pas
 }
 
 source(paste0("server/", perm_server_name, "/permutationChance/functions/index.R"))
+source(paste0("server/", perm_server_name, "/permutationChance/functions/learning_curve.R"))
 source(paste0("server/", perm_server_name, "/permutationChance/api/index.R"))
+source(paste0("server/", perm_server_name, "/permutationChance/api/learning_curve_api.R"))

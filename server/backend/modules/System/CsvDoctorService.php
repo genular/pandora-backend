@@ -727,7 +727,7 @@ class CsvDoctorService
     {
         $out = [];
         foreach ($fields as $field) {
-            $s = ($field === null) ? '' : (string) $field;
+            $s = ($field === null) ? '' : (string) \PANDORA\Helpers\Helpers::neutralizeCsvCell((string) $field);
             if (strpbrk($s, ",\"\n\r") !== false) {
                 $out[] = '"' . str_replace('"', '""', $s) . '"';
             } else {
@@ -4366,7 +4366,8 @@ class CsvDoctorService
      */
     private function createTempPath(string $prefix): string
     {
-        $path = @tempnam(sys_get_temp_dir(), $prefix);
+        $tmpBase = \PANDORA\Helpers\Helpers::resolveRuntimePath(null, 'extract');
+        $path = @tempnam($tmpBase, $prefix);
         if ($path === false) {
             throw new \RuntimeException('Failed to allocate temporary file for CSV processing.');
         }

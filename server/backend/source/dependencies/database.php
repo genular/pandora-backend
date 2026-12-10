@@ -26,7 +26,7 @@ $container->share('Medoo\Medoo', function () use ($container) {
 		'port' => $config->get('default.database.port'),
 		'username' => $config->get('default.database.user'),
 		'password' => $config->get('default.database.password'),
-		'logging' => true,
+		'logging' => (bool) $config->get('default.backend.server.debug', false),
 	];
 
 	return new \Medoo\Medoo($db_config);

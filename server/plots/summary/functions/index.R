@@ -26,10 +26,10 @@ format_auc_ci_label <- function(lbl, auc_val, ci_entry = NULL) {
     lo <- if (is.list(ci_entry) && !is.null(ci_entry$lower95)) suppressWarnings(as.numeric(ci_entry$lower95)) else NA_real_
     hi <- if (is.list(ci_entry) && !is.null(ci_entry$upper95)) suppressWarnings(as.numeric(ci_entry$upper95)) else NA_real_
     if (is.finite(auc_num) && is.finite(lo) && is.finite(hi)) {
-        return(sprintf("%s \u2014 AUC %.3f (95%% CI %.3f\u2013%.3f)", lbl, auc_num, lo, hi))
+        return(sprintf("%s - AUC %.3f (95%% CI %.3f-%.3f)", lbl, auc_num, lo, hi))
     }
     if (is.finite(auc_num)) {
-        return(sprintf("%s \u2014 AUC %.3f", lbl, auc_num))
+        return(sprintf("%s - AUC %.3f", lbl, auc_num))
     }
     as.character(lbl)
 }

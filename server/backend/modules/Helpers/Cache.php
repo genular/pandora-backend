@@ -4,18 +4,20 @@
  * @Author: LogIN-
  * @Date:   2018-04-03 12:22:33
  * @Last Modified by:   LogIN-
- * @Last Modified time: 2019-01-25 16:24:16 
+ * @Last Modified time: 2026-12-09 00:00:00
  */
 namespace PANDORA\Helpers;
-use \League\Flysystem\Adapter\Local as Local;
-use \League\Flysystem\Filesystem as Filesystem;
-use \MatthiasMullie\Scrapbook\Adapters\Flysystem as Flysystem;
+
 use Noodlehaus\Config as Config;
 use \Monolog\Logger;
 
-// https://www.scrapbook.cash/interfaces/key-value-store/
+/**
+ * Atomic JSON-only file-backed key-value cache stored inside PANDORA's private
+ * runtime directory (02770/0660). Replaces PHP object unserialize() caching to
+ * eliminate local gadget-chain deserialization risk (SEC-13).
+ */
 class Cache {
-	protected $Cache;
+	protected $cacheDir;
 	protected $Config;
 	protected $logger;
 
@@ -23,174 +25,224 @@ class Cache {
 		Logger $logger,
 		Config $Config
 	) {
-
 		$this->logger = $logger;
 		$this->Config = $Config;
-		
-		//$this->logger->addDebug("==> INFO: PANDORA\Helpers\Cache constructed");
-
-		$cache_directory = sys_get_temp_dir() . "/" . $this->Config->get('default.salt') . "/cache";
-
-		if (!is_dir($cache_directory)) {
-		    $check = $this->createDirectory($cache_directory);
-		    $this->logger->addDebug("Created cache directory: " . $cache_directory);
-		} else {
-		    $this->logger->addDebug("Cache directory exists: " . $cache_directory);
-		}
-		// create Flysystem object
-		$adapter = new Local($cache_directory,  0);
-		
-		$filesystem = new Filesystem($adapter);
-		// create Scrapbook KeyValueStore object
-		$cache = new Flysystem($filesystem);
-
-		$this->Cache = $cache;
+		$this->cacheDir = Helpers::resolveRuntimePath($this->Config, 'php_cache');
 	}
 
+	private function keyPath($key): string {
+		$hash = hash('sha256', (string) $key);
+		return $this->cacheDir . DIRECTORY_SEPARATOR . $hash . '.json';
+	}
 
 	/**
-	 * The directory permissions are affected by the current umask. Set the umask for your webserver,
-	 * use PHP's umask function or use the chmod function after the directory has been created.
-	 * @param  [type] $path [description]
-	 * @return [type]       [description]
+	 * Ensure directory hierarchy exists with group-shared non-world-writable mode (02770).
 	 */
 	public function createDirectory($uri) {
-
-		$chunks = explode('/', $uri);
-		// remove first element since its empty
-		array_splice($chunks, 0, 1);
-
-		$recursive_paths = [];
-
-		foreach ($chunks as $i => $chunk) {
-			$recursive_paths[] = '/' . implode('/', array_slice($chunks, 0, $i + 1));
-
+		$uri = rtrim((string) $uri, '/');
+		if ($uri === '') {
+			return false;
 		}
-		$recursive_paths = array_unique($recursive_paths);
-		foreach ($recursive_paths as $path) {
-			if (!file_exists($path) || !is_dir($path)) {
-				if (!mkdir($path, 0777, true)) {
-					return FALSE;
-				}
-				if (!chmod($path, 0777)) {
-					return FALSE;
-				}
-			}
+		if (is_dir($uri)) {
+			return true;
 		}
-
+		if (!@mkdir($uri, 02770, true) && !is_dir($uri)) {
+			return false;
+		}
+		@chmod($uri, 02770);
 		return true;
 	}
 
 	/**
-	 * Recursively deletes directory. Remove all files, folders and their sub-folders
-	 * @param  string $dir
-	 * @return [type]      [description]
+	 * Recursively deletes directory without following symlinks.
 	 */
 	public function rrmdir($dir) {
-		if (is_dir($dir)) {
-			$objects = scandir($dir);
-			foreach ($objects as $object) {
-				if ($object != "." && $object != "..") {
-					if (filetype($dir . "/" . $object) == "dir") {
-						$this->rrmdir($dir . "/" . $object);
-					} else {
-						unlink($dir . "/" . $object);
-					}
-
-				}
+		if (!is_dir($dir) || is_link($dir)) {
+			return;
+		}
+		$objects = @scandir($dir);
+		if (!is_array($objects)) {
+			return;
+		}
+		foreach ($objects as $object) {
+			if ($object === '.' || $object === '..') {
+				continue;
 			}
-			reset($objects);
-			if (is_dir($dir)) {
-				rmdir($dir);
+			$full = $dir . DIRECTORY_SEPARATOR . $object;
+			if (!is_link($full) && is_dir($full)) {
+				$this->rrmdir($full);
+			} else {
+				@unlink($full);
 			}
 		}
+		@rmdir($dir);
 	}
 
 	/**
-	 * Retrieves an item from the cache.
-	 * @param  [type] $key [description]
-	 * @return [type]      [description]
+	 * Retrieves an item from the cache (returns false on miss/expiry/corruption).
 	 */
 	public function get($key) {
-		return $this->Cache->get($key);
+		$path = $this->keyPath($key);
+		if (is_link($path) || !is_file($path)) {
+			return false;
+		}
+		$raw = @file_get_contents($path);
+		if (!is_string($raw) || $raw === '') {
+			return false;
+		}
+		$decoded = json_decode($raw, true);
+		if (!is_array($decoded) || !array_key_exists('v', $decoded)) {
+			@unlink($path);
+			return false;
+		}
+		$exp = isset($decoded['exp']) ? (int) $decoded['exp'] : 0;
+		if ($exp > 0 && time() >= $exp) {
+			@unlink($path);
+			return false;
+		}
+		return $decoded['v'];
 	}
 
 	/**
-	 * Stores a value, regardless of whether or not the key already exists (in which case it will overwrite the existing value for that key)
-	 * @param [type]  $key    [description]
-	 * @param [type]  $value  [description]
-	 * @param integer $expire [description]
+	 * Stores a JSON-serializable value atomically with optional TTL in seconds.
+	 * Matches Scrapbook semantics where values > 30 days are treated as Unix timestamps.
 	 */
 	public function set($key, $value, $expire = 0) {
-		return $this->Cache->set($key, $value, $expire);
+		if (!is_dir($this->cacheDir) && !$this->createDirectory($this->cacheDir)) {
+			return false;
+		}
+		$exp = 0;
+		$expireInt = (int) $expire;
+		if ($expireInt > 0) {
+			$exp = ($expireInt > 2592000) ? $expireInt : (time() + $expireInt);
+		}
+		$encoded = json_encode(['exp' => $exp, 'v' => $value], JSON_UNESCAPED_SLASHES);
+		if ($encoded === false) {
+			return false;
+		}
+		$path = $this->keyPath($key);
+		try {
+			$tmp = $path . '.tmp.' . bin2hex(random_bytes(6));
+		} catch (\Throwable $e) {
+			$tmp = $path . '.tmp.' . getmypid();
+		}
+		if (@file_put_contents($tmp, $encoded, LOCK_EX) === false) {
+			@unlink($tmp);
+			return false;
+		}
+		@chmod($tmp, 0660);
+		if (!@rename($tmp, $path)) {
+			@unlink($tmp);
+			return false;
+		}
+		return true;
 	}
 
 	/**
-	 * Retrieves an item from the cache.
-	 * @param  [type] $key [description]
-	 * @return [type]      [description]
+	 * Retrieves a JSON-encoded array item from the cache.
 	 */
 	public function getArray($key) {
-		$cache = $this->Cache->get($key);
-		if ($cache !== false) {
-			$cache = json_decode($cache, true);
+		$cache = $this->get($key);
+		if ($cache === false) {
+			return false;
 		}
-		return $cache;
+		if (is_array($cache)) {
+			return $cache;
+		}
+		if (is_string($cache)) {
+			$decoded = json_decode($cache, true);
+			return is_array($decoded) ? $decoded : false;
+		}
+		return false;
 	}
 
 	/**
-	 * Stores a value, regardless of whether or not the key already exists (in which case it will overwrite the existing value for that key)
-	 * @param [type]  $key    [description]
-	 * @param [type]  $value  [description]
-	 * @param integer $expire [description]
+	 * Stores an array item in the cache.
 	 */
 	public function setArray($key, $value, $expire = 0) {
-		$value = json_encode($value);
-		return $this->Cache->set($key, $value, $expire);
+		$encoded = json_encode($value);
+		if ($encoded === false) {
+			return false;
+		}
+		return $this->set($key, $encoded, $expire);
 	}
 
 	/**
 	 * Deletes an item from the cache.
-	 * Returns true if item existed & was successfully deleted, false otherwise.
-	 * @param  [type] $key [description]
-	 * @return [type]      [description]
 	 */
 	public function delete($key) {
-		return $this->Cache->delete($key);
+		$path = $this->keyPath($key);
+		if (is_link($path) || is_file($path)) {
+			return @unlink($path);
+		}
+		return false;
 	}
 
 	/**
 	 * Retrieves multiple items at once.
-	 * @param  [type] $key [description]
-	 * @return [type]      [description]
 	 */
-	public function getMulti($key) {
-		return $this->Cache->getMulti($key);
+	public function getMulti($keys) {
+		$out = [];
+		if (!is_array($keys)) {
+			return $out;
+		}
+		foreach ($keys as $key) {
+			$val = $this->get($key);
+			if ($val !== false) {
+				$out[$key] = $val;
+			}
+		}
+		return $out;
 	}
 
 	/**
-	 * Store multiple values at once.
-	 * @param [type]  $items  [description]
-	 * @param integer $expire [description]
+	 * Stores multiple values at once.
 	 */
 	public function setMulti($items, $expire = 0) {
-		return $this->Cache->setMulti($items, $expire);
+		$out = [];
+		if (!is_array($items)) {
+			return $out;
+		}
+		foreach ($items as $key => $value) {
+			$out[$key] = $this->set($key, $value, $expire);
+		}
+		return $out;
 	}
 
 	/**
-	 * Deletes multiple items at once (reduced network traffic compared to individual operations)
-	 * @param  [type] $key [description]
-	 * @return [type]      [description]
+	 * Deletes multiple items at once.
 	 */
-	public function deleteMulti($key) {
-		return $this->Cache->deleteMulti($key);
+	public function deleteMulti($keys) {
+		$out = [];
+		if (!is_array($keys)) {
+			return $out;
+		}
+		foreach ($keys as $key) {
+			$out[$key] = $this->delete($key);
+		}
+		return $out;
 	}
 
 	/**
-	 * Flushes cache
-	 * @return [type] [description]
+	 * Flushes all cached JSON files inside this cache directory.
 	 */
 	public function flush() {
-		return $this->Cache->flush();
+		if (!is_dir($this->cacheDir)) {
+			return true;
+		}
+		$entries = @scandir($this->cacheDir);
+		if (!is_array($entries)) {
+			return false;
+		}
+		foreach ($entries as $entry) {
+			if ($entry === '.' || $entry === '..') {
+				continue;
+			}
+			$full = $this->cacheDir . DIRECTORY_SEPARATOR . $entry;
+			if (!is_link($full) && is_file($full) && substr($entry, -5) === '.json') {
+				@unlink($full);
+			}
+		}
+		return true;
 	}
 }

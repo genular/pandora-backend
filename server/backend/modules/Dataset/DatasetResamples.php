@@ -12,6 +12,7 @@ use \Medoo\Medoo;
 use \Monolog\Logger;
 use \PANDORA\Helpers\Helpers as Helpers;
 use \PANDORA\System\FileSystem as FileSystem;
+use \PANDORA\System\StudyDesignSchemaService;
 
 class DatasetResamples {
 	protected $table_name = "dataset_resamples";
@@ -92,6 +93,53 @@ class DatasetResamples {
 	}
 
 	/**
+	 * Extract and truncate a column descriptor's original display name (falling back to remapped).
+	 *
+	 * @param mixed $raw
+	 */
+	private function extractColumnDisplayName($raw, int $maxLength = 255): ?string {
+		$value = null;
+		if (is_string($raw)) {
+			$value = trim($raw);
+		} elseif (is_array($raw)) {
+			if (isset($raw[0])) {
+				return $this->extractColumnDisplayName($raw[0], $maxLength);
+			}
+			if (isset($raw['original']) && is_scalar($raw['original']) && trim((string) $raw['original']) !== '') {
+				$value = trim((string) $raw['original']);
+			} elseif (isset($raw['remapped']) && is_scalar($raw['remapped']) && trim((string) $raw['remapped']) !== '') {
+				$value = trim((string) $raw['remapped']);
+			}
+		}
+		if ($value === null || $value === '') {
+			return null;
+		}
+		if (function_exists('mb_substr')) {
+			return mb_substr($value, 0, $maxLength, 'UTF-8');
+		}
+		return substr($value, 0, $maxLength);
+	}
+
+	/**
+	 * Truncate an optional scalar metadata string or return null if empty.
+	 *
+	 * @param mixed $raw
+	 */
+	private function truncateNullableString($raw, int $maxLength): ?string {
+		if (!is_scalar($raw)) {
+			return null;
+		}
+		$value = trim((string) $raw);
+		if ($value === '') {
+			return null;
+		}
+		if (function_exists('mb_substr')) {
+			return mb_substr($value, 0, $maxLength, 'UTF-8');
+		}
+		return substr($value, 0, $maxLength);
+	}
+
+	/**
 	 * [createResample description]
 	 * @param  [type] $queueID  [description]
 	 * @param  [type] $fileID   [description]
@@ -100,6 +148,7 @@ class DatasetResamples {
 	 * @return [type]           [description]
 	 */
 	public function createResample($queueID, $fileID, $resample, $outcome, $submitData = []) {
+		StudyDesignSchemaService::ensureForMedoo($this->database);
 
 		$data_source = 1;
 		if (isset($submitData["backwardSelection"])) {
@@ -141,6 +190,37 @@ class DatasetResamples {
 		if (!empty($submitData["groupColumn"])) {
 			$resampleOpts["groupColumn"] = $submitData["groupColumn"];
 		}
+		if (!empty($submitData["cvConfig"]) && is_array($submitData["cvConfig"])) {
+			$resampleOpts["cvConfig"] = $submitData["cvConfig"];
+		}
+		if (!empty($submitData["batchColumn"])) {
+			$resampleOpts["batchColumn"] = $submitData["batchColumn"];
+		}
+		$batchMethod = $this->truncateNullableString($submitData["batchAdjustMethod"] ?? null, 32);
+		if ($batchMethod !== null) {
+			$resampleOpts["batchAdjustMethod"] = $batchMethod;
+		}
+		if (!empty($submitData["residualizeCovariates"]) && is_array($submitData["residualizeCovariates"])) {
+			$resampleOpts["residualizeCovariates"] = array_values($submitData["residualizeCovariates"]);
+		}
+		$rawTimeCol = $submitData["timeColumn"] ?? null;
+		if (empty($rawTimeCol)) {
+			$rawTimeSeries = $submitData["timeSeriesDate"] ?? ($submitData["time_series"] ?? null);
+			if (is_array($rawTimeSeries) && isset($rawTimeSeries['remapped'])) {
+				$rawTimeCol = $rawTimeSeries;
+			} elseif (is_array($rawTimeSeries) && !empty($rawTimeSeries[0])) {
+				$rawTimeCol = $rawTimeSeries[0];
+			} elseif (is_string($rawTimeSeries) && trim($rawTimeSeries) !== '') {
+				$rawTimeCol = trim($rawTimeSeries);
+			}
+		}
+		if (!empty($rawTimeCol)) {
+			$resampleOpts["timeColumn"] = $rawTimeCol;
+		}
+
+		$groupColumnName = $this->extractColumnDisplayName($submitData["groupColumn"] ?? null, 255);
+		$batchColumnName = $this->extractColumnDisplayName($submitData["batchColumn"] ?? null, 255);
+		$timeColumnName = $this->extractColumnDisplayName($rawTimeCol, 255);
 
 		$this->database->insert($this->table_name, [
 			"dqid" => $queueID,
@@ -154,6 +234,10 @@ class DatasetResamples {
 			"selectedOptions" => json_encode($resampleOpts),
 			"datapoints" => intval($resample["totalDatapoints"]),
 			"problemType" => $problemType,
+			"group_column" => $groupColumnName !== null ? $groupColumnName : Medoo::raw("NULL"),
+			"batch_column" => $batchColumnName !== null ? $batchColumnName : Medoo::raw("NULL"),
+			"batch_method" => $batchMethod !== null ? $batchMethod : Medoo::raw("NULL"),
+			"time_column" => $timeColumnName !== null ? $timeColumnName : Medoo::raw("NULL"),
 			"status" => 0, // 0 - Created
 			"servers_finished" => 0,
 			"processing_time" => 0,
@@ -174,9 +258,11 @@ class DatasetResamples {
 		if ($queueID <= 0 || $parentResampleID <= 0) {
 			return 0;
 		}
+		StudyDesignSchemaService::ensureForMedoo($this->database);
 
 		$parent = $this->database->query(
-			"SELECT id, dqid, ufid, data_source, samples_total, features_total, selectedOptions, datapoints, problemType
+			"SELECT id, dqid, ufid, data_source, samples_total, features_total, selectedOptions, datapoints, problemType,
+			        group_column, batch_column, batch_method, time_column
 			 FROM dataset_resamples
 			 WHERE id = :pid AND dqid = :dqid
 			 LIMIT 1;",
@@ -216,6 +302,14 @@ class DatasetResamples {
 		$parentOpts["isPermutedNull"] = true;
 
 		$problemType = !empty($parent["problemType"]) ? intval($parent["problemType"]) : 1;
+		$groupColumnName = $this->truncateNullableString($parent["group_column"] ?? null, 255)
+			?? $this->extractColumnDisplayName($parentOpts["groupColumn"] ?? null, 255);
+		$batchColumnName = $this->truncateNullableString($parent["batch_column"] ?? null, 255)
+			?? $this->extractColumnDisplayName($parentOpts["batchColumn"] ?? null, 255);
+		$batchMethod = $this->truncateNullableString($parent["batch_method"] ?? null, 32)
+			?? $this->truncateNullableString($parentOpts["batchAdjustMethod"] ?? null, 32);
+		$timeColumnName = $this->truncateNullableString($parent["time_column"] ?? null, 255)
+			?? $this->extractColumnDisplayName($parentOpts["timeColumn"] ?? null, 255);
 
 		$this->database->insert($this->table_name, [
 			"dqid" => $queueID,
@@ -231,6 +325,10 @@ class DatasetResamples {
 			"selectedOptions" => json_encode($parentOpts),
 			"datapoints" => intval($parent["datapoints"]),
 			"problemType" => $problemType,
+			"group_column" => $groupColumnName !== null ? $groupColumnName : Medoo::raw("NULL"),
+			"batch_column" => $batchColumnName !== null ? $batchColumnName : Medoo::raw("NULL"),
+			"batch_method" => $batchMethod !== null ? $batchMethod : Medoo::raw("NULL"),
+			"time_column" => $timeColumnName !== null ? $timeColumnName : Medoo::raw("NULL"),
 			"status" => $status,
 			"servers_finished" => 0,
 			"processing_time" => 0,
@@ -299,6 +397,7 @@ class DatasetResamples {
 	 * @return [type]          [description]
 	 */
 	public function getDatasetResamples($queueID, $user_id) {
+		StudyDesignSchemaService::ensureForMedoo($this->database);
 
 		$sql = " SELECT dataset_resamples.dqid             AS queueID,
 				       dataset_resamples.id               AS resampleID,
@@ -308,6 +407,10 @@ class DatasetResamples {
 				       dataset_resamples.data_source      AS dataSource,
 				       dataset_resamples.parent_resample_id AS parentResampleID,
 				       dataset_resamples.problemType      AS problemType,
+				       dataset_resamples.group_column     AS groupColumn,
+				       dataset_resamples.batch_column     AS batchColumn,
+				       dataset_resamples.batch_method     AS batchMethod,
+				       dataset_resamples.time_column      AS timeColumn,
 				       dataset_resamples.samples_total    AS samplesTotal,
 				       dataset_resamples.samples_training AS samplesTraining,
 				       dataset_resamples.samples_testing  AS samplesTesting,
@@ -319,17 +422,38 @@ class DatasetResamples {
 				       dataset_resamples.error            AS error,
 				       models.modelsTotal,
 				       models.model_processing_time,
-				       models.models_success
+				       models.models_success,
+				       models.models_failed,
+				       models.models_running,
+				       models.models_skipped
 				FROM   dataset_resamples
 				       INNER JOIN dataset_queue
 				               ON dataset_resamples.dqid = dataset_queue.id
 				       LEFT JOIN (SELECT models.drid          AS drid,
-				                         Count(*)             AS modelsTotal,
-				                         Sum(processing_time) AS model_processing_time,
 				                         SUM(CASE
-				                               WHEN models.status > 0 THEN 1
+				                               WHEN models.status IN (0, 1, 3) THEN 1
 				                               ELSE 0
-				                             END)             AS models_success
+				                             END)             AS modelsTotal,
+				                         Sum(CASE
+				                               WHEN models.status IN (0, 1, 3) THEN processing_time
+				                               ELSE 0
+				                             END)             AS model_processing_time,
+				                         SUM(CASE
+				                               WHEN models.status = 1 THEN 1
+				                               ELSE 0
+				                             END)             AS models_success,
+				                         SUM(CASE
+				                               WHEN models.status = 0 THEN 1
+				                               ELSE 0
+				                             END)             AS models_failed,
+				                         SUM(CASE
+				                               WHEN models.status = 2 THEN 1
+				                               ELSE 0
+				                             END)             AS models_running,
+				                         SUM(CASE
+				                               WHEN models.status = 3 THEN 1
+				                               ELSE 0
+				                             END)             AS models_skipped
 				                  FROM   models
 				                  GROUP  BY models.drid) models
 				              ON dataset_resamples.id = models.drid

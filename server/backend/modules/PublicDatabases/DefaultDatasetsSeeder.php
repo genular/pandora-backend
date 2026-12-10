@@ -141,10 +141,10 @@ class DefaultDatasetsSeeder
 
         $dstDir = rtrim($localBase, '/') . '/datasets';
         if (!is_dir($dstDir)) {
-            if (!@mkdir($dstDir, 0777, true) && !is_dir($dstDir)) {
+            if (!@mkdir($dstDir, 02770, true) && !is_dir($dstDir)) {
                 return false;
             }
-            @chmod($dstDir, 0777);
+            @chmod($dstDir, 02770);
         }
 
         $dstPath = $dstDir . '/' . strtolower($hash) . '.csv.tar.gz';
@@ -154,7 +154,7 @@ class DefaultDatasetsSeeder
         }
 
         if (@copy($bundled, $dstPath)) {
-            @chmod($dstPath, 0666);
+            @chmod($dstPath, 0660);
             return true;
         }
 

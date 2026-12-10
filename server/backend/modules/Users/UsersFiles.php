@@ -154,8 +154,12 @@ class UsersFiles {
 	        VALUES (:uid, :ufsid, :item_type, :file_path, :filename, :display_filename, :size, :extension, :mime_type, :details, :file_hash, NOW(), NOW())
 	    ";
 
-	    // Mutex lock for sequential execution
-	    $file = fopen('/tmp/db_insert.lock', 'c');
+	    // Mutex lock for sequential execution stored in private runtime directory (SEC-13)
+	    $lockPath = \PANDORA\Helpers\Helpers::resolveRuntimePath(null, 'locks') . '/db_insert.lock';
+	    $file = fopen($lockPath, 'c');
+	    if ($file) {
+	        @chmod($lockPath, 0660);
+	    }
 	    if ($file && flock($file, LOCK_EX)) {
 	        $this->database->pdo->beginTransaction(); // Start transaction
 	        $stmt = $this->database->pdo->prepare($sql);
@@ -320,70 +324,67 @@ class UsersFiles {
 			$allMappings = $selectedOptions["header"]["formatted"];
 		}
 
-		$file_contents = file_get_contents($fileInput);
-
-		// Load CSV file to associative array
-		$lines = explode( "\n", $file_contents );
-		$headers = str_getcsv( array_shift( $lines ) );
-		$data = array();
-		foreach ( $lines as $line ) {
-			if(trim($line) === ""){
-				continue;
-			}
-			$row = array();
-			foreach ( str_getcsv( $line ) as $key => $field ){
-				$row[ $headers[ $key ] ] = $field;
-			}
-			$data[] = $row;
-		}
-
-		// Remap array data
-		$remappedData = [];
-		foreach ($data as $csvRow) {
-			$remappedRow = [];
-
-			foreach ($csvRow as $csvRowKey => $csvRowValue) {
-				// Remap column values
-				if($columnMappings !== false){
-					foreach ($columnMappings as $columnMapping) {
-						if($csvRowKey === $columnMapping["class_column"]){
-							if($columnMapping["class_remapped"] === $csvRowValue){
-								$csvRowValue = $columnMapping["class_original"];
-							}
-						}
-					}
+		// Streaming single-pass column/class remap with CSV formula neutralization (SEC-22, SEC-27)
+		$headerMap = [];
+		if (is_array($allMappings)) {
+			foreach ($allMappings as $mapping) {
+				if (isset($mapping['remapped'], $mapping['original'])) {
+					$headerMap[(string) $mapping['remapped']] = (string) $mapping['original'];
 				}
-				// remap column keys
-				foreach ($allMappings as $mapping) {
-					if($mapping["remapped"] === $csvRowKey){
-						$csvRowKey = $mapping["original"];
-					}
-				}
-				$remappedRow[$csvRowKey] = $csvRowValue;
-			}
-			if(count($remappedRow) > 0){
-				$remappedData[] = $remappedRow;
 			}
 		}
-		
-		// Empty existing file
-		$f = @fopen($fileInput, "r+");
-		if ($f !== false) {
-		    ftruncate($f, 0);
-		    fclose($f);
+		$valueMap = [];
+		if ($columnMappings !== false && is_array($columnMappings)) {
+			foreach ($columnMappings as $cm) {
+				if (isset($cm['class_column'], $cm['class_remapped'], $cm['class_original'])) {
+					$valueMap[(string) $cm['class_column']][(string) $cm['class_remapped']] = (string) $cm['class_original'];
+				}
+			}
 		}
 
-		// Save new data to the existing file
-		$has_header = false;
-		foreach ($remappedData as $c) {
-			$fp = fopen($fileInput, 'a');
-			if (!$has_header) {
-				fputcsv($fp, array_keys($c));
-				$has_header = true;
-			}
-			fputcsv($fp, $c);
-			fclose($fp);
+		$in = @fopen($fileInput, 'rb');
+		if ($in === false) {
+			return $fileInput;
 		}
-		return ($fileInput);
+		$tmpOut = $fileInput . '.remap.' . bin2hex(random_bytes(6));
+		$out = @fopen($tmpOut, 'wb');
+		if ($out === false) {
+			fclose($in);
+			return $fileInput;
+		}
+
+		$rawHeaders = fgetcsv($in);
+		if (is_array($rawHeaders) && count($rawHeaders) > 0) {
+			$outHeaders = [];
+			foreach ($rawHeaders as $h) {
+				$hk = (string) $h;
+				$mappedH = $headerMap[$hk] ?? $hk;
+				$outHeaders[] = \PANDORA\Helpers\Helpers::neutralizeCsvCell($mappedH);
+			}
+			fputcsv($out, $outHeaders);
+
+			while (($row = fgetcsv($in)) !== false) {
+				if (count($row) === 1 && ($row[0] === null || trim((string) $row[0]) === '')) {
+					continue;
+				}
+				$outRow = [];
+				foreach ($rawHeaders as $idx => $h) {
+					$hk = (string) $h;
+					$val = isset($row[$idx]) ? (string) $row[$idx] : '';
+					if (isset($valueMap[$hk][$val])) {
+						$val = $valueMap[$hk][$val];
+					}
+					$outRow[] = \PANDORA\Helpers\Helpers::neutralizeCsvCell($val);
+				}
+				fputcsv($out, $outRow);
+			}
+		}
+		fclose($in);
+		fclose($out);
+		@chmod($tmpOut, 0640);
+		if (!@rename($tmpOut, $fileInput)) {
+			@unlink($tmpOut);
+		}
+		return $fileInput;
 	}
 }

@@ -14,20 +14,144 @@ initilizeDatasetDirectory <- function(dataset){
     return (JOB_DIR)
 }
 
+#' @title pandora_safe_untar
+#' @description Inspects and extracts a tar / tar.gz archive defensively into a fresh private directory
+#' @param archive_path Local archive file path
+#' @param dest_dir Target extraction directory (created fresh)
+#' @param max_bytes Maximum cumulative uncompressed byte budget (default 2 GiB)
+#' @param max_files Maximum total entries permitted in archive (default 500)
+#' @return invisible(TRUE) on success (stops on violation)
+pandora_safe_untar <- function(archive_path, dest_dir, max_bytes = 2 * 1024^3, max_files = 500L) {
+    if (is.null(archive_path) || !is.character(archive_path) || length(archive_path) != 1L || is.na(archive_path) || !file.exists(archive_path) || dir.exists(archive_path)) {
+        stop("pandora_safe_untar: archive does not exist or is not a regular file")
+    }
+    arch_lnk <- tryCatch(Sys.readlink(archive_path), error = function(e) NA_character_)
+    if (is.na(arch_lnk) || nzchar(arch_lnk)) {
+        stop("pandora_safe_untar: archive path must not be a symlink")
+    }
+    tar_bin <- which_cmd("tar")
+    if (!nzchar(tar_bin)) {
+        stop("pandora_safe_untar: tar executable not found")
+    }
+
+    listing <- suppressWarnings(system2(tar_bin, c("-tvf", shQuote(archive_path)), stdout = TRUE, stderr = TRUE))
+    list_status <- attr(listing, "status")
+    if (!is.null(list_status) && !identical(as.integer(list_status), 0L)) {
+        stop("pandora_safe_untar: failed to inspect archive contents")
+    }
+    listing <- listing[nzchar(listing)]
+    if (length(listing) == 0L) {
+        stop("pandora_safe_untar: archive is empty")
+    }
+    if (length(listing) > as.integer(max_files)) {
+        stop(sprintf("pandora_safe_untar: archive exceeds max_files limit (%d > %d)", length(listing), as.integer(max_files)))
+    }
+
+    entry_pat <- "^([a-zA-Z-])([rwxstST-]{9}[.+@]?)\\s+\\S+\\s+([0-9]+)\\s+\\S+\\s+\\S+\\s+(.+)$"
+    total_bytes <- 0
+    for (ln in listing) {
+        m <- regexec(entry_pat, ln, perl = TRUE)
+        parts <- regmatches(ln, m)[[1L]]
+        if (length(parts) != 5L) {
+            stop("pandora_safe_untar: rejected unparseable or special tar entry")
+        }
+        ftype <- parts[2L]
+        sz <- suppressWarnings(as.numeric(parts[4L]))
+        entry_name <- parts[5L]
+        if (!(ftype %in% c("-", "d"))) {
+            stop(sprintf("pandora_safe_untar: disallowed tar entry type '%s'", ftype))
+        }
+        if (is.na(sz) || !is.finite(sz) || sz < 0) {
+            stop("pandora_safe_untar: invalid tar entry size")
+        }
+        total_bytes <- total_bytes + sz
+        if (total_bytes > as.numeric(max_bytes)) {
+            stop("pandora_safe_untar: cumulative uncompressed size exceeds limit")
+        }
+        if (grepl("[[:cntrl:]]", entry_name, perl = TRUE) || grepl("\\", entry_name, fixed = TRUE) || startsWith(entry_name, "/")) {
+            stop("pandora_safe_untar: unsafe path characters or absolute path in tar archive")
+        }
+        segs <- strsplit(entry_name, "/", fixed = TRUE)[[1L]]
+        if (any(segs == "..")) {
+            stop("pandora_safe_untar: path traversal component '..' detected in tar archive")
+        }
+    }
+
+    if (dir.exists(dest_dir)) {
+        unlink(dest_dir, recursive = TRUE, force = TRUE)
+    }
+    dir.create(dest_dir, recursive = TRUE, showWarnings = FALSE, mode = "0700")
+    invisible(tryCatch(suppressWarnings(Sys.chmod(dest_dir, mode = "0700", use_umask = FALSE)), error = function(e) NULL))
+    dest_lnk <- tryCatch(Sys.readlink(dest_dir), error = function(e) NA_character_)
+    if (!dir.exists(dest_dir) || is.na(dest_lnk) || nzchar(dest_lnk)) {
+        stop("pandora_safe_untar: failed to create safe extraction directory")
+    }
+
+    ext_out <- suppressWarnings(system2(
+        tar_bin,
+        c("-xf", shQuote(archive_path), "-C", shQuote(dest_dir), "--no-same-owner", "--no-same-permissions", "--no-overwrite-dir"),
+        stdout = TRUE,
+        stderr = TRUE
+    ))
+    ext_status <- attr(ext_out, "status")
+    if (!is.null(ext_status) && !identical(as.integer(ext_status), 0L)) {
+        unlink(dest_dir, recursive = TRUE, force = TRUE)
+        stop("pandora_safe_untar: tar extraction failed")
+    }
+
+    root_real <- sub("/+$", "", normalizePath(dest_dir, winslash = "/", mustWork = TRUE))
+    root_prefix <- paste0(root_real, "/")
+    extracted <- list.files(dest_dir, all.files = TRUE, no.. = TRUE, full.names = TRUE, recursive = TRUE, include.dirs = TRUE)
+    for (f in extracted) {
+        lnk <- tryCatch(Sys.readlink(f), error = function(e) NA_character_)
+        if (is.na(lnk) || nzchar(lnk)) {
+            unlink(dest_dir, recursive = TRUE, force = TRUE)
+            stop("pandora_safe_untar: extracted entry is a symlink")
+        }
+        f_real <- tryCatch(normalizePath(f, winslash = "/", mustWork = TRUE), error = function(e) "")
+        if (!nzchar(f_real) || !startsWith(f_real, root_prefix)) {
+            unlink(dest_dir, recursive = TRUE, force = TRUE)
+            stop("pandora_safe_untar: extracted entry escapes destination directory")
+        }
+    }
+    invisible(TRUE)
+}
+
 #' @title  downloadDataset
-#' @description Downloads remote tar.gz file extract it and return path
+#' @description Downloads remote tar.gz file, safely extracts it into a uid-scoped hashed cache path, and returns local path
 #' @param file_from users_files.file_path => "4/uploads/8d6468cae76877133d404b8ea0c68bcd.tar.gz"
 #' @param useCache
+#' @param uid Optional numeric owner uid (defaults to getOption("pandora.current_uid"))
 #' @return string Path to the local file or FALSE if file doesn't exists
-downloadDataset <- function(file_from, useCache = TRUE) {
+downloadDataset <- function(file_from, useCache = TRUE, uid = NULL) {
     if (is.null(file_from) || length(file_from) != 1 || is.na(file_from) || !nzchar(as.character(file_from))) {
         cat("===> ERROR: Invalid or empty remote file path passed to downloadDataset\r\n")
         return(FALSE)
     }
-    ## Location to temporary directory where to download files
-    temp_directory <- paste0(TEMP_DIR, "/downloads")
+    remote_path <- as.character(file_from)
+    if (grepl("[[:cntrl:]]", remote_path, perl = TRUE) || grepl("\\", remote_path, fixed = TRUE) || startsWith(remote_path, "/")) {
+        cat("===> ERROR: Rejected unsafe remote file path in downloadDataset\r\n")
+        return(FALSE)
+    }
+    if (any(strsplit(remote_path, "/", fixed = TRUE)[[1L]] == "..")) {
+        cat("===> ERROR: Rejected traversal remote file path in downloadDataset\r\n")
+        return(FALSE)
+    }
+    base_name <- basename(remote_path)
+    if (!nzchar(base_name) || base_name %in% c(".", "..")) {
+        cat("===> ERROR: Invalid remote basename in downloadDataset\r\n")
+        return(FALSE)
+    }
+
+    eff_uid <- if (!is.null(uid)) uid else getOption("pandora.current_uid", NULL)
+    uid_int <- if (!is.null(eff_uid) && length(eff_uid) >= 1L) suppressWarnings(as.integer(eff_uid[1L])) else NA_integer_
+    owner_bucket <- if (!is.na(uid_int) && uid_int > 0L) paste0("uid_", uid_int) else "shared"
+    path_digest <- tolower(digest::digest(remote_path, algo = "sha256", serialize = FALSE))
+
+    ## Location to private uid-scoped temporary directory where downloaded files are cached
+    temp_directory <- file.path(TEMP_DIR, "downloads", owner_bucket, path_digest)
     ## Path to the downloaded file
-    file_to <- paste0(temp_directory, "/", basename(file_from))
+    file_to <- file.path(temp_directory, base_name)
     ## Path to the local extracted file
     file_path_local <- base::gsub(".tar.gz", "", file_to, fixed = TRUE)
     ## Extract the directory part of the file path
@@ -46,29 +170,34 @@ downloadDataset <- function(file_from, useCache = TRUE) {
         }
     }
 
-    ## Check if file exists in S3 compatible object storage
-    if (!checkFileExists(file_from)) {
-        cat(paste0("===> ERROR: Cannot locate remote file: ", file_from, " \r\n"))
+    ## Check if file exists in local or S3 compatible object storage
+    if (!checkFileExists(remote_path)) {
+        cat("===> ERROR: Cannot locate remote file\r\n")
         return(FALSE)  # Exit function if the file does not exist remotely
     }
 
+    create_directory(temp_directory)
+    extract_root <- file.path(TEMP_DIR, "extract")
+    create_directory(extract_root)
+
     ## Download requested file to a PID+random-suffixed archive so concurrent workers
     ## downloading the same dataset never overwrite or unlink each other's tarball.
-    rand_suffix <- sample.int(1e5, 1)
-    archive_tmp <- paste0(file_to, ".pid", Sys.getpid(), ".", rand_suffix)
-    stage_dir <- paste0(file_to, ".extract.pid", Sys.getpid(), ".", rand_suffix)
+    rand_suffix <- sample.int(1e6, 1)
+    stage_token <- paste0(path_digest, ".pid", Sys.getpid(), ".", rand_suffix)
+    archive_tmp <- file.path(extract_root, paste0(stage_token, ".tar.gz"))
+    stage_dir <- file.path(extract_root, paste0(stage_token, ".dir"))
     on.exit({
         if (file.exists(archive_tmp)) invisible(unlink(archive_tmp))
         if (dir.exists(stage_dir)) invisible(unlink(stage_dir, recursive = TRUE))
     }, add = TRUE)
 
-    downloadFile(file_from, archive_tmp)
+    downloadFile(remote_path, archive_tmp)
     if (!file.exists(archive_tmp)) {
         Sys.sleep(1)
     }
 
     if (!file.exists(archive_tmp)) {
-        cat(paste0("===> ERROR: Cannot locate downloaded gzipped file: ", archive_tmp, " \r\n"))
+        cat("===> ERROR: Cannot locate downloaded gzipped file\r\n")
         return(FALSE)
     }
 
@@ -82,17 +211,29 @@ downloadDataset <- function(file_from, useCache = TRUE) {
         }
     }
 
-    ## Extract into a worker-unique staging directory and atomically rename into place
-    dir.create(stage_dir, recursive = TRUE, showWarnings = FALSE)
-    utils::untar(tarfile = archive_tmp, exdir = stage_dir, verbose = TRUE, tar = which_cmd("tar"))
+    ## Inspect and extract safely into a worker-unique staging directory and atomically rename into place
+    untar_ok <- tryCatch({
+        pandora_safe_untar(archive_tmp, stage_dir)
+        TRUE
+    }, error = function(e) {
+        cat("===> ERROR: Unsafe or invalid archive rejected: ", conditionMessage(e), "\r\n", sep = "")
+        FALSE
+    })
     if (file.exists(archive_tmp)) {
         invisible(file.remove(archive_tmp))  # Remove the tar file after extraction
     }
+    if (!isTRUE(untar_ok)) {
+        return(FALSE)
+    }
 
     extracted_entries <- list.files(stage_dir, all.files = TRUE, no.. = TRUE, full.names = FALSE)
+    dest_real_prefix <- paste0(sub("/+$", "", normalizePath(temp_directory, winslash = "/", mustWork = TRUE)), "/")
     for (entry in extracted_entries) {
         src_path <- file.path(stage_dir, entry)
         dst_path <- file.path(temp_directory, entry)
+        if (!startsWith(normalizePath(dst_path, winslash = "/", mustWork = FALSE), dest_real_prefix)) {
+            next
+        }
         if (isTRUE(useCache) && file.exists(dst_path)) {
             next
         }
@@ -101,12 +242,30 @@ downloadDataset <- function(file_from, useCache = TRUE) {
             for (sf in sub_files) {
                 sf_src <- file.path(src_path, sf)
                 sf_dst <- file.path(dst_path, sf)
+                if (!startsWith(normalizePath(sf_dst, winslash = "/", mustWork = FALSE), dest_real_prefix)) next
                 if (isTRUE(useCache) && file.exists(sf_dst)) next
-                dir.create(dirname(sf_dst), recursive = TRUE, showWarnings = FALSE)
-                invisible(file.rename(sf_src, sf_dst))
+                create_directory(dirname(sf_dst))
+                invisible(try(suppressWarnings(Sys.chmod(sf_src, mode = "0660", use_umask = FALSE)), silent = TRUE))
+                if (!isTRUE(file.rename(sf_src, sf_dst))) {
+                    invisible(file.copy(sf_src, sf_dst, overwrite = !isTRUE(useCache)))
+                }
+                invisible(try(suppressWarnings(Sys.chmod(sf_dst, mode = "0660", use_umask = FALSE)), silent = TRUE))
             }
         } else {
-            invisible(file.rename(src_path, dst_path))
+            if (!dir.exists(src_path)) {
+                invisible(try(suppressWarnings(Sys.chmod(src_path, mode = "0660", use_umask = FALSE)), silent = TRUE))
+            }
+            if (!isTRUE(file.rename(src_path, dst_path))) {
+                if (dir.exists(src_path)) {
+                    create_directory(dst_path)
+                    invisible(file.copy(list.files(src_path, full.names = TRUE, all.files = TRUE, no.. = TRUE), dst_path, recursive = TRUE, overwrite = !isTRUE(useCache)))
+                } else {
+                    invisible(file.copy(src_path, dst_path, overwrite = !isTRUE(useCache)))
+                }
+            }
+            if (!dir.exists(dst_path)) {
+                invisible(try(suppressWarnings(Sys.chmod(dst_path, mode = "0660", use_umask = FALSE)), silent = TRUE))
+            }
         }
     }
 
@@ -118,7 +277,7 @@ downloadDataset <- function(file_from, useCache = TRUE) {
         return(file_path_local_dup)
     }
 
-    cat(paste0("===> ERROR: Cannot locate extracted file: ", file_path_local, " nor ", file_path_local_dup, " \r\n"))
+    cat("===> ERROR: Cannot locate extracted dataset file in cache directory\r\n")
     return(FALSE)
 }
 
@@ -139,7 +298,11 @@ compressPath <- function(filepath_local){
     if (!nzchar(tar_bin)) {
         tar_bin <- which_cmd("tar")
     }
-    try(system(paste(shQuote(tar_bin), "-zcvf", shQuote(gzipped_path), "-C", shQuote(dirname(renamed_path)), shQuote(basename(renamed_path))), wait = TRUE))
+    try(suppressWarnings(system2(
+        tar_bin,
+        c("-zcf", shQuote(gzipped_path), "-C", shQuote(dirname(renamed_path)), shQuote(basename(renamed_path))),
+        wait = TRUE
+    )), silent = TRUE)
 
     if(!file.exists(gzipped_path)){
         cat(paste0("===> ERROR: compressPath archive does not exists: ",filepath_local," => ",gzipped_path," \r\n"))

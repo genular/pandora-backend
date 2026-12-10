@@ -8,6 +8,7 @@ p_load(tidyverse)
 # Source helper functions for cron jobs and resampling tasks from the specified paths
 source(paste0("cron/functions/helpers.R"))
 source(paste0("cron/functions/resampleHelpers.R"))
+source(paste0("cron/functions/batchAdjust.R"))
 
 # Dynamically load server-specific modules based on the SERVER_NAME environment variable.
 # These modules include functionalities for correlation analysis, heatmaps, variable importance,
@@ -24,9 +25,13 @@ source(paste0("server/", SERVER_NAME, "/distribution/main.R"))
 source(paste0("server/", SERVER_NAME, "/editing/main.R"))
 source(paste0("server/", SERVER_NAME, "/general/main.R"))
 source(paste0("server/", SERVER_NAME, "/editing/cohort/main.R"))
+source(paste0("server/", SERVER_NAME, "/editing/longitudinal/main.R"))
+source(paste0("server/", SERVER_NAME, "/editing/batch/main.R"))
 source(paste0("server/", SERVER_NAME, "/predict/main.R"))
+source(paste0("server/", SERVER_NAME, "/confounderAudit/main.R"))
 source(paste0("server/", SERVER_NAME, "/permutationChance/main.R"))
 source(paste0("server/", SERVER_NAME, "/manuscript/main.R"))
+source(paste0("server/", SERVER_NAME, "/assistant/main.R"))
 
 # Pin core dplyr/ggplot2 verbs in .GlobalEnv so dynamically attached packages (e.g. MASS::select,
 # stats::filter, plyr::summarise, randomForest::margin, mclust::count) cannot mask calls in long-running Plumber sessions.
@@ -46,10 +51,16 @@ deployAPI <- function(pandora, options = list(host = "127.0.0.1", port = 8181)) 
     if (!requireNamespace("plumber", quietly = TRUE)) {
         stop('plumber (>= 1.0.0) is required for this function to work!')
     }
-    cookie_name <- paste0("pandora_", SERVER_NAME)
-
     router <- plumber::Plumber$new()
-    router$registerHooks(session_cookie(pandoraConfig$secret, name = cookie_name, expiration = Sys.time() + (20 * 365 * 24 * 60 * 60)))
+    # Ensure per-request user scope never leaks across consecutive requests on the same worker
+    router$registerHook("postroute", function(data, req, res, value) {
+        options(pandora.current_uid = NULL)
+        value
+    })
+    router$registerHook("postserialize", function(data, req, res, value) {
+        options(pandora.current_uid = NULL)
+        value
+    })
 
     # Register filters for logging, CORS, and authentication
     router$filter("logger", pandora$filter$logger)
@@ -78,6 +89,7 @@ deployAPI <- function(pandora, options = list(host = "127.0.0.1", port = 8181)) 
     router$handle("GET", "/plots/model-summary/render-plot/multi-class", pandora_with_logged_endpoint("plots", "ROC / PR curves, DeLong 95% CI & cutoff evaluation", pandora$handle$plots$modelsummary$renderPlot$multiClass, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
 
     ## Model Interpretation TAB
+    router$handle("GET", "/plots/model-interpretation/samples", pandora_with_logged_endpoint("plots", "Model interpretation holdout sample directory & health scan", pandora$handle$plots$modelInterpretation$getSamples, log_success = FALSE), serializer = custom_json_serializer())
     router$handle("GET", "/plots/model-interpretation/render-plot", pandora_with_logged_endpoint("plots", "Model feature interpretation & partial profile", pandora$handle$plots$modelInterpretation$renderPlot, log_success = TRUE), serializer = custom_json_serializer())
 
     router$handle("GET", "/plots/distribution/render-plot", pandora_with_logged_endpoint("plots", "Feature class distribution & statistical test plots", pandora$handle$plots$distribution$renderPlot, log_success = TRUE), serializer = serializer_unboxed_json())
@@ -103,12 +115,18 @@ deployAPI <- function(pandora, options = list(host = "127.0.0.1", port = 8181)) 
     # Interactive scatter lasso cohort CSV export (Feature 2.4), bio-inspector & multi-model cohort inference (Feature 1.1)
     router$handle("POST", "/plots/editing/cohort/export-csv", pandora_with_logged_endpoint("plots", "Interactive lasso cohort CSV export", pandora$handle$plots$editing$cohort$exportCsv, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
     router$handle("POST", "/plots/editing/cohort/inspect", pandora_with_logged_endpoint("plots", "Interactive lasso cohort bio-inspector", pandora$handle$plots$editing$cohort$inspect, log_success = FALSE), serializer = serializer_unboxed_json(null = "null", na = "null"))
+    router$handle("POST", "/plots/editing/longitudinal/preview", pandora_with_logged_endpoint("plots", "Longitudinal paired delta & donor trajectory preview", pandora$handle$plots$editing$longitudinal$preview, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
+    router$handle("POST", "/plots/editing/longitudinal/generate-csv", pandora_with_logged_endpoint("plots", "Longitudinal paired delta CSV export", pandora$handle$plots$editing$longitudinal$generateCsv, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
+    router$handle("POST", "/plots/editing/batch/variance-audit", pandora_with_logged_endpoint("plots", "Batch & covariate variance partitioning (PVCA/PERMANOVA)", pandora$handle$plots$editing$batch$varianceAudit, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
     router$handle("POST", "/plots/exploration/predict-cohort", pandora_with_logged_endpoint("plots", "External validation cohort prediction", pandora$handle$plots$exploration$predictCohort, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
+    router$handle("POST", "/plots/exploration/confounder-audit", pandora_with_logged_endpoint("plots", "Confounder & clinical covariate independence audit", pandora$handle$plots$exploration$confounderAudit, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
 
     # M3 Statistical, Consensus Biomarker & Manuscript Reporting endpoints
     router$handle("POST", "/plots/exploration/permutation-chance", pandora_with_logged_endpoint("plots", "Permutation & small-sample chance test (fcab084)", pandora$handle$plots$exploration$permutationChance, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
+    router$handle("POST", "/plots/exploration/learning-curve", pandora_with_logged_endpoint("plots", "Learning-curve sample-size & power forecaster", pandora$handle$plots$exploration$learningCurve, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
     router$handle("POST", "/plots/exploration/variable-importance/consensus", pandora_with_logged_endpoint("plots", "Signed consensus biomarkers, Pareto panel & BTM enrichment", pandora$handle$plots$variableImportance$consensus, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
     router$handle("POST", "/plots/exploration/manuscript-report", pandora_with_logged_endpoint("plots", "Manuscript methods, results & TRIPOD+AI report", pandora$handle$plots$exploration$manuscriptReport, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
+    router$handle("POST", "/plots/assistant/analyze", pandora_with_logged_endpoint("plots", "AI assistant compact dataset analysis", pandora$handle$plots$assistant$analyze, log_success = FALSE), serializer = serializer_unboxed_json(null = "null", na = "null"))
 
     # Start the router with the specified options
     router$run(host = options$proxy_host, port = as.numeric(options$proxy_port), debug = options$debug)

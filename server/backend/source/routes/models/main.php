@@ -19,8 +19,8 @@ $app->get('/backend/queue/list', function (Request $request, Response $response,
 	$user_details = $request->getAttribute('user');
 	$user_id = $user_details['user_id'];
 
-	$page = (int) $request->getQueryParam('page', 1);
-	$limit = (int) $request->getQueryParam('limit', 20);
+	$page = max(1, (int) $request->getQueryParam('page', 1));
+	$limit = max(1, min(200, (int) $request->getQueryParam('limit', 20)));
 	$sort = $request->getQueryParam('sort', '+');
 
 	$filters = [];
@@ -265,7 +265,7 @@ $app->get('/backend/queue/exploration/list', function (Request $request, Respons
 			}
 
 			$Models = $this->get('PANDORA\Models\Models');
-			$modelsList = $Models->getDatasetResamplesModels($resamplesListIDs, $effectiveOwnerUid);
+			$modelsList = $Models->getDatasetResamplesModels($resamplesListIDs, $effectiveOwnerUid, ["models.status IN (0, 1)"]);
 
 			$modelsListIDs = array_column($modelsList, 'modelID');
 			list($modelsPerformace, $modelsPerformaceVariables) = $ModelsPerformance->getPerformaceVariables($modelsListIDs, "modelID", "AVG", $measurements, $selectedOutcomeOptionsIDs);
@@ -300,7 +300,7 @@ $app->get('/backend/queue/exploration/list', function (Request $request, Respons
 				$modelsList[$mKey]["isPermutedNull"] = $isNullModel;
 				$modelsList[$mKey]["parentResampleID"] = $rInfo ? ($rInfo["parentResampleID"] ?? null) : null;
 
-				$mOk = !empty($mVal["status"]) && intval($mVal["status"]) > 0;
+				$mOk = isset($mVal["status"]) && intval($mVal["status"]) === 1;
 				$mHasAcc = isset($modelsPerformace[$mId]["performance"]["Accuracy"]);
 
 				if ($mOk && $rInfo && !empty($rInfo["chanceStats"]) && $mHasAcc) {
@@ -346,7 +346,7 @@ $app->get('/backend/queue/exploration/list', function (Request $request, Respons
 					}
 					if ($nullM !== null) {
 						$nullMid = intval($nullM["modelID"]);
-						$nullOk = !empty($nullM["status"]) && intval($nullM["status"]) > 0;
+						$nullOk = isset($nullM["status"]) && intval($nullM["status"]) === 1;
 						$deltaFn = function (string $metricName) use ($mOk, $nullOk, $mId, $nullMid, $modelsPerformace) {
 							if (!$mOk || !$nullOk) {
 								return null;
@@ -375,8 +375,8 @@ $app->get('/backend/queue/exploration/list', function (Request $request, Respons
 
 			// Custom sorting function using usort (uses recorded DB metrics to prevent 0-padded failed/missing models from outranking valid ones)
 			usort($modelsList, function ($a, $b) use ($modelsPerformace, $outcomeMode) {
-			    $aOk = !empty($a['status']) && intval($a['status']) > 0;
-			    $bOk = !empty($b['status']) && intval($b['status']) > 0;
+			    $aOk = isset($a['status']) && intval($a['status']) === 1;
+			    $bOk = isset($b['status']) && intval($b['status']) === 1;
 			    if ($aOk !== $bOk) {
 			        return $aOk ? -1 : 1;
 			    }
@@ -622,6 +622,9 @@ $app->get('/backend/queue/details', function (Request $request, Response $respon
 				"resamplesTotal" => intval($queueDetails["resamplesTotal"] ?? 0),
 				"modelsTotal" => intval($queueDetails["modelsTotal"] ?? 0),
 				"modelsSuccess" => intval($queueDetails["modelsSuccess"] ?? 0),
+				"modelsFailed" => intval($queueDetails["modelsFailed"] ?? 0),
+				"modelsRunning" => intval($queueDetails["modelsRunning"] ?? 0),
+				"modelsSkipped" => intval($queueDetails["modelsSkipped"] ?? 0),
 			];
 		}
 
@@ -793,6 +796,29 @@ $app->get('/backend/queue/resamples/details', function (Request $request, Respon
 			}
 			$modelsList[$mIdx]["isPermutedNull"] = ($ds === 3);
 			$modelsList[$mIdx]["hasRecordedMetrics"] = isset($modelsPerformace[$mid]) && !empty($modelsPerformace[$mid]["performance"]);
+			$mStatus = isset($mRow["status"]) ? intval($mRow["status"]) : 0;
+			if ($mStatus === 0) {
+				$rawErr = isset($mRow["error"]) && $mRow["error"] !== null ? (string) $mRow["error"] : null;
+				$rawCode = isset($mRow["error_code"]) && $mRow["error_code"] !== null ? (string) $mRow["error_code"] : null;
+				$errInfo = \PANDORA\Models\TelemetryService::describeError(
+					\PANDORA\Models\TelemetryService::classifyErrorCode($rawCode, $rawErr),
+					$rawErr
+				);
+				$modelsList[$mIdx]["errorCode"] = $errInfo["errorCode"];
+				$modelsList[$mIdx]["errorSummary"] = $errInfo["errorSummary"];
+				$modelsList[$mIdx]["remediationHint"] = $errInfo["remediationHint"];
+			} elseif ($mStatus === 3) {
+				$rawErr = isset($mRow["error"]) && $mRow["error"] !== null ? (string) $mRow["error"] : null;
+				$rawCode = isset($mRow["error_code"]) && $mRow["error_code"] !== null ? (string) $mRow["error_code"] : null;
+				$skipInfo = \PANDORA\Models\TelemetryService::describeSkip($rawCode, $rawErr);
+				$modelsList[$mIdx]["errorCode"] = $skipInfo["errorCode"];
+				$modelsList[$mIdx]["errorSummary"] = $skipInfo["errorSummary"];
+				$modelsList[$mIdx]["remediationHint"] = $skipInfo["remediationHint"];
+			} else {
+				$modelsList[$mIdx]["errorCode"] = null;
+				$modelsList[$mIdx]["errorSummary"] = null;
+				$modelsList[$mIdx]["remediationHint"] = null;
+			}
 		}
 		if ($detectedProblemType === 1) {
 			if (in_array("CIndex", $modelsPerformaceVariables, true)) {
@@ -803,8 +829,8 @@ $app->get('/backend/queue/resamples/details', function (Request $request, Respon
 		}
 
 		usort($modelsList, function ($a, $b) use ($modelsPerformace, $detectedProblemType) {
-			$aOk = !empty($a['status']) && intval($a['status']) > 0;
-			$bOk = !empty($b['status']) && intval($b['status']) > 0;
+			$aOk = isset($a['status']) && intval($a['status']) === 1;
+			$bOk = isset($b['status']) && intval($b['status']) === 1;
 			if ($aOk !== $bOk) {
 				return $aOk ? -1 : 1;
 			}
@@ -847,7 +873,7 @@ $app->get('/backend/queue/resamples/details', function (Request $request, Respon
 
 		$realRank = 0;
 		foreach ($modelsList as $mIdx => $mRow) {
-			$isOk = !empty($mRow['status']) && intval($mRow['status']) > 0;
+			$isOk = isset($mRow['status']) && intval($mRow['status']) === 1;
 			if ($isOk && empty($mRow['isPermutedNull'])) {
 				$realRank += 1;
 				$modelsList[$mIdx]['rank'] = $realRank;
@@ -937,4 +963,39 @@ $app->get('/backend/queue/resamples/features/suggest/{submitData:.*}', function 
 	}
 
 	return $response->withJson(["success" => $success, "data" => $data]);
+});
+
+/**
+ * Live queue execution telemetry with planned-vs-actual model grid,
+ * normalized failure diagnostics, elapsed time, ETA, and heartbeat staleness.
+ */
+$app->get('/backend/queue/{id}/telemetry', function (Request $request, Response $response, array $args) {
+	$user_details = $request->getAttribute('user');
+	$user_id = is_array($user_details) ? (int) ($user_details['user_id'] ?? 0) : 0;
+	if ($user_id <= 0) {
+		return $response->withJson(["success" => false, "message" => "Authentication required."], 401);
+	}
+
+	$rawId = isset($args['id']) ? trim((string) $args['id']) : '';
+	if ($rawId === '' || !ctype_digit($rawId) || (int) $rawId <= 0) {
+		return $response->withJson(["success" => false, "message" => "A valid positive integer queue ID is required."], 400);
+	}
+	$queueId = (int) $rawId;
+
+	/** @var \PANDORA\System\AdminService $AdminService */
+	$AdminService = $this->get('PANDORA\System\AdminService');
+	/** @var \PANDORA\Dataset\DatasetQueue $DatasetQueue */
+	$DatasetQueue = $this->get('PANDORA\Dataset\DatasetQueue');
+	$isGlobalAdmin = $AdminService->isGlobalAdmin($user_id);
+	if (!$isGlobalAdmin && !$DatasetQueue->isOwner($user_id, $queueId)) {
+		return $response->withJson(["success" => false, "message" => "Queue not found or access denied."], 403);
+	}
+
+	$database = $this->get('Medoo\Medoo');
+	$telemetry = \PANDORA\Models\TelemetryService::getQueueTelemetry($database->pdo, $queueId, true);
+	if ($telemetry === null) {
+		return $response->withJson(["success" => false, "message" => "Queue not found."], 404);
+	}
+
+	return $response->withJson(["success" => true, "message" => $telemetry]);
 });

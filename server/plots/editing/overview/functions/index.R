@@ -9,7 +9,7 @@ plot_tableplot = function(dataset, settings, fileHeader){
 
     model.execution <- tryCatch(
         garbage <- R.utils::captureOutput(
-            results$data <- R.utils::withTimeout(do.call(tabplot::tableplot, input_args), elapsed = 10000, cpu = Inf, onTimeout = "error")
+            results$data <- R.utils::withTimeout(do.call(tabplot::tableplot, input_args), elapsed = 120, cpu = Inf, onTimeout = "error")
         ),
         error = function(e) { return(e) }
     )
@@ -37,7 +37,7 @@ save_tableplot = function(plot_data, path, settings){
 
     model.execution <- tryCatch(
         garbage <- R.utils::captureOutput(
-            results$data <- R.utils::withTimeout(do.call(tabplot::tableSave, input_args), elapsed = 10000, cpu = Inf, onTimeout = "error")
+            results$data <- R.utils::withTimeout(do.call(tabplot::tableSave, input_args), elapsed = 120, cpu = Inf, onTimeout = "error")
         ),
         error = function(e) { return(e) }
     )

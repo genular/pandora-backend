@@ -18,33 +18,56 @@ use PANDORA\Users\ApiKeyService;
 use PANDORA\System\AuthSecurityService;
 
 $app->add(function (Request $request, Response $response, callable $next) use ($container) {
+	$rawRequestUri = isset($_SERVER['REQUEST_URI']) ? (string) $_SERVER['REQUEST_URI'] : $request->getUri()->getPath();
+	$rawPathOnly = (string) strtok($rawRequestUri, '?');
 	$path = '/' . ltrim($request->getUri()->getPath(), '/');
 
+	// Reject traversal segments, double slashes, backslashes, NUL bytes, and encoded separators (SEC-31).
+	if (
+		strpos($rawPathOnly, '..') !== false ||
+		strpos($rawPathOnly, '//') !== false ||
+		strpos($rawPathOnly, '\\') !== false ||
+		strpos($rawPathOnly, "\0") !== false ||
+		preg_match('/%(?:00|2e|2f|5c)/i', $rawPathOnly) ||
+		strpos($path, '..') !== false ||
+		strpos($path, '//') !== false ||
+		strpos($path, '\\') !== false ||
+		strpos($path, "\0") !== false
+	) {
+		return $response->withJson([
+			'error' => [
+				'message' => 'Bad request path',
+				'status' => 400,
+				'error' => true,
+			],
+		], 400);
+	}
+
 	// Only protect /backend routes; leave preflight OPTIONS requests to the CORS layer.
-	if (strpos($path, '/backend') !== 0 || strtoupper($request->getMethod()) === 'OPTIONS') {
+	if (($path !== '/backend' && strpos($path, '/backend/') !== 0) || strtoupper($request->getMethod()) === 'OPTIONS') {
 		return $next($request, $response);
 	}
 
 	$passthrough = [
 		'/backend/user/login',
 		'/backend/user/register',
-		'/backend/user/reset',
 		'/backend/user/password-reset',
 		'/backend/user/captcha',
+		'/backend/user/avatar',
 		'/backend/system/status/*',
-		'/backend/system/cron/*',
-		'/backend/system/servers/*',
 		'/backend/user/verify/*',
-		'/backend/user/avatar/*',
-		'/backend/models/predict/*',
 		'/backend/system/validation/database/*',
-		'/backend/system/plans/list/*',
 	];
 
 	foreach ($passthrough as $rule) {
-		$rtrimRule = rtrim($rule, '/*');
-		if ($rule === $path || (substr($rule, -2) === '/*' && ($path === $rtrimRule || strpos($path, $rtrimRule . '/') === 0))) {
+		if ($rule === $path) {
 			return $next($request, $response);
+		}
+		if (substr($rule, -2) === '/*') {
+			$prefix = substr($rule, 0, -2);
+			if ($path === $prefix || strpos($path, $prefix . '/') === 0) {
+				return $next($request, $response);
+			}
 		}
 	}
 
@@ -92,16 +115,21 @@ $app->add(function (Request $request, Response $response, callable $next) use ($
 		}
 	}
 
-	// 4. Legacy query parameter / cookie fallback — strictly session tokens only (never API keys)
+	// 4. Reject query-string tokens (SEC-28); allow cookie session token only with CSRF Origin check on mutating methods
+	$fromCookie = false;
 	if ($token === null || $token === '') {
-		$queryToken = $request->getQueryParam('HTTP_X_TOKEN', null);
-		if (is_string($queryToken) && trim($queryToken) !== '') {
-			$token = trim($queryToken);
-		} else {
-			$cookies = $request->getCookieParams();
-			if (isset($cookies['HTTP_X_TOKEN']) && is_string($cookies['HTTP_X_TOKEN']) && trim($cookies['HTTP_X_TOKEN']) !== '') {
-				$token = trim($cookies['HTTP_X_TOKEN']);
+		$cookies = $request->getCookieParams();
+		if (isset($cookies['HTTP_X_TOKEN']) && is_string($cookies['HTTP_X_TOKEN']) && trim($cookies['HTTP_X_TOKEN']) !== '') {
+			$method = strtoupper($request->getMethod());
+			if (!in_array($method, ['GET', 'HEAD'], true)) {
+				$origin = rtrim(trim($request->getHeaderLine('Origin')), '/');
+				$allowedOrigin = rtrim(trim((string) $container->get('Noodlehaus\Config')->get('default.frontend.server.url', '')), '/');
+				if ($origin === '' || $allowedOrigin === '' || !hash_equals($allowedOrigin, $origin)) {
+					return $unauthorized('Cross-origin cookie request rejected');
+				}
 			}
+			$token = trim($cookies['HTTP_X_TOKEN']);
+			$fromCookie = true;
 		}
 	}
 
@@ -109,14 +137,36 @@ $app->add(function (Request $request, Response $response, callable $next) use ($
 		return $unauthorized('Not found Token');
 	}
 
+	$clientIp = AuthSecurityService::resolveClientIp();
+	$recordInvalidToken = static function () use ($container, $clientIp): void {
+		try {
+			$sec = new AuthSecurityService($container->get('Medoo\Medoo'));
+			$sec->consumeRateLimit('auth_bad_token', $clientIp, 60, 300);
+		} catch (\Throwable $ignored) {
+		}
+	};
+	try {
+		$secCheck = new AuthSecurityService($container->get('Medoo\Medoo'));
+		$badState = $secCheck->peekRateLimit('auth_bad_token', $clientIp, 60, 300);
+		if (!$badState['allowed']) {
+			return $response->withHeader('Retry-After', (string) $badState['retry_after'])->withJson([
+				'error' => [
+					'message' => 'Too many invalid authentication attempts. Please wait and try again.',
+					'status' => 429,
+					'error' => true,
+				],
+			], 429);
+		}
+	} catch (\Throwable $ignored) {
+	}
+
 	$start = microtime(true);
 
 	if (ApiKeyService::isApiKeyFormat($token)) {
-		if (!$fromHeader) {
+		if (!$fromHeader || $fromCookie) {
 			return $unauthorized('API keys must be supplied via an HTTP header (Authorization: Bearer, X-API-Key, or X-TOKEN).');
 		}
 		$apiKeys = new ApiKeyService($container->get('Medoo\Medoo'), $container->get('Noodlehaus\Config'));
-		$clientIp = AuthSecurityService::resolveClientIp();
 		$auth = $apiKeys->authenticateKey($token, $clientIp);
 		$initial_db_connect = microtime(true) - $start;
 		if (is_array($auth) && !empty($auth['uid'])) {
@@ -129,6 +179,7 @@ $app->add(function (Request $request, Response $response, callable $next) use ($
 			]);
 			return $next($request, $response);
 		}
+		$recordInvalidToken();
 		return $unauthorized('Invalid Authentication');
 	}
 
@@ -146,8 +197,10 @@ $app->add(function (Request $request, Response $response, callable $next) use ($
 			]);
 			return $next($request, $response);
 		}
+		$recordInvalidToken();
 		return $unauthorized('Invalid Authentication');
 	}
 
+	$recordInvalidToken();
 	return $unauthorized('Invalid Token');
 });

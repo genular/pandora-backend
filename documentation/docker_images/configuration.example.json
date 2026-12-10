@@ -2,16 +2,19 @@
     "default": {
         "analysis": {
             "server": {
+                "debug": false,
                 "url": "http://localhost:3012"
             }
         },
         "plots": {
             "server": {
+                "debug": false,
                 "url": "http://localhost:3013"
             }
         },
         "backend": {
             "server": {
+                "debug": false,
                 "url": "http://localhost:3011"
             }
         },

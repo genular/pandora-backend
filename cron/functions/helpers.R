@@ -424,19 +424,19 @@ pandoraAssayTransformFit <- function(df, methods, feature_cols = NULL) {
                 cur[[cn]] <- out
             }
         } else if (m == "clr") {
-            mat <- as.matrix(cur[, feature_cols, drop = FALSE])
-            storage.mode(mat) <- "double"
-            pos_all <- mat[is.finite(mat) & mat > 0]
-            clr_eps <- if (length(pos_all) > 0L) max(min(pos_all) / 2, 1e-12) else 1e-6
-            mat_clamped <- mat
-            ok <- is.finite(mat_clamped)
-            mat_clamped[!ok] <- NA_real_
-            mat_clamped[ok] <- pmax(mat_clamped[ok], clr_eps)
-            L <- log(mat_clamped)
-            rm <- rowMeans(L, na.rm = TRUE)
-            rm[is.nan(rm)] <- NA_real_
-            L <- sweep(L, 1L, rm, "-")
-            for (j in seq_along(feature_cols)) cur[[feature_cols[j]]] <- as.numeric(L[, j])
+            nr <- base::nrow(cur)
+            nc <- base::length(feature_cols)
+            vals <- base::unlist(base::lapply(feature_cols, function(cn) base::as.numeric(cur[[cn]])), use.names = FALSE)
+            mat <- base::matrix(vals, nrow = nr, ncol = nc)
+            pos_all <- mat[base::is.finite(mat) & mat > 0]
+            clr_eps <- if (base::length(pos_all) > 0L) base::max(base::min(pos_all) / 2, 1e-12) else 1e-6
+            ok <- base::is.finite(vals)
+            vals_clamped <- base::rep(NA_real_, base::length(vals))
+            vals_clamped[ok] <- base::pmax(vals[ok], clr_eps)
+            L <- base::matrix(base::log(vals_clamped), nrow = nr, ncol = nc)
+            rm_vec <- base::rowMeans(L, na.rm = TRUE)
+            rm_vec[base::is.nan(rm_vec)] <- NA_real_
+            for (j in base::seq_len(nc)) cur[[feature_cols[j]]] <- base::as.numeric(L[, j] - rm_vec)
         }
     }
 
@@ -520,17 +520,17 @@ pandoraAssayTransformApply <- function(df, fit) {
                 cur[[cn]] <- out
             }
         } else if (m == "clr") {
-            eps <- if (!is.null(fit$clr_pseudocount) && is.finite(fit$clr_pseudocount) && fit$clr_pseudocount > 0) fit$clr_pseudocount else 1e-6
-            mat <- as.matrix(cur[, cols, drop = FALSE])
-            storage.mode(mat) <- "double"
-            ok <- is.finite(mat)
-            mat[!ok] <- NA_real_
-            mat[ok] <- pmax(mat[ok], eps)
-            L <- log(mat)
-            rm <- rowMeans(L, na.rm = TRUE)
-            rm[is.nan(rm)] <- NA_real_
-            L <- sweep(L, 1L, rm, "-")
-            for (j in seq_along(cols)) cur[[cols[j]]] <- as.numeric(L[, j])
+            eps <- if (!is.null(fit$clr_pseudocount) && base::is.finite(fit$clr_pseudocount) && fit$clr_pseudocount > 0) fit$clr_pseudocount else 1e-6
+            nr <- base::nrow(cur)
+            nc <- base::length(cols)
+            vals <- base::unlist(base::lapply(cols, function(cn) base::as.numeric(cur[[cn]])), use.names = FALSE)
+            ok <- base::is.finite(vals)
+            vals_clamped <- base::rep(NA_real_, base::length(vals))
+            vals_clamped[ok] <- base::pmax(vals[ok], eps)
+            L <- base::matrix(base::log(vals_clamped), nrow = nr, ncol = nc)
+            rm_vec <- base::rowMeans(L, na.rm = TRUE)
+            rm_vec[base::is.nan(rm_vec)] <- NA_real_
+            for (j in base::seq_len(nc)) cur[[cols[j]]] <- base::as.numeric(L[, j] - rm_vec)
         } else if (m == "pareto") {
             for (cn in cols) {
                 mu_j <- if (!is.null(fit$pareto_mean) && cn %in% names(fit$pareto_mean)) fit$pareto_mean[[cn]] else 0.0
@@ -551,11 +551,53 @@ pandoraAssayTransformApply <- function(df, fit) {
     cur
 }
 
-#' @title Fit ordered 4-stage fold preprocessing pipeline (Stage1 assay -> Stage2 caret -> Stage3 pareto -> Stage4 caret proj)
+#' @title Restore original row names onto a matrix or data.frame when row count matches
 #' @keywords internal
-pandoraFitFoldPP <- function(x, y = NULL, pp_split, corr_cutoff = 0.9) {
+.pandoraRestoreRownames <- function(obj, row_keys) {
+    if (is.null(obj) || is.null(row_keys) || length(row_keys) != nrow(obj)) {
+        return(obj)
+    }
+    if (is.matrix(obj)) {
+        rownames(obj) <- as.character(row_keys)
+    } else if (is.data.frame(obj)) {
+        rk <- as.character(row_keys)
+        rownames(obj) <- if (anyDuplicated(rk)) make.unique(rk) else rk
+    }
+    obj
+}
+
+#' @title Resolve aligned batch/covariate metadata rows from a rowname-keyed lookup table
+#' @keywords internal
+.pandoraLookupBatchMeta <- function(row_keys, n_rows, meta_lookup = NULL, allow_tr_strip = TRUE) {
+    if (is.null(meta_lookup) || !is.data.frame(meta_lookup) || is.null(row_keys) || length(row_keys) != n_rows) {
+        return(NULL)
+    }
+    lk_rn <- rownames(meta_lookup)
+    if (is.null(lk_rn) || length(lk_rn) == 0L) {
+        return(NULL)
+    }
+    rk <- as.character(row_keys)
+    if (all(rk %in% lk_rn)) {
+        return(meta_lookup[match(rk, lk_rn), , drop = FALSE])
+    }
+    # Guard caret bootstrap resamples that append deduplicating ".1", ".2", ... suffixes to deterministic "tr_<idx>" keys
+    if (isTRUE(allow_tr_strip)) {
+        stripped <- sub("\\.[0-9]+$", "", rk)
+        if (all(grepl("^tr_[0-9]+$", stripped)) && all(stripped %in% lk_rn)) {
+            return(meta_lookup[match(stripped, lk_rn), , drop = FALSE])
+        }
+    }
+    NULL
+}
+
+#' @title Fit ordered fold preprocessing pipeline (Stage1 assay -> Stage2 caret -> Stage2.5 batch/covariate -> Stage3 pareto -> Stage4 caret proj)
+#' @keywords internal
+pandoraFitFoldPP <- function(x, y = NULL, pp_split, corr_cutoff = 0.9, batch_spec = NULL) {
+    orig_meta_attr <- attr(x, "pandora_batch_meta")
+    row_keys <- rownames(x)
     was_mat <- is.matrix(x)
     cur <- if (was_mat) as.data.frame(x, check.names = FALSE) else as.data.frame(x, stringsAsFactors = FALSE, check.names = FALSE)
+    cur <- .pandoraRestoreRownames(cur, row_keys)
     input_cols <- colnames(cur)
     num_cols <- names(cur)[vapply(cur, is.numeric, logical(1))]
 
@@ -563,6 +605,7 @@ pandoraFitFoldPP <- function(x, y = NULL, pp_split, corr_cutoff = 0.9) {
     if (length(pp_split$assay_stage1) > 0L && length(num_cols) > 0L) {
         fit1 <- pandoraAssayTransformFit(cur, pp_split$assay_stage1, num_cols)
         cur <- pandoraAssayTransformApply(cur, fit1)
+        cur <- .pandoraRestoreRownames(cur, row_keys)
     }
 
     pp2 <- NULL
@@ -579,6 +622,32 @@ pandoraFitFoldPP <- function(x, y = NULL, pp_split, corr_cutoff = 0.9) {
         pp2 <- tryCatch(do.call(caret::preProcess, args2), error = function(e) NULL)
         if (!is.null(pp2)) {
             cur <- stats::predict(pp2, newdata = cur)
+            cur <- .pandoraRestoreRownames(cur, row_keys)
+        }
+    }
+
+    # Stage 2.5: Strictly fold-internal batch / nuisance-covariate adjustment (after imputation/filtering, before Pareto/PCA/ICA/corr)
+    batch_fit <- NULL
+    if (!is.null(batch_spec) && isTRUE(batch_spec$enabled) && exists("pandoraBatchAdjustFit", mode = "function")) {
+        meta_fold <- .pandoraLookupBatchMeta(row_keys, nrow(cur), meta_lookup = batch_spec$meta_lookup, allow_tr_strip = TRUE)
+        if (is.null(meta_fold) && !is.null(batch_spec$meta_df) && is.data.frame(batch_spec$meta_df) && nrow(batch_spec$meta_df) == nrow(cur)) {
+            meta_fold <- batch_spec$meta_df
+        }
+        if (is.null(meta_fold) && !is.null(orig_meta_attr) && is.data.frame(orig_meta_attr) && nrow(orig_meta_attr) == nrow(cur)) {
+            meta_fold <- orig_meta_attr
+        }
+        if (!is.null(meta_fold)) {
+            batch_fit <- pandoraBatchAdjustFit(
+                cur,
+                meta_fold,
+                batch_col = batch_spec$batch_col,
+                cov_cols = batch_spec$cov_cols,
+                method = batch_spec$method
+            )
+            if (!is.null(batch_fit) && isTRUE(batch_fit$enabled) && exists("pandoraBatchAdjustApply", mode = "function")) {
+                cur <- pandoraBatchAdjustApply(cur, meta_fold, batch_fit)
+                cur <- .pandoraRestoreRownames(cur, row_keys)
+            }
         }
     }
 
@@ -587,6 +656,7 @@ pandoraFitFoldPP <- function(x, y = NULL, pp_split, corr_cutoff = 0.9) {
     if (length(pp_split$assay_stage3) > 0L && length(num_cols3) > 0L) {
         fit3 <- pandoraAssayTransformFit(cur, pp_split$assay_stage3, num_cols3)
         cur <- pandoraAssayTransformApply(cur, fit3)
+        cur <- .pandoraRestoreRownames(cur, row_keys)
     }
 
     pp4 <- NULL
@@ -603,13 +673,16 @@ pandoraFitFoldPP <- function(x, y = NULL, pp_split, corr_cutoff = 0.9) {
         pp4 <- tryCatch(do.call(caret::preProcess, args4), error = function(e) NULL)
         if (!is.null(pp4)) {
             cur <- stats::predict(pp4, newdata = cur)
+            cur <- .pandoraRestoreRownames(cur, row_keys)
         }
     }
 
+    # Persist strictly parameter-only batch_fit (never meta_lookup or meta_df)
     fold_pp <- list(
         input_cols = input_cols,
         fit1 = fit1,
         pp2 = pp2,
+        batch_fit = batch_fit,
         fit3 = fit3,
         pp4 = pp4,
         methods = pp_split$all
@@ -617,30 +690,74 @@ pandoraFitFoldPP <- function(x, y = NULL, pp_split, corr_cutoff = 0.9) {
     if (was_mat) {
         out_mat <- as.matrix(cur)
         storage.mode(out_mat) <- "double"
+        out_mat <- .pandoraRestoreRownames(out_mat, row_keys)
         return(list(x_proc = out_mat, fold_pp = fold_pp))
     }
+    cur <- .pandoraRestoreRownames(cur, row_keys)
     list(x_proc = cur, fold_pp = fold_pp)
 }
 
-#' @title Apply fitted 4-stage fold preprocessing pipeline identically to newdata
+#' @title Apply fitted fold preprocessing pipeline identically to newdata
 #' @keywords internal
-pandoraApplyFoldPP <- function(newdata, fold_pp) {
+pandoraApplyFoldPP <- function(newdata, fold_pp, meta_lookup = NULL) {
     if (is.null(newdata) || is.null(fold_pp)) return(newdata)
+    meta_new <- attr(newdata, "pandora_batch_meta")
+    row_keys <- rownames(newdata)
     was_mat <- is.matrix(newdata)
-    cur <- if (was_mat) as.data.frame(newdata, check.names = FALSE) else as.data.frame(newdata, stringsAsFactors = FALSE, check.names = FALSE)
+    raw_df <- if (was_mat) as.data.frame(newdata, check.names = FALSE) else as.data.frame(newdata, stringsAsFactors = FALSE, check.names = FALSE)
+    cur <- .pandoraRestoreRownames(raw_df, row_keys)
     if (!is.null(fold_pp$input_cols) && length(fold_pp$input_cols) > 0L) {
         keep <- intersect(fold_pp$input_cols, names(cur))
-        if (length(keep) > 0L) cur <- cur[, keep, drop = FALSE]
+        if (length(keep) > 0L) {
+            cur <- cur[, keep, drop = FALSE]
+            cur <- .pandoraRestoreRownames(cur, row_keys)
+        }
     }
-    if (!is.null(fold_pp$fit1)) cur <- pandoraAssayTransformApply(cur, fold_pp$fit1)
-    if (!is.null(fold_pp$pp2)) cur <- stats::predict(fold_pp$pp2, newdata = cur)
-    if (!is.null(fold_pp$fit3)) cur <- pandoraAssayTransformApply(cur, fold_pp$fit3)
-    if (!is.null(fold_pp$pp4)) cur <- stats::predict(fold_pp$pp4, newdata = cur)
+    if (!is.null(fold_pp$fit1)) {
+        cur <- pandoraAssayTransformApply(cur, fold_pp$fit1)
+        cur <- .pandoraRestoreRownames(cur, row_keys)
+    }
+    if (!is.null(fold_pp$pp2)) {
+        cur <- stats::predict(fold_pp$pp2, newdata = cur)
+        cur <- .pandoraRestoreRownames(cur, row_keys)
+    }
+
+    batch_report <- NULL
+    if (!is.null(fold_pp$batch_fit) && isTRUE(fold_pp$batch_fit$enabled) && exists("pandoraBatchAdjustApply", mode = "function")) {
+        if (is.null(meta_new) && !is.null(meta_lookup) && !is.null(row_keys)) {
+            meta_new <- .pandoraLookupBatchMeta(row_keys, nrow(cur), meta_lookup = meta_lookup, allow_tr_strip = TRUE)
+        }
+        if (is.null(meta_new) && is.data.frame(raw_df)) {
+            b_col <- fold_pp$batch_fit$batch_col
+            req_cols <- unique(c(b_col, fold_pp$batch_fit$cov_cols))
+            req_cols <- req_cols[!is.na(req_cols) & nzchar(req_cols)]
+            present_cols <- intersect(req_cols, names(raw_df))
+            if ((!is.null(b_col) && b_col %in% names(raw_df)) || (is.null(b_col) && length(present_cols) > 0L)) {
+                meta_new <- raw_df[, present_cols, drop = FALSE]
+            }
+        }
+        cur <- pandoraBatchAdjustApply(cur, meta_new, fold_pp$batch_fit)
+        batch_report <- attr(cur, "batch_report")
+        cur <- .pandoraRestoreRownames(cur, row_keys)
+    }
+
+    if (!is.null(fold_pp$fit3)) {
+        cur <- pandoraAssayTransformApply(cur, fold_pp$fit3)
+        cur <- .pandoraRestoreRownames(cur, row_keys)
+    }
+    if (!is.null(fold_pp$pp4)) {
+        cur <- stats::predict(fold_pp$pp4, newdata = cur)
+        cur <- .pandoraRestoreRownames(cur, row_keys)
+    }
     if (was_mat) {
         out_mat <- as.matrix(cur)
         storage.mode(out_mat) <- "double"
+        out_mat <- .pandoraRestoreRownames(out_mat, row_keys)
+        if (!is.null(batch_report)) attr(out_mat, "batch_report") <- batch_report
         return(out_mat)
     }
+    cur <- .pandoraRestoreRownames(cur, row_keys)
+    if (!is.null(batch_report)) attr(cur, "batch_report") <- batch_report
     cur
 }
 

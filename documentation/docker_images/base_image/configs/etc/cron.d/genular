@@ -1,5 +1,5 @@
 # /etc/cron.d/genular: crontab fragment for genular
 # Look for new analysis and try to process them
 
-* * * * * root /usr/bin/flock -n /tmp/pandora_cron.lock /usr/bin/Rscript /var/www/genular/pandora-backend/cron/main.R cron_analysis >>/var/log/pandora-cron.log 2>&1
+* * * * * root install -d -m 2770 -o genular -g www-data /mnt/runtime/locks && /usr/bin/flock -n /mnt/runtime/locks/pandora_cron.lock /usr/bin/Rscript /var/www/genular/pandora-backend/cron/main.R cron_analysis >>/var/log/pandora-cron.log 2>&1
 * * * * * root /usr/bin/bash /var/www/genular/pandora-backend/cron/maintenance.sh >>/var/log/pandora-cron.log 2>&1

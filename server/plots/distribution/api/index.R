@@ -14,6 +14,9 @@ pandora$handle$plots$distribution$renderPlot <- expression(
         if("resampleID" %in% names(args)){
             resampleID <- as.numeric(args$resampleID)
         }
+        if (!pandora_assert_owns_resamples(req, res, resampleID)) {
+            return(list(success = FALSE, message = response_data))
+        }
 
         if("remoteDataset" %in% names(args)){
             remoteDataset <- as.character(args$remoteDataset)
@@ -46,7 +49,7 @@ pandora$handle$plots$distribution$renderPlot <- expression(
 
                 if(file.exists(cachedFile)){
                     fsize <- file.info(cachedFile)$size
-                    if (is.na(fsize) || fsize <= 0) next
+                    if (is.na(fsize) || fsize <= 0 || fsize > 100 * 1024^2) next
                     raw_file <- readBin(cachedFile, "raw", n = fsize)
                     encoded_file <- as.character(RCurl::base64Encode(raw_file, "txt"))
                     attributes(encoded_file) <- NULL

@@ -50,11 +50,16 @@ pandora$handle$plots$exploration$manuscriptReport <- expression(
             return(list(success = FALSE, message = "A valid positive queueID is required."))
         }
 
+        if (!pandora_assert_owns_queues(req, res, queueID)) {
+            return(list(success = FALSE, message = "Forbidden: you do not have access to this queue."))
+        }
+
         q_sql <- DBI::sqlInterpolate(
             databasePool,
             "SELECT id, uid, name, selectedOptions, impute, extraction, backwardSelection, packages, created
-             FROM dataset_queue WHERE id = ?qid LIMIT 1;",
-            qid = queueID
+             FROM dataset_queue WHERE id = ?qid AND uid = ?uid LIMIT 1;",
+            qid = queueID,
+            uid = req_uid
         )
         q_df <- tryCatch(DBI::dbGetQuery(databasePool, q_sql), error = function(e) NULL)
         if (is.null(q_df) || !is.data.frame(q_df)) {
@@ -65,38 +70,59 @@ pandora$handle$plots$exploration$manuscriptReport <- expression(
             res$status <- 404L
             return(list(success = FALSE, message = "Dataset queue was not found."))
         }
-        if (suppressWarnings(as.integer(q_df$uid[1])) != req_uid) {
-            res$status <- 403L
-            return(list(success = FALSE, message = "Forbidden: you do not have access to this queue."))
-        }
 
         resampleID <- suppressWarnings(as.integer(unlist(payload$resampleID))[1])
-        if (is.na(resampleID) || resampleID <= 0L) resampleID <- NULL
+        if (is.na(resampleID) || resampleID <= 0L) {
+            resampleID <- NULL
+        } else if (!pandora_assert_owns_resamples(req, res, resampleID)) {
+            return(list(success = FALSE, message = "Forbidden: you do not have access to this resample."))
+        }
         modelsIDs <- unique(parse_int_vec_val(payload$modelsIDs))
         modelsIDs <- modelsIDs[modelsIDs > 0L]
+        if (length(modelsIDs) > 0L && !pandora_assert_owns_models(req, res, modelsIDs)) {
+            return(list(success = FALSE, message = "Forbidden: one or more selected models do not belong to your account."))
+        }
         top_k <- suppressWarnings(as.integer(payload$topKFeatures %||% 15L)[1])
         if (is.na(top_k) || top_k < 1L) top_k <- 15L
         top_k <- min(100L, top_k)
-        ext_res <- if (is.list(payload$externalCohortResult)) payload$externalCohortResult else NULL
+        ext_res <- if (is.list(payload$externalCohortResult)) {
+            raw_ext <- payload$externalCohortResult
+            ext_n <- suppressWarnings(as.integer(unlist(raw_ext$summary$nSamples %||% raw_ext$nSamples %||% raw_ext$preflight$nSamples %||% NA_integer_)[1L]))
+            if (is.na(ext_n) || ext_n < 0L) ext_n <- NA_integer_
+            ext_name <- ms_single_line(raw_ext$summary$cohortName %||% raw_ext$cohortName, default = "Independent Cohort", max_chars = 200L)
+            list(
+                nSamples = ext_n,
+                summary = list(nSamples = ext_n, cohortName = ext_name)
+            )
+        } else {
+            NULL
+        }
         force_refresh <- parse_bool_val(payload$forceRefresh, default = FALSE)
 
-        cache_key <- digest::digest(
+        cache_key <- pandora_make_scoped_hash(
             list(
                 qid = queueID,
                 rid = resampleID,
                 mids = sort(modelsIDs),
                 topK = top_k,
-                extHash = if (!is.null(ext_res)) digest::digest(ext_res, algo = "md5") else NULL,
-                v = 1L
+                ext = ext_res,
+                v = 2L
             ),
-            algo = "md5"
+            uid = req_uid,
+            hex_len = 40L
         )
-        cache_dir <- ms_resolve_cache_dir()
-        rds_path <- file.path(cache_dir, paste0("manuscript_report_v1_", cache_key, ".rds"))
+        cache_dir <- get_plots_cache_dir(uid = req_uid)
+        rds_path <- file.path(cache_dir, paste0("manuscript_report_v2_", cache_key, ".rds"))
 
         if (!force_refresh && file.exists(rds_path)) {
             cached <- tryCatch(readRDS(rds_path), error = function(e) NULL)
             if (is.list(cached) && !is.null(cached$starMethods) && !is.null(cached$htmlReport)) {
+                if (is.list(cached$artifactHashes)) {
+                    try(pandora_register_temp_artifact(req_uid, file.path(cache_dir, paste0(cached$artifactHashes$reproducibleR, ".R")), "text/plain; charset=utf-8", cached$artifactHashes$reproducibleR), silent = TRUE)
+                    try(pandora_register_temp_artifact(req_uid, file.path(cache_dir, paste0(cached$artifactHashes$markdownReport, ".md")), "text/markdown; charset=utf-8", cached$artifactHashes$markdownReport), silent = TRUE)
+                    try(pandora_register_temp_artifact(req_uid, file.path(cache_dir, paste0(cached$artifactHashes$htmlReport, ".html")), "text/html; charset=utf-8", cached$artifactHashes$htmlReport), silent = TRUE)
+                    try(pandora_register_temp_artifact(req_uid, file.path(cache_dir, paste0(cached$artifactHashes$bibtex, ".bib")), "application/x-bibtex; charset=utf-8", cached$artifactHashes$bibtex), silent = TRUE)
+                }
                 return(list(success = TRUE, message = cached))
             }
         }
@@ -443,15 +469,23 @@ pandora$handle$plots$exploration$manuscriptReport <- expression(
         repro_r <- build_reproducible_r_script(ctx)
         reports <- build_markdown_and_html_report(ctx, star_methods, tripod_res, bibtex_str, repro_r)
 
-        # Persist downloadable artifacts in shared PLOTS_CACHE_DIR for downloadSavedObject
+        # Persist downloadable artifacts in caller-scoped plots cache dir and register in temp_artifacts
         r_hash <- paste0("manuscript_r_", cache_key)
         md_hash <- paste0("manuscript_md_", cache_key)
         html_hash <- paste0("manuscript_html_", cache_key)
         bib_hash <- paste0("manuscript_bib_", cache_key)
-        try(ms_atomic_write_text(repro_r, file.path(cache_dir, paste0(r_hash, ".R"))), silent = TRUE)
-        try(ms_atomic_write_text(reports$markdownReport, file.path(cache_dir, paste0(md_hash, ".md"))), silent = TRUE)
-        try(ms_atomic_write_text(reports$htmlReport, file.path(cache_dir, paste0(html_hash, ".html"))), silent = TRUE)
-        try(ms_atomic_write_text(bibtex_str, file.path(cache_dir, paste0(bib_hash, ".bib"))), silent = TRUE)
+        r_file <- file.path(cache_dir, paste0(r_hash, ".R"))
+        md_file <- file.path(cache_dir, paste0(md_hash, ".md"))
+        html_file <- file.path(cache_dir, paste0(html_hash, ".html"))
+        bib_file <- file.path(cache_dir, paste0(bib_hash, ".bib"))
+        try(ms_atomic_write_text(repro_r, r_file), silent = TRUE)
+        try(ms_atomic_write_text(reports$markdownReport, md_file), silent = TRUE)
+        try(ms_atomic_write_text(reports$htmlReport, html_file), silent = TRUE)
+        try(ms_atomic_write_text(bibtex_str, bib_file), silent = TRUE)
+        try(pandora_register_temp_artifact(req_uid, r_file, "text/plain; charset=utf-8", r_hash), silent = TRUE)
+        try(pandora_register_temp_artifact(req_uid, md_file, "text/markdown; charset=utf-8", md_hash), silent = TRUE)
+        try(pandora_register_temp_artifact(req_uid, html_file, "text/html; charset=utf-8", html_hash), silent = TRUE)
+        try(pandora_register_temp_artifact(req_uid, bib_file, "application/x-bibtex; charset=utf-8", bib_hash), silent = TRUE)
 
         resp_obj <- list(
             queueID = as.integer(queueID),

@@ -183,7 +183,9 @@ $app->post('/backend/user/password-reset', function (Request $request, Response 
 /**
  * Updates parts of the user profile.
  * 
- * This route allows users to update their first name, last name, phone number, and OpenAI API key.
+ * This route allows users to update their first name, last name, phone number, email,
+ * AI provider/model preferences (`llm_provider`, `llm_model`), and external OpenAI-compatible API settings.
+ * Changing `email`, `llm_api_key`, or passing `clear_llm_key` requires `current_password`.
  * The request is authenticated, and user details are updated based on their ID.
  *
  * @param Request  $request  Slim's HTTP request object.
@@ -194,19 +196,71 @@ $app->post('/backend/user/password-reset', function (Request $request, Response 
  */
 $app->post('/backend/user/update-profile', function (Request $request, Response $response, array $args) {
     $user_details = $request->getAttribute('user');
-    $user_id = $user_details['user_id'];
+    $user_id = is_array($user_details) ? (int) ($user_details['user_id'] ?? 0) : 0;
+    if ($user_id <= 0) {
+        return $response->withJson(["success" => false, "message" => "Authentication required."], 401);
+    }
+    if ((string) ($user_details['auth_type'] ?? 'session') !== 'session') {
+        return $response->withJson([
+            "success" => false,
+            "code" => "session_required",
+            "message" => "Profile updates require an interactive browser session and cannot be performed using an API key."
+        ], 403);
+    }
+
+    $security = new \PANDORA\System\AuthSecurityService($this->get('Medoo\Medoo'));
+    $lim = $security->consumeAccountRateLimit('update_profile', 'uid:' . $user_id, 20, 600);
+    if (empty($lim['allowed'])) {
+        return $response
+            ->withHeader('Retry-After', (string) max(1, (int) ($lim['retry_after'] ?? 60)))
+            ->withJson(["success" => false, "message" => "Too many profile update requests. Please try again later."], 429);
+    }
 
     $Users = $this->get('PANDORA\Users\Users');
     $post = $request->getParsedBody();
+    $payload = is_array($post) ? $post : [];
 
-    // Call the new updateUserProfile method
-    $result = $Users->updateUserProfile($user_id, is_array($post) ? $post : []);
+    if (array_key_exists('registration_key', $payload) && trim((string) $payload['registration_key']) !== '') {
+        return $response->withJson([
+            "success" => false,
+            "message" => "Recovery keys cannot be edited manually. Use the Rotate Recovery Key button instead."
+        ], 400);
+    }
+
+    $existing = $Users->getUsersByUserId($user_id, false);
+    $changingEmail = array_key_exists('email', $payload)
+        && trim((string) $payload['email']) !== ''
+        && strtolower(trim((string) $payload['email'])) !== strtolower(trim((string) ($existing['email'] ?? '')));
+    $changingLlmKey = !empty($payload['clear_llm_key'])
+        || (array_key_exists('llm_api_key', $payload) && trim((string) $payload['llm_api_key']) !== '');
+
+    if ($changingEmail || $changingLlmKey) {
+        $currentPassword = (isset($payload['current_password']) && is_string($payload['current_password']))
+            ? $payload['current_password']
+            : '';
+        if ($currentPassword === '' || !$Users->verifyUserPassword($user_id, $currentPassword)) {
+            return $response->withJson([
+                "success" => false,
+                "code" => "password_required",
+                "message" => "Current password is required to change your email address or LLM API key."
+            ], 403);
+        }
+    }
+
+    try {
+        $result = $Users->updateUserProfile($user_id, $payload);
+    } catch (\InvalidArgumentException $e) {
+        return $response->withJson(["success" => false, "message" => $e->getMessage()], 400);
+    } catch (\Throwable $e) {
+        $this->get('Monolog\Logger')->error('POST /backend/user/update-profile failed: ' . $e->getMessage());
+        return $response->withJson(["success" => false, "message" => "Profile update failed due to server configuration."], 500);
+    }
 
     $success = ($result !== false && is_object($result) && $result->rowCount() > 0);
-    $message = $success ? "Profile updated successfully." : "No changes made or update failed.";
+    $message = $success ? "Profile updated successfully." : "No changes made.";
     if ($success) {
         $this->get('PANDORA\System\UserActivityLogger')->log(
-            (int) $user_id,
+            $user_id,
             'api-backend',
             'SUCCESS',
             'Updated account profile settings',
@@ -225,9 +279,38 @@ $app->post('/backend/user/rotate-recovery-key', function (Request $request, Resp
     if ($user_id <= 0) {
         return $response->withJson(["success" => false, "message" => "Authentication required."], 401);
     }
+    if ((string) ($user_details['auth_type'] ?? 'session') !== 'session') {
+        return $response->withJson([
+            "success" => false,
+            "code" => "session_required",
+            "message" => "Rotating your recovery key requires an interactive browser session."
+        ], 403);
+    }
+
+    $security = new \PANDORA\System\AuthSecurityService($this->get('Medoo\Medoo'));
+    $lim = $security->consumeAccountRateLimit('rotate_rec_key', 'uid:' . $user_id, 5, 900);
+    if (empty($lim['allowed'])) {
+        return $response
+            ->withHeader('Retry-After', (string) max(1, (int) ($lim['retry_after'] ?? 60)))
+            ->withJson(["success" => false, "message" => "Too many recovery key rotation requests. Please wait before trying again."], 429);
+    }
+
+    $post = $request->getParsedBody();
+    $payload = is_array($post) ? $post : [];
+    $currentPassword = (isset($payload['current_password']) && is_string($payload['current_password']))
+        ? $payload['current_password']
+        : '';
 
     /** @var \PANDORA\Users\Users $Users */
     $Users = $this->get('PANDORA\Users\Users');
+    if ($currentPassword === '' || !$Users->verifyUserPassword($user_id, $currentPassword)) {
+        return $response->withJson([
+            "success" => false,
+            "code" => "password_required",
+            "message" => "Current password is required to rotate your personal recovery key."
+        ], 403);
+    }
+
     $newKey = $Users->rotatePersonalRecoveryKey($user_id);
     $this->get('PANDORA\System\UserActivityLogger')->log(
         $user_id,
@@ -242,7 +325,7 @@ $app->post('/backend/user/rotate-recovery-key', function (Request $request, Resp
     return $response->withJson([
         "success" => true,
         "recovery_key" => $newKey,
-        "message" => "New personal recovery key generated."
+        "message" => "New personal recovery key generated. Copy and store it securely — it will not be shown again."
     ]);
 });
 
@@ -452,15 +535,7 @@ $app->post('/backend/user/login', function (Request $request, Response $response
     }
 
     if ($authToken === false) {
-        if ($Users->getLastLoginError() === 'suspended') {
-            return $response->withJson([
-                'success' => false,
-                'code' => 'account_suspended',
-                'message' => 'Your account has been suspended. Please contact an administrator.',
-                'requires_captcha' => false
-            ], 403);
-        }
-
+        // Uniform failure path + rate-limit hit for suspended accounts prevents password-verification oracle (SEC-30)
         $after = $security->recordFailure('login', $ip, $identifier);
         $isLocked = !empty($after['locked']);
         $retryAfter = isset($after['retry_after']) ? max(1, (int) $after['retry_after']) : 60;
@@ -822,8 +897,8 @@ $app->post('/backend/user/register', function (Request $request, Response $respo
 		if ($email === '' || filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
 			array_push($message, 'Please enter a valid email address.');
 		}
-		if ($pwCharLen < 8 || strlen($password) > 128) {
-			array_push($message, 'Password must be between 8 and 128 characters.');
+		if (trim($password) === '' || $pwCharLen < 8 || strlen($password) > 128) {
+			array_push($message, 'Password must be between 8 and 128 non-whitespace characters.');
 		}
 		if ($firstName === '') {
 			array_push($message, 'First name is required.');
@@ -845,67 +920,112 @@ $app->post('/backend/user/register', function (Request $request, Response $respo
 					$codeEval['reason'] = 'Invalid registration code.';
 				}
 			} else {
-				// Defer outbound key verification until basic field errors are fixed
 				$codeChecked = false;
 			}
 		}
 
-		$account_type = (int) ($codeEval['assign_account_type'] ?? 2);
-		if ($totalUsersRegistered < 1) {
-			$account_type = 1;
-		}
-
-		/** Check is user-name or email is already registered **/
+		// Short-circuit BEFORE username/email database probes when invite/registration code is rejected (SEC-30)
 		$userExsistCheck = !empty($message);
 		if ($codeChecked && !$codeAccepted) {
 			$userExsistCheck = true;
 			array_push($message, $codeEval['reason'] !== '' ? $codeEval['reason'] : "Registration code is not valid");
-		}
-		if ($username !== '') {
-			$dbResults = $users->checkUserByUsername($username);
-			if ($dbResults) {
-				$userExsistCheck = true;
-				array_push($message, "Username is not available");
+		} else {
+			if ($username !== '') {
+				$dbResults = $users->checkUserByUsername($username);
+				if ($dbResults) {
+					$userExsistCheck = true;
+					array_push($message, "Username is not available");
+				}
 			}
-		}
-		if ($email !== '') {
-			$dbResults = $users->checkUserByEmail($email);
-			if ($dbResults) {
-				$userExsistCheck = true;
-				array_push($message, "User already registered");
+			if ($email !== '') {
+				$dbResults = $users->checkUserByEmail($email);
+				if ($dbResults) {
+					$userExsistCheck = true;
+					array_push($message, "User already registered");
+				}
 			}
 		}
 
-		/** Is user already registered in database? **/
+		/** Atomic registration guarded against bootstrap & invite-code max_uses TOCTOU races (SEC-17) **/
 		if ($userExsistCheck === false && $codeAccepted) {
-			// Lets try to reset all data if there are no users registered in database!
-			if ($totalUsersRegistered < 1) {
-				/** Empty all database tables */
-				$this->get('Monolog\Logger')->info("PANDORA '/backend/user/register' Reseting mysql tables");
-				$system->reset();
-				/** Initialize measurement variables */
-				$this->get('Monolog\Logger')->info("PANDORA '/backend/user/register' Initialize measurement variables");
-				$sysInit = $system->init();
-			} else {
-				$sysInit = true;
-			}
-
-			$validation_hash = bin2hex(random_bytes(16));
-			$this->get('Monolog\Logger')->info("PANDORA '/backend/user/register' registering user role=" . $account_type);
-			$forceRecovery = in_array($codeEval['mode'] ?? '', ['bootstrap', 'invite', 'atomiclab'], true);
+			$pdo = $this->get('Medoo\Medoo')->pdo;
+			$preHashedPassword = null;
 			try {
-				$user_id = $users->register($username, $password, $email, $firstName, $lastName, $phoneNumber, $registration_key, $validation_hash, $account_type, $forceRecovery);
+				$preHashedPassword = \PANDORA\Users\Users::hashPassword($password);
 			} catch (\InvalidArgumentException $e) {
-				$user_id = null;
 				array_push($message, $e->getMessage());
 			}
-			if ($user_id !== null && !empty($codeEval['invite_id'])) {
-				$AdminService->consumeInviteCode((int) $codeEval['invite_id']);
-			}
-			if ($user_id !== null) {
-				$issuedRecoveryKey = $users->getLastIssuedRecoveryKey();
-				$assignedAccountType = $account_type;
-				$post["user"]["user_id"] = $user_id;
+
+			if ($preHashedPassword !== null) {
+				$bootstrapLockAcquired = false;
+				$needsBootstrap = ((int) $totalUsersRegistered < 1);
+				try {
+					if ($needsBootstrap) {
+						$lockStmt = $pdo->query("SELECT GET_LOCK('pandora_user_bootstrap', 10)");
+						$bootstrapLockAcquired = ($lockStmt !== false && (int) $lockStmt->fetchColumn() === 1);
+						if (!$bootstrapLockAcquired) {
+							array_push($message, 'Server is busy completing initial setup. Please try again.');
+						}
+					}
+
+					if (empty($message)) {
+						$currentUsers = (int) $users->countTotalUsers();
+						if ($currentUsers < 1) {
+							$account_type = 1;
+							$this->get('Monolog\Logger')->info("PANDORA '/backend/user/register' Bootstrapping initial Global Admin");
+							$system->reset();
+							$system->init();
+						} else {
+							if ($needsBootstrap) {
+								// Another concurrent request completed bootstrap first — re-evaluate code strictly
+								$codeEval = $AdminService->evaluateRegistrationCode($registration_key, $currentUsers);
+								if ($codeEval['valid'] !== true) {
+									array_push($message, $codeEval['reason'] !== '' ? $codeEval['reason'] : 'Registration requires a valid invite code.');
+								}
+							}
+							$account_type = (int) ($codeEval['assign_account_type'] ?? 2);
+						}
+					}
+
+					if (empty($message)) {
+						$validation_hash = bin2hex(random_bytes(16));
+						$pdo->beginTransaction();
+						try {
+							if ($users->checkUserByUsername($username) || $users->checkUserByEmail($email)) {
+								$pdo->rollBack();
+								array_push($message, 'Username or email is already registered.');
+							} else {
+								$createdUid = $users->register($username, $password, $email, $firstName, $lastName, $phoneNumber, $registration_key, $validation_hash, $account_type, true, $preHashedPassword);
+								if ($createdUid === null) {
+									$pdo->rollBack();
+									array_push($message, 'Unable to create account.');
+								} elseif (!empty($codeEval['invite_id']) && !$AdminService->consumeInviteCode((int) $codeEval['invite_id'])) {
+									$pdo->rollBack();
+									array_push($message, 'This invite code has expired or reached its maximum usage limit.');
+								} else {
+									$pdo->commit();
+									$user_id = $createdUid;
+									$issuedRecoveryKey = $users->getLastIssuedRecoveryKey();
+									$assignedAccountType = $account_type;
+									$post["user"]["user_id"] = $user_id;
+								}
+							}
+						} catch (\Throwable $txErr) {
+							if ($pdo->inTransaction()) {
+								$pdo->rollBack();
+							}
+							$this->get('Monolog\Logger')->error("PANDORA '/backend/user/register' transaction error: " . $txErr->getMessage());
+							array_push($message, 'Unable to create account. Please try again.');
+						}
+					}
+				} finally {
+					if ($bootstrapLockAcquired) {
+						try {
+							$pdo->query("SELECT RELEASE_LOCK('pandora_user_bootstrap')");
+						} catch (\Throwable $ignored) {
+						}
+					}
+				}
 			}
 		}
 	} else {
@@ -971,44 +1091,29 @@ $app->post('/backend/user/register', function (Request $request, Response $respo
  * @return Response Depending on the outcome, either redirects the user to a predefined URL or returns a JSON response with success status and message.
  */
 $app->get('/backend/user/verify/{validation_hash:.*}', function (Request $request, Response $response, array $args) {
-    // Default to a successful operation
-    $success = true;
-    // Initialize an empty message array to store potential error messages
-    $message = [];
+    $security = new \PANDORA\System\AuthSecurityService($this->get('Medoo\Medoo'));
+    $ip = \PANDORA\System\AuthSecurityService::resolveClientIp();
+    $lim = $security->consumeRateLimit('email_verify_ip', $ip, 20, 900);
+    if (empty($lim['allowed'])) {
+        return $response
+            ->withHeader('Retry-After', (string) max(1, (int) ($lim['retry_after'] ?? 60)))
+            ->withJson(["success" => false, "message" => ["Too many verification attempts. Please try again later."]], 429);
+    }
 
-    // Retrieve configuration settings (e.g., for redirect URL)
     $config = $this->get('Noodlehaus\Config');
-    // Get the redirect URL from the configuration
     $redirectURL = $config->get('default.frontend.server.url');
+    $validation_hash = isset($args['validation_hash']) ? trim((string) $args['validation_hash']) : '';
 
-    // Extract the validation hash from the route parameters
-    $validation_hash = $args['validation_hash'];
-
-    // Validate the format of the validation hash (e.g., length check for MD5)
-    if (strlen($validation_hash) === 32) {
-        // Access the Users controller from the dependency container
+    $verified = false;
+    if (preg_match('/\A[a-fA-F0-9]{32,64}\z/', $validation_hash)) {
+        /** @var \PANDORA\Users\Users $controller */
         $controller = $this->get('PANDORA\Users\Users');
-        // Check if the validation hash corresponds to a user
-        $dbResults = $controller->checkUserByValidationHash($validation_hash);
-        
-        if ($dbResults) {
-            // If a matching user is found, update their email status to verified
-            $controller->updateField("users", ["email_status" => 1], ["id" => $dbResults["id"]]);
-        } else {
-            // Set success to false and add an error message if the hash is invalid
-            $success = false;
-            array_push($message, "Cannot validate user");
-        }
-    } else {
-        // Set success to false if the hash does not meet the expected criteria
-        $success = false;
+        // Atomic single-use activation strictly for email_status = 0 unexpired tokens (SEC-16)
+        $verified = $controller->verifyEmailByHash($validation_hash);
     }
 
-    // Redirect to a predefined URL on successful verification
-    if ($success === true) {
+    if ($verified) {
         return $response->withRedirect($redirectURL);
-    } else {
-        // Return a JSON response with success status and error message(s) on failure
-        return $response->withJson(["success" => $success, "message" => $message]);
     }
+    return $response->withJson(["success" => false, "message" => ["Invalid or expired verification link."]], 400);
 });

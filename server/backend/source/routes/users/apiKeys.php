@@ -57,13 +57,16 @@ $app->get('/backend/user/api-keys', function (Request $request, Response $respon
     try {
         $service = new ApiKeyService($this->get('Medoo\Medoo'), $this->get('Noodlehaus\Config'));
         $keys = $service->listKeysForUser($ctx['uid']);
-        return $response->withJson([
+        $payload = [
             'success' => true,
             'keys' => $keys,
             'max_keys' => ApiKeyService::MAX_KEYS_PER_USER,
             'key_prefix' => ApiKeyService::KEY_PREFIX,
-            'encryption_source' => $service->getEncryptionSource(),
-        ], 200);
+        ];
+        if ($this->get('PANDORA\System\AdminService')->isGlobalAdmin($ctx['uid'])) {
+            $payload['encryption_source'] = $service->getEncryptionSource();
+        }
+        return $response->withJson($payload, 200);
     } catch (\Throwable $e) {
         $this->get('Monolog\Logger')->error('GET /backend/user/api-keys failed: ' . $e->getMessage());
         return $response->withJson([
@@ -83,8 +86,7 @@ $app->post('/backend/user/api-keys/create', function (Request $request, Response
     }
 
     $security = new AuthSecurityService($this->get('Medoo\Medoo'));
-    $clientIp = AuthSecurityService::resolveClientIp();
-    $limit = $security->consumeRateLimit('api_key_u' . $ctx['uid'], $clientIp, 20, 600);
+    $limit = $security->consumeAccountRateLimit('api_key_create', 'uid:' . $ctx['uid'], 20, 600);
     if (empty($limit['allowed'])) {
         $retryAfter = isset($limit['retry_after']) ? max(1, (int) $limit['retry_after']) : 60;
         return $response
@@ -168,6 +170,14 @@ $app->get('/backend/user/api-keys/{id:[0-9]+}/reveal', function (Request $reques
     $keyId = (int) ($args['id'] ?? 0);
     if ($keyId <= 0) {
         return $response->withJson(['success' => false, 'message' => 'Invalid API key ID.'], 400);
+    }
+
+    $security = new AuthSecurityService($this->get('Medoo\Medoo'));
+    $limit = $security->consumeAccountRateLimit('api_key_reveal', 'uid:' . $ctx['uid'], 30, 600);
+    if (empty($limit['allowed'])) {
+        return $response
+            ->withHeader('Retry-After', (string) max(1, (int) ($limit['retry_after'] ?? 60)))
+            ->withJson(['success' => false, 'code' => 'rate_limited', 'message' => 'Too many API key reveal requests. Please wait and try again.'], 429);
     }
 
     try {
@@ -270,6 +280,14 @@ $app->delete('/backend/user/api-keys/{id:[0-9]+}', function (Request $request, R
     $keyId = (int) ($args['id'] ?? 0);
     if ($keyId <= 0) {
         return $response->withJson(['success' => false, 'message' => 'Invalid API key ID.'], 400);
+    }
+
+    $security = new AuthSecurityService($this->get('Medoo\Medoo'));
+    $limit = $security->consumeAccountRateLimit('api_key_delete', 'uid:' . $ctx['uid'], 30, 600);
+    if (empty($limit['allowed'])) {
+        return $response
+            ->withHeader('Retry-After', (string) max(1, (int) ($limit['retry_after'] ?? 60)))
+            ->withJson(['success' => false, 'code' => 'rate_limited', 'message' => 'Too many API key delete requests. Please wait and try again.'], 429);
     }
 
     try {

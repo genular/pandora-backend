@@ -12,11 +12,16 @@ deployAPI <- function(pandora, options = list(host = "127.0.0.1", port = 8181)) 
     if (!requireNamespace("plumber", quietly = TRUE)) {
         stop('plumber (>= 1.0.0) is required for this function to work!')
     }
-    cookie_name <- paste0("pandora_", SERVER_NAME)
-    
     router <- plumber::Plumber$new()
-    # Register a session cookie for state management, using a secret from the configuration
-    router$registerHooks(session_cookie(pandoraConfig$secret, name = cookie_name, expiration = Sys.time() + (20 * 365 * 24 * 60 * 60)))
+    # Ensure per-request user scope never leaks across consecutive requests on the same worker
+    router$registerHook("postroute", function(data, req, res, value) {
+        options(pandora.current_uid = NULL)
+        value
+    })
+    router$registerHook("postserialize", function(data, req, res, value) {
+        options(pandora.current_uid = NULL)
+        value
+    })
 
     # Apply filters for request logging, cross-origin resource sharing, and request authentication
     router$filter("logger", pandora$filter$logger)

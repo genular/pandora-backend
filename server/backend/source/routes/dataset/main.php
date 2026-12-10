@@ -177,16 +177,29 @@ $app->get('/backend/dataset/import/public/import/{submitData:.*}', function (Req
 		$FileSystem = $this->get('PANDORA\System\FileSystem');
 		$UsersFiles = $this->get('PANDORA\Users\UsersFiles');
 
+		$Medoo = $this->get('Medoo\Medoo');
+		$AdminService = $this->get('PANDORA\System\AdminService');
+		$isGlobalAdmin = $AdminService->isGlobalAdmin((int) $user_id);
+
 		foreach ($datasetIDs as $datasetIDsKey => $datasetID) {
+			$cleanDatasetId = (int) $datasetID;
 			$message[$datasetIDsKey] = [
-				"datasetID" => $datasetID,
+				"datasetID" => $cleanDatasetId,
 				"status" => true,
 			];
 
-			
+			// Enforce public (uid IS NULL) or caller-owned visibility on public_databases (SEC-08)
+			$pubStmt = $Medoo->pdo->prepare("SELECT id, uid FROM public_databases WHERE id = :id LIMIT 1");
+			$pubStmt->execute([':id' => $cleanDatasetId]);
+			$pubRow = $pubStmt->fetch(\PDO::FETCH_ASSOC);
+			if (!is_array($pubRow) || (!$isGlobalAdmin && $pubRow['uid'] !== null && (int) $pubRow['uid'] !== (int) $user_id)) {
+				$message[$datasetIDsKey]["status"] = false;
+				$message[$datasetIDsKey]["error"] = "Access denied or dataset not found.";
+				continue;
+			}
 
 			// Download file from the storage && Extract file from GZ format
-			$initial_path = $PublicDatabases->downloadInternalDataset($datasetID);
+			$initial_path = $PublicDatabases->downloadInternalDataset($cleanDatasetId);
 
 			if ($initial_path === false || !is_file($initial_path)) {
 				$message[$datasetIDsKey]["status"] = false;

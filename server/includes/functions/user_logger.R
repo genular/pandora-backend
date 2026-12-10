@@ -22,10 +22,14 @@ pandora_resolve_users_logs_dir <- function() {
         dir.create(base_dir, recursive = TRUE, showWarnings = FALSE)
     }
     users_dir <- file.path(base_dir, "users")
-    if (!dir.exists(users_dir)) {
-        dir.create(users_dir, recursive = TRUE, showWarnings = FALSE)
+    if (exists("pandora_ensure_private_dir", mode = "function")) {
+        pandora_ensure_private_dir(users_dir, mode = "2770", fallback_mode = "0770")
+    } else {
+        if (!dir.exists(users_dir)) {
+            dir.create(users_dir, recursive = TRUE, showWarnings = FALSE, mode = "0770")
+        }
+        try(suppressWarnings(Sys.chmod(users_dir, mode = "0770", use_umask = FALSE)), silent = TRUE)
     }
-    try(Sys.chmod(users_dir, mode = "0777", use_umask = FALSE), silent = TRUE)
     users_dir
 }
 
@@ -135,10 +139,14 @@ pandora_log_user <- function(
 
         users_dir <- pandora_resolve_users_logs_dir()
         user_dir <- file.path(users_dir, paste0("uid_", uid_int))
-        if (!dir.exists(user_dir)) {
-            dir.create(user_dir, recursive = TRUE, showWarnings = FALSE)
+        if (exists("pandora_ensure_private_dir", mode = "function")) {
+            pandora_ensure_private_dir(user_dir, mode = "2770", fallback_mode = "0770")
+        } else {
+            if (!dir.exists(user_dir)) {
+                dir.create(user_dir, recursive = TRUE, showWarnings = FALSE, mode = "0770")
+            }
+            try(suppressWarnings(Sys.chmod(user_dir, mode = "0770", use_umask = FALSE)), silent = TRUE)
         }
-        try(Sys.chmod(user_dir, mode = "0777", use_umask = FALSE), silent = TRUE)
 
         targets <- c(
             file.path(user_dir, paste0(slug, ".jsonl")),
@@ -148,7 +156,7 @@ pandora_log_user <- function(
             is_new <- !file.exists(tf)
             cat(json_line, file = tf, append = TRUE, sep = "")
             if (is_new) {
-                try(Sys.chmod(tf, mode = "0666", use_umask = FALSE), silent = TRUE)
+                try(suppressWarnings(Sys.chmod(tf, mode = "0660", use_umask = FALSE)), silent = TRUE)
             }
         }
         invisible(TRUE)
@@ -157,18 +165,21 @@ pandora_log_user <- function(
     })
 }
 
-## Resolve human-readable display filename or Queue label from DB for informative R logs
-pandora_resolve_file_label <- function(file_id) {
+## Resolve human-readable display filename or Queue label from DB for informative R logs (strictly scoped to caller uid)
+pandora_resolve_file_label <- function(file_id, uid = NULL) {
     fid <- suppressWarnings(as.integer(file_id)[1L])
-    if (is.na(fid) || fid <= 0L || !exists("databasePool", inherits = TRUE)) {
+    eff_uid <- if (!is.null(uid)) uid else getOption("pandora.current_uid", NULL)
+    uid_int <- if (!is.null(eff_uid) && length(eff_uid) >= 1L) suppressWarnings(as.integer(eff_uid[1L])) else NA_integer_
+    if (is.na(fid) || fid <= 0L || is.na(uid_int) || uid_int <= 0L || !exists("databasePool", inherits = TRUE)) {
         return(if (!is.na(fid) && fid > 0L) paste0("File #", fid) else "Dataset")
     }
     db_pool <- base::get("databasePool", inherits = TRUE)
     res <- tryCatch({
         q <- DBI::sqlInterpolate(
             db_pool,
-            "SELECT display_filename FROM users_files WHERE id = ?fid LIMIT 1;",
-            fid = fid
+            "SELECT display_filename FROM users_files WHERE id = ?fid AND uid = ?uid LIMIT 1;",
+            fid = fid,
+            uid = uid_int
         )
         DBI::dbGetQuery(db_pool, q)
     }, error = function(e) NULL)
@@ -178,20 +189,26 @@ pandora_resolve_file_label <- function(file_id) {
     paste0("File #", fid)
 }
 
-pandora_resolve_resample_scope <- function(resample_id, model_id = NULL) {
+pandora_resolve_resample_scope <- function(resample_id, model_id = NULL, uid = NULL) {
     rid <- suppressWarnings(as.integer(resample_id)[1L])
     if (is.na(rid) || rid <= 0L || !exists("databasePool", inherits = TRUE)) {
         return("Exploration")
     }
-    db_pool <- base::get("databasePool", inherits = TRUE)
-    res <- tryCatch({
-        q <- DBI::sqlInterpolate(
-            db_pool,
-            "SELECT dr.dqid, dq.name FROM dataset_resamples dr INNER JOIN dataset_queue dq ON dr.dqid = dq.id WHERE dr.id = ?rid LIMIT 1;",
-            rid = rid
-        )
-        DBI::dbGetQuery(db_pool, q)
-    }, error = function(e) NULL)
+    eff_uid <- if (!is.null(uid)) uid else getOption("pandora.current_uid", NULL)
+    uid_int <- if (!is.null(eff_uid) && length(eff_uid) >= 1L) suppressWarnings(as.integer(eff_uid[1L])) else NA_integer_
+    res <- NULL
+    if (!is.na(uid_int) && uid_int > 0L) {
+        db_pool <- base::get("databasePool", inherits = TRUE)
+        res <- tryCatch({
+            q <- DBI::sqlInterpolate(
+                db_pool,
+                "SELECT dr.dqid, dq.name FROM dataset_resamples dr INNER JOIN dataset_queue dq ON dr.dqid = dq.id WHERE dr.id = ?rid AND dq.uid = ?uid LIMIT 1;",
+                rid = rid,
+                uid = uid_int
+            )
+            DBI::dbGetQuery(db_pool, q)
+        }, error = function(e) NULL)
+    }
     scope <- if (!is.null(res) && nrow(res) > 0L) {
         paste0("Queue #", res$dqid[1L], " / Split #", rid)
     } else {
@@ -208,6 +225,10 @@ pandora_auto_extract_scope <- function(req, dots, fallback_label = "Analysis") {
     fid <- NA_integer_
     rid <- NA_integer_
     mid <- NA_integer_
+    req_uid <- if (!is.null(req$uid)) suppressWarnings(as.integer(req$uid)[1L]) else NA_integer_
+    if (is.na(req_uid) || req_uid <= 0L) {
+        return(fallback_label)
+    }
 
     if (!is.null(dots$selectedFileID)) {
         fid <- suppressWarnings(as.integer(dots$selectedFileID)[1L])
@@ -247,10 +268,10 @@ pandora_auto_extract_scope <- function(req, dots, fallback_label = "Analysis") {
     }
 
     if (!is.na(fid) && fid > 0L) {
-        return(pandora_resolve_file_label(fid))
+        return(pandora_resolve_file_label(fid, uid = req_uid))
     }
     if (!is.na(rid) && rid > 0L) {
-        return(pandora_resolve_resample_scope(rid, if (!is.na(mid) && mid > 0L) mid else NULL))
+        return(pandora_resolve_resample_scope(rid, if (!is.na(mid) && mid > 0L) mid else NULL, uid = req_uid))
     }
     fallback_label
 }
@@ -266,21 +287,39 @@ pandora_with_logged_endpoint <- function(channel, action_label, handler_expr, lo
     force(handler_fn)
 
     function(req, res, ...) {
+        on.exit(options(pandora.current_uid = NULL), add = TRUE)
         t0 <- proc.time()[["elapsed"]]
         dots <- list(...)
         uid <- if (!is.null(req$uid)) suppressWarnings(as.integer(req$uid)[1L]) else NA_integer_
         req$.pandora_logged_custom <- FALSE
 
-        scope_txt <- pandora_auto_extract_scope(req, dots, action_label)
-        if (is.function(scope_extractor)) {
-            custom_scope <- tryCatch(scope_extractor(req, dots), error = function(e) NULL)
-            if (!is.null(custom_scope) && nzchar(as.character(custom_scope)[1L])) {
-                scope_txt <- as.character(custom_scope)[1L]
+        resolve_safe_scope <- function(http_status = 200L) {
+            st_int <- suppressWarnings(as.integer(http_status)[1L])
+            if (!is.na(st_int) && st_int >= 400L) {
+                return(action_label)
             }
+            s_txt <- pandora_auto_extract_scope(req, dots, action_label)
+            if (is.function(scope_extractor)) {
+                custom_scope <- tryCatch(scope_extractor(req, dots), error = function(e) NULL)
+                if (!is.null(custom_scope) && nzchar(as.character(custom_scope)[1L])) {
+                    s_txt <- as.character(custom_scope)[1L]
+                }
+            }
+            s_txt
+        }
+
+        fn_formals <- names(formals(handler_fn))
+        raw_call_args <- c(list(req = req, res = res), dots)
+        call_args <- if (is.null(fn_formals) || length(fn_formals) == 0L) {
+            list()
+        } else if ("..." %in% fn_formals) {
+            raw_call_args
+        } else {
+            raw_call_args[intersect(names(raw_call_args), fn_formals)]
         }
 
         out <- tryCatch(
-            do.call(handler_fn, c(list(req = req, res = res), dots)),
+            do.call(handler_fn, call_args),
             error = function(err) {
                 elapsed_ms <- as.integer(round((proc.time()[["elapsed"]] - t0) * 1000))
                 if (!is.na(uid) && uid > 0L) {
@@ -288,7 +327,7 @@ pandora_with_logged_endpoint <- function(channel, action_label, handler_expr, lo
                         uid = uid,
                         channel = channel,
                         level = "ERROR",
-                        scope = scope_txt,
+                        scope = action_label,
                         event = paste0(channel, ".error"),
                         message = paste0(action_label, " failed: ", conditionMessage(err)),
                         duration_ms = elapsed_ms
@@ -299,7 +338,13 @@ pandora_with_logged_endpoint <- function(channel, action_label, handler_expr, lo
         )
 
         elapsed_ms <- as.integer(round((proc.time()[["elapsed"]] - t0) * 1000))
+        http_status <- if (!is.null(res) && !is.null(res$status)) suppressWarnings(as.integer(res$status)[1L]) else 200L
+        if (is.na(http_status)) http_status <- 200L
+        if (http_status >= 400L) {
+            return(out)
+        }
         if (isTRUE(log_success) && !isTRUE(req$.pandora_logged_custom) && !is.na(uid) && uid > 0L) {
+            scope_txt <- resolve_safe_scope(http_status)
             is_err_payload <- is.list(out) && (
                 identical(out$status, FALSE) ||
                 identical(out$status, "error") ||

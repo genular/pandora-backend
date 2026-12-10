@@ -1,3 +1,41 @@
+#' @title Expand resample subject tokens (integer vector or "1-10" range strings) to 1-based original row indices
+#' @keywords internal
+.expandSubjectIndices <- function(subjects_raw, n_rows) {
+    n_rows <- suppressWarnings(as.integer(n_rows)[1L])
+    if (is.na(n_rows) || n_rows <= 0L) return(integer(0))
+    fallback <- seq_len(n_rows)
+    if (is.null(subjects_raw) || length(subjects_raw) == 0L) return(fallback)
+    tokens <- unlist(subjects_raw, use.names = FALSE)
+    if (is.numeric(tokens)) {
+        idx <- suppressWarnings(as.integer(tokens))
+        if (length(idx) == n_rows && all(is.finite(idx) & idx >= 1L)) return(idx)
+        return(fallback)
+    }
+    out <- integer(0)
+    for (tok in as.character(tokens)) {
+        if (is.na(tok)) next
+        parts <- strsplit(trimws(tok), ",", fixed = TRUE)[[1L]]
+        for (p in parts) {
+            p <- trimws(p)
+            if (!nzchar(p)) next
+            if (grepl("^[0-9]+\\s*-\\s*[0-9]+$", p)) {
+                bounds <- suppressWarnings(as.integer(strsplit(p, "-", fixed = TRUE)[[1L]]))
+                if (length(bounds) == 2L && all(is.finite(bounds)) && bounds[1L] >= 1L && bounds[2L] >= bounds[1L]) {
+                    out <- c(out, seq.int(bounds[1L], bounds[2L]))
+                } else {
+                    return(fallback)
+                }
+            } else if (grepl("^[0-9]+$", p)) {
+                val <- suppressWarnings(as.integer(p))
+                if (is.finite(val) && val >= 1L) out <- c(out, val) else return(fallback)
+            } else {
+                return(fallback)
+            }
+        }
+    }
+    if (length(out) == n_rows) out else fallback
+}
+
 #' @title preProcessDataset
 #' @description Makes Train and Testing sets for the given dataset.
 #' @param dataset
@@ -76,7 +114,7 @@ preProcessPermutedTwin <- function(dataset) {
         return(FALSE)
     }
 
-    parent_row <- db.apps.getResamplePartitionInfo(parent_id)
+    parent_row <- db.apps.getResamplePartitionInfo(parent_id, dataset$queueID, dataset$userID)
     if (nrow(parent_row) == 0L) {
         msg <- paste0("===> ERROR: Parent resampleID ", parent_id, " not found for twin ", dataset$resampleID, "\r\n")
         cat(msg)
@@ -95,7 +133,7 @@ preProcessPermutedTwin <- function(dataset) {
             return(FALSE)
         }
         parent_id <- as.integer(child_id)
-        parent_row <- db.apps.getResamplePartitionInfo(parent_id)
+        parent_row <- db.apps.getResamplePartitionInfo(parent_id, dataset$queueID, dataset$userID)
         if (nrow(parent_row) == 0L) {
             updateDatabaseField("dataset_resamples", "status", 6, "id", dataset$resampleID)
             return(FALSE)
@@ -215,6 +253,7 @@ preProcessDataset <- function(dataset) {
     if (isFALSE(globalDataset) || !is.data.frame(globalDataset) || nrow(globalDataset) == 0) {
         return(FALSE)
     }
+    globalDataset[[".pandora_orig_row"]] <- .expandSubjectIndices(dataset$subjects, nrow(globalDataset))
 
     status <- checkSelectedOutcomeColumns(dataset$outcome, dataset$resampleID)
     if(status == FALSE){
@@ -229,12 +268,19 @@ preProcessDataset <- function(dataset) {
 
     cat(paste0("===> INFO: preProcessDataset: removing unnecessary columns: \r\n"))
 
-    ## Keep predictor features + outcome + classes + groupColumn + survivalTime
-    keep_initial_cols <- unique(c(dataset$features, dataset$outcome, dataset$classes, dataset$groupColumn, dataset$survivalTime))
+    ## Keep predictor features + outcome + classes + groupColumn + survivalTime + study-design metadata + original row index
+    keep_initial_cols <- unique(c(
+        dataset$features, dataset$outcome, dataset$classes, dataset$groupColumn,
+        dataset$survivalTime, dataset$timeColumn, dataset$batchColumn,
+        dataset$residualizeCovariates, ".pandora_orig_row"
+    ))
     datasetData <- globalDataset[, names(globalDataset) %in% keep_initial_cols, drop = FALSE]
 
-    ## Combine Outcome, SurvivalTime, GroupColumn, and Classes so non-predictors are NEVER coerced as numeric features
-    outcome_and_classes <- unique(c(dataset$outcome, dataset$survivalTime, dataset$groupColumn, dataset$classes))
+    ## Combine non-predictor metadata columns so they are NEVER coerced/remapped as numeric predictors
+    outcome_and_classes <- unique(c(
+        dataset$outcome, dataset$survivalTime, dataset$groupColumn, dataset$classes,
+        dataset$timeColumn, dataset$batchColumn, dataset$residualizeCovariates, ".pandora_orig_row"
+    ))
 
     cat(paste0("===> INFO: preProcessDataset: converting predictor columns to numeric: \r\n"))
     predictor_cols <- setdiff(names(datasetData), outcome_and_classes)
@@ -324,8 +370,8 @@ preProcessDataset <- function(dataset) {
     updateDatabaseField("dataset_resamples", "samples_training", nrow(data$training), "id", dataset$resampleID)
     updateDatabaseField("dataset_resamples", "samples_testing", nrow(data$testing), "id", dataset$resampleID)
 
-    ## Calculate dataset proportions (preserve classes + survivalTime for numeric summary)
-    prop_classes <- unique(c(dataset$classes, dataset$survivalTime))
+    ## Calculate dataset proportions (preserve classes + survivalTime for numeric summary; never include internal row tracker)
+    prop_classes <- setdiff(unique(c(dataset$classes, dataset$survivalTime)), ".pandora_orig_row")
     datasetProportions(dataset$resampleID, dataset$outcome, prop_classes, data)
 
     saveDataPaths <- saveAndUploadObject(data$training, dataset$userID, 
@@ -393,7 +439,11 @@ preProcessDataset <- function(dataset) {
         cat(message)
 
         ## Strictly exclude non-outcome metadata columns from RFE to prevent leakage
-        rfe_cols <- intersect(c(dataset$features, dataset$outcome), names(data$training))
+        rfe_feat_clean <- setdiff(
+            as.character(dataset$features),
+            c(dataset$outcome, dataset$survivalTime, dataset$groupColumn, dataset$timeColumn, dataset$batchColumn, dataset$residualizeCovariates, ".pandora_orig_row")
+        )
+        rfe_cols <- intersect(c(rfe_feat_clean, dataset$outcome), names(data$training))
         rfe_train <- data$training[, rfe_cols, drop = FALSE]
 
         ## Drop predictor columns that are 100% NA or constant on training split
@@ -421,7 +471,12 @@ preProcessDataset <- function(dataset) {
         }
 
         rfe_mode <- if (is_regression) "regression" else "classification"
-        rfeResults <- recursiveFeatureElimination(rfe_train, list(process_timeout = 3600), dataset$outcome, preProcessMethods = rfe_methods, outcomeMode = rfe_mode)
+        rfe_group_vec <- if (!is.null(dataset$groupColumn) && is.character(dataset$groupColumn) && length(dataset$groupColumn) == 1L && nzchar(dataset$groupColumn) && dataset$groupColumn %in% names(data$training)) {
+            data$training[[dataset$groupColumn]]
+        } else {
+            NULL
+        }
+        rfeResults <- recursiveFeatureElimination(rfe_train, list(process_timeout = 3600), dataset$outcome, preProcessMethods = rfe_methods, outcomeMode = rfe_mode, group_vec = rfe_group_vec)
 
         if(isTRUE(rfeResults$status) && length(rfeResults$modelPredictors) > 0){
             message <- paste0("===> INFO: RFE selected ",length(rfeResults$modelPredictors)," columns\r\n")
@@ -447,8 +502,12 @@ preProcessDataset <- function(dataset) {
             ## 3. Save the file in database
             rfeFileID <- db.apps.pandora.saveFileInfo(dataset$userID, saveDataPaths)
 
-            ## 4. Generate new raw train and test files from original split (preserving groupColumn & survivalTime)
-            keep_rfe_cols <- unique(c(rfeResults$modelPredictors, dataset$outcome, dataset$classes, dataset$groupColumn, dataset$survivalTime))
+            ## 4. Generate new raw train and test files from original split (preserving study-design metadata & original row index)
+            keep_rfe_cols <- unique(c(
+                rfeResults$modelPredictors, dataset$outcome, dataset$classes, dataset$groupColumn,
+                dataset$survivalTime, dataset$timeColumn, dataset$batchColumn,
+                dataset$residualizeCovariates, ".pandora_orig_row"
+            ))
             rfeData <- list(
                 training = data$training[, names(data$training) %in% keep_rfe_cols, drop = FALSE],
                 testing = data$testing[, names(data$testing) %in% keep_rfe_cols, drop = FALSE]
@@ -507,7 +566,7 @@ preProcessDataset <- function(dataset) {
 
             ## If parallel permuted-label control is active, create paired data_source = 3 twin pointing to rfeResampleID
             if (isTRUE(dataset$permuteLabels) && !is_regression && !is_survival) {
-                twin_id <- db.apps.pandora.ensureRfePermutedTwin(dataset$queueID, rfeResampleID, dataset$resampleID)
+                twin_id <- db.apps.pandora.ensureRfePermutedTwin(dataset$queueID, rfeResampleID, dataset$resampleID, userID = dataset$userID)
                 cat(paste0("===> INFO: Ensured post-RFE permuted twin resampleID: ", twin_id, " for RFE child ", rfeResampleID, "\r\n"))
             }
         }else{

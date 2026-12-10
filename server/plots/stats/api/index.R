@@ -1,6 +1,9 @@
 #' @get /apps/pandora/dataset/multiClass
 pandora$handle$plots$stats$multiClass <- expression(
     function(req, res, ...){
+        if (!pandora_require_admin(req, res)) {
+            return(list(status = "error", message = "Forbidden"))
+        }
         status <- "success"
         args <- as.list(match.call())
 
@@ -24,6 +27,9 @@ pandora$handle$plots$stats$multiClass <- expression(
 #' @get /apps/pandora/dataset/twoClass
 pandora$handle$plots$stats$twoClass <- expression(
     function(req, res, ...){
+        if (!pandora_require_admin(req, res)) {
+            return(list(status = "error", message = "Forbidden"))
+        }
         return(list(
             status = "error",
             message = "Deprecated legacy endpoint; use /plots/distribution/render-plot.",

@@ -370,20 +370,26 @@ pandora$handle$plots$exploration$predictCohort <- expression(
             tempdir(check = TRUE)
         }
         if (!dir.exists(cache_dir)) {
-            dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE, mode = "0777")
+            dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE, mode = "0770")
         }
 
         atomic_write_predict_csv <- function(df, path) {
-            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0777")
+            if (exists("pandora_neutralize_csv_df", mode = "function")) {
+                df <- pandora_neutralize_csv_df(df)
+            }
+            if (exists("atomicWriteCSV", mode = "function")) {
+                return(atomicWriteCSV(df, path, row.names = FALSE, na = ""))
+            }
+            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0770")
             tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
             on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
             utils::write.csv(df, file = tmp_f, row.names = FALSE, na = "")
-            tryCatch(Sys.chmod(tmp_f, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            tryCatch(suppressWarnings(Sys.chmod(tmp_f, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             if (!file.rename(tmp_f, path)) {
                 file.copy(tmp_f, path, overwrite = TRUE)
                 unlink(tmp_f)
             }
-            tryCatch(Sys.chmod(path, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            tryCatch(suppressWarnings(Sys.chmod(path, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             invisible(path)
         }
 
@@ -606,50 +612,41 @@ pandora$handle$plots$exploration$predictCohort <- expression(
             }
         }
 
-        # Ownership verification 1: targetFileID belongs to req$uid
+        # Ownership verification 1: targetFileID belongs to req$uid (fail closed)
+        if (!pandora_assert_owns_files(req, res, targetFileID)) {
+            return(list(success = FALSE, message = "Forbidden: you do not have access to the selected target dataset."))
+        }
         targetFileDetails <- tryCatch(db.apps.getFileDetails(targetFileID), error = function(e) NULL)
         if (is.null(targetFileDetails) || !is.data.frame(targetFileDetails) || nrow(targetFileDetails) == 0L) {
             res$status <- 404L
             return(list(success = FALSE, message = "Target dataset file was not found."))
         }
-        if ("uid" %in% names(targetFileDetails)) {
-            file_uid <- suppressWarnings(as.integer(targetFileDetails$uid[1]))
-            if (is.na(file_uid) || file_uid != req_uid) {
-                res$status <- 403L
-                return(list(success = FALSE, message = "Forbidden: you do not have access to the selected target dataset."))
-            }
+        file_uid <- if ("uid" %in% names(targetFileDetails)) suppressWarnings(as.integer(targetFileDetails$uid[1])) else NA_integer_
+        if (is.na(file_uid) || file_uid != req_uid) {
+            res$status <- 403L
+            return(list(success = FALSE, message = "Forbidden: you do not have access to the selected target dataset."))
         }
 
-        # Ownership verification 2: every model in modelsIDs belongs to req$uid
-        # Actual schema: models -> dataset_resamples (drid) -> dataset_queue (dqid -> uid), with users_files (ufid -> uid) fallback
-        models_id_csv <- paste(as.integer(modelsIDs), collapse = ", ")
-        own_sql <- paste0(
-            "SELECT m.id AS modelID, m.drid AS drid, dq.uid AS queue_uid, uf.uid AS file_uid ",
-            "FROM models m ",
-            "LEFT JOIN dataset_resamples dr ON dr.id = m.drid ",
-            "LEFT JOIN dataset_queue dq ON dq.id = dr.dqid ",
-            "LEFT JOIN users_files uf ON uf.id = m.ufid ",
-            "WHERE m.id IN (", models_id_csv, ");"
-        )
-        own_df <- tryCatch(DBI::dbGetQuery(databasePool, own_sql), error = function(e) NULL)
-        if (is.null(own_df) || !is.data.frame(own_df)) {
-            res$status <- 500L
-            return(list(success = FALSE, message = "Database error while verifying model ownership."))
-        }
-        if (nrow(own_df) == 0L) {
-            res$status <- 404L
-            return(list(success = FALSE, message = "No matching models found for selected IDs."))
-        }
-        q_uid_vec <- suppressWarnings(as.integer(own_df$queue_uid))
-        f_uid_vec <- suppressWarnings(as.integer(own_df$file_uid))
-        owner_uid_vec <- ifelse(!is.na(q_uid_vec), q_uid_vec, f_uid_vec)
-        if (any(is.na(owner_uid_vec) | owner_uid_vec != req_uid)) {
-            res$status <- 403L
+        # Ownership verification 2: every model in modelsIDs belongs to req$uid (fail closed)
+        if (!pandora_assert_owns_models(req, res, modelsIDs)) {
             return(list(success = FALSE, message = "Forbidden: one or more selected models do not belong to your account."))
         }
-        missing_model_ids <- setdiff(modelsIDs, as.integer(own_df$modelID))
-        if (length(missing_model_ids) > 0L) {
-            warnings_vec <- c(warnings_vec, paste0("Model ID(s) not found and skipped: ", paste(missing_model_ids, collapse = ", "), "."))
+        models_id_csv <- paste(as.integer(modelsIDs), collapse = ", ")
+        own_sql <- DBI::sqlInterpolate(
+            databasePool,
+            paste0(
+                "SELECT m.id AS modelID, m.drid AS drid ",
+                "FROM models m ",
+                "INNER JOIN dataset_resamples dr ON dr.id = m.drid ",
+                "INNER JOIN dataset_queue dq ON dq.id = dr.dqid ",
+                "WHERE m.id IN (", models_id_csv, ") AND dq.uid = ?uid;"
+            ),
+            uid = req_uid
+        )
+        own_df <- tryCatch(DBI::dbGetQuery(databasePool, own_sql), error = function(e) NULL)
+        if (is.null(own_df) || !is.data.frame(own_df) || nrow(own_df) == 0L) {
+            res$status <- 403L
+            return(list(success = FALSE, message = "Forbidden: one or more selected models do not belong to your account."))
         }
 
         # Fetch model records & preserve requested order
@@ -760,6 +757,39 @@ pandora$handle$plots$exploration$predictCohort <- expression(
                 fit_obj$pandora_assay_fit <- loaded_model$info$assayTransformFit
             }
             fold_pp_attr <- if (!is.null(fit_obj$finalModel)) attr(fit_obj$finalModel, "pandora_fold_pp") else NULL
+            batch_fit_obj <- if (!is.null(fold_pp_attr) && is.list(fold_pp_attr$batch_fit) && isTRUE(fold_pp_attr$batch_fit$enabled)) {
+                fold_pp_attr$batch_fit
+            } else if (!is.null(fit_obj$foldPP) && is.list(fit_obj$foldPP$batch_fit) && isTRUE(fit_obj$foldPP$batch_fit$enabled)) {
+                fit_obj$foldPP$batch_fit
+            } else {
+                NULL
+            }
+            batch_col_orig_map <- character(0)
+            if (!is.null(batch_fit_obj)) {
+                dq_opts_b <- loaded_model$info$dataset_queue_options
+                extract_opt_pairs <- function(item) {
+                    if (is.null(item)) return()
+                    if (is.data.frame(item) && all(c("remapped", "original") %in% names(item))) {
+                        for (ri in seq_len(nrow(item))) {
+                            rk <- trimws(as.character(item$remapped[ri]))
+                            ov <- trimws(as.character(item$original[ri]))
+                            if (nzchar(rk) && nzchar(ov)) batch_col_orig_map[[rk]] <<- ov
+                        }
+                    } else if (is.list(item)) {
+                        if (!is.null(item$remapped) && !is.null(item$original)) {
+                            rk <- trimws(as.character(item$remapped)[1])
+                            ov <- trimws(as.character(item$original)[1])
+                            if (nzchar(rk) && nzchar(ov)) batch_col_orig_map[[rk]] <<- ov
+                        } else {
+                            for (el in item) extract_opt_pairs(el)
+                        }
+                    }
+                }
+                if (is.list(dq_opts_b)) {
+                    extract_opt_pairs(dq_opts_b$batchColumn)
+                    extract_opt_pairs(dq_opts_b$residualizeCovariates)
+                }
+            }
             assay_methods <- if (!is.null(fold_pp_attr) && !is.null(fold_pp_attr$methods)) {
                 as.character(fold_pp_attr$methods)
             } else if (!is.null(fit_obj$foldPP) && !is.null(fit_obj$foldPP$methods)) {
@@ -840,7 +870,9 @@ pandora$handle$plots$exploration$predictCohort <- expression(
                 model_input_cols = model_input_cols,
                 req_orig_map = req_orig_map,
                 remap_to_orig = remap_to_orig,
-                model_classes = model_classes
+                model_classes = model_classes,
+                batch_fit = batch_fit_obj,
+                batch_col_orig_map = batch_col_orig_map
             )
         }
 
@@ -1147,6 +1179,7 @@ pandora$handle$plots$exploration$predictCohort <- expression(
 
         models_summary <- list()
         ok_model_results <- list()
+        batch_adjustment_reports <- list()
 
         for (entry in loaded_entries) {
             mid <- entry$modelID
@@ -1267,13 +1300,92 @@ pandora$handle$plots$exploration$predictCohort <- expression(
                 }
             }
 
+            # Resolve optional train-only batch / covariate metadata from external cohort without refitting
+            ext_batch_meta <- NULL
+            entry_batch_report <- NULL
+            if (!is.null(entry$batch_fit) && isTRUE(entry$batch_fit$enabled)) {
+                bf <- entry$batch_fit
+                req_meta_cols <- unique(c(bf$batch_col, bf$cov_cols))
+                req_meta_cols <- req_meta_cols[!is.na(req_meta_cols) & nzchar(req_meta_cols)]
+                if (length(req_meta_cols) > 0L) {
+                    meta_list <- vector("list", length(req_meta_cols))
+                    names(meta_list) <- req_meta_cols
+                    lc_disp <- tolower(trimws(as.character(target_display_names)))
+                    lc_raw <- tolower(trimws(as.character(names(target_df))))
+                    for (mc in req_meta_cols) {
+                        want_orig <- if (mc %in% names(entry$batch_col_orig_map)) entry$batch_col_orig_map[[mc]] else mc
+                        hit <- match(want_orig, target_display_names)
+                        if (is.na(hit)) hit <- match(tolower(trimws(want_orig)), lc_disp)
+                        if (is.na(hit)) hit <- match(mc, names(target_df))
+                        if (is.na(hit)) hit <- match(tolower(trimws(mc)), lc_raw)
+                        meta_list[[mc]] <- if (!is.na(hit)) target_df[[hit]] else rep(NA_character_, n_rows)
+                    }
+                    ext_batch_meta <- as.data.frame(meta_list, stringsAsFactors = FALSE, check.names = FALSE)
+                    rownames(ext_batch_meta) <- sprintf("te_%d", seq_len(n_rows))
+                    attr(aligned_df, "pandora_batch_meta") <- ext_batch_meta
+
+                    b_col_name <- bf$batch_col
+                    b_disp_name <- if (!is.null(b_col_name) && b_col_name %in% names(entry$batch_col_orig_map)) entry$batch_col_orig_map[[b_col_name]] else b_col_name
+                    matched_b <- character(0)
+                    unseen_b <- character(0)
+                    unseen_n <- 0L
+                    missing_b_n <- 0L
+                    rep_warns <- character(0)
+                    if (!is.null(b_col_name) && b_col_name %in% names(ext_batch_meta)) {
+                        bv <- trimws(as.character(ext_batch_meta[[b_col_name]]))
+                        bv[!nzchar(bv)] <- NA_character_
+                        missing_b_n <- as.integer(sum(is.na(bv)))
+                        obs_b <- unique(bv[!is.na(bv)])
+                        matched_b <- sort(intersect(obs_b, bf$batch_levels))
+                        unseen_b <- sort(setdiff(obs_b, bf$batch_levels))
+                        unseen_n <- as.integer(sum(!is.na(bv) & (bv %in% unseen_b)))
+                        if (length(unseen_b) > 0L) {
+                            rep_warns <- c(rep_warns, paste0(
+                                unseen_n, " row(s) had unseen batch level(s) (", paste(unseen_b, collapse = ", "),
+                                ") and were passed through unshifted using frozen training scale (zero leakage)."
+                            ))
+                        }
+                        if (missing_b_n == n_rows) {
+                            rep_warns <- c(rep_warns, paste0(
+                                "Batch column '", b_disp_name, "' was not present in the external cohort CSV; batch shift skipped (identity pass-through)."
+                            ))
+                        } else if (missing_b_n > 0L) {
+                            rep_warns <- c(rep_warns, paste0(missing_b_n, " row(s) had missing batch values and were passed through unshifted."))
+                        }
+                    }
+                    entry_batch_report <- list(
+                        modelID = mid,
+                        modelInternalID = m_internal,
+                        applied = TRUE,
+                        method = bf$effective_method,
+                        requestedMethod = bf$method,
+                        batchColumn = b_disp_name,
+                        covariateColumns = I(as.character(vapply(bf$cov_cols, function(cc) {
+                            if (cc %in% names(entry$batch_col_orig_map)) entry$batch_col_orig_map[[cc]] else cc
+                        }, character(1)))),
+                        trainingBatches = I(as.character(bf$batch_levels)),
+                        matchedBatches = I(as.character(matched_b)),
+                        unseenBatches = I(as.character(unseen_b)),
+                        unseenRowCount = as.integer(unseen_n),
+                        missingBatchRows = as.integer(missing_b_n),
+                        policy = "unseen_passthrough",
+                        warnings = I(as.character(rep_warns))
+                    )
+                    batch_adjustment_reports[[length(batch_adjustment_reports) + 1L]] <- entry_batch_report
+                }
+            }
+
             pred_start <- Sys.time()
             if ("catboost" %in% missing_pkg) {
                 pred_obj <- list(status = FALSE, type = NULL, predictions = NULL, error = "Required package 'catboost' is not installed in this R worker.")
             } else {
                 pred_obj <- tryCatch(
                     R.utils::withTimeout(
-                        caretPredict(fit_obj, aligned_df, entry$outcome_col, entry$model_details),
+                        if (!is.null(ext_batch_meta) && "batch_meta" %in% names(formals(caretPredict))) {
+                            caretPredict(fit_obj, aligned_df, entry$outcome_col, entry$model_details, batch_meta = ext_batch_meta)
+                        } else {
+                            caretPredict(fit_obj, aligned_df, entry$outcome_col, entry$model_details)
+                        },
                         elapsed = 90,
                         cpu = Inf,
                         onTimeout = "error"
@@ -2176,12 +2288,12 @@ pandora$handle$plots$exploration$predictCohort <- expression(
             }
         }, error = function(e) NULL)
 
-        # Save full annotated CSV atomically to shared plots cache dir
-        saveDatasetHash <- paste0(
-            "predict_",
-            targetFileID,
-            "_",
-            digest::digest(list(targetFileID, modelsIDs, Sys.time(), Sys.getpid(), stats::runif(1)), algo = "md5")
+        # Save full annotated CSV atomically to caller-scoped plots cache dir and register in temp_artifacts
+        saveDatasetHash <- pandora_make_scoped_hash(
+            list(targetFileID, modelsIDs, Sys.time(), Sys.getpid(), pandora_random_hex(12L)),
+            uid = req_uid,
+            prefix = paste0("predict_", targetFileID, "_"),
+            hex_len = 40L
         )
         out_path <- file.path(cache_dir, paste0(saveDatasetHash, ".csv"))
 
@@ -2196,6 +2308,7 @@ pandora$handle$plots$exploration$predictCohort <- expression(
             res$status <- 500L
             return(list(success = FALSE, message = "Failed to save annotated predictions CSV."))
         }
+        try(pandora_register_temp_artifact(req_uid, out_path, "text/csv; charset=utf-8", saveDatasetHash), silent = TRUE)
 
         # Build compact previewRows (first min(n_rows, 250) rows as list of row objects)
         n_preview <- min(n_rows, 250L)
@@ -2277,8 +2390,9 @@ pandora$handle$plots$exploration$predictCohort <- expression(
                 calibrationCurve = calibration_curve,
                 thresholdEvalData = threshold_eval_data,
                 domainProjection = domain_projection,
-                saveDatasetHash = saveDatasetHash,
-                filePath = out_path
+                batchAdjustmentReport = if (length(batch_adjustment_reports) > 0L) batch_adjustment_reports[[1L]] else NULL,
+                batchAdjustmentReports = batch_adjustment_reports,
+                saveDatasetHash = saveDatasetHash
             )
         ))
     }

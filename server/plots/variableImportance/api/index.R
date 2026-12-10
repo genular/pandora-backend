@@ -22,6 +22,14 @@ pandora$handle$plots$variableImportance$renderPlot <- expression(
             modelsID <- jsonlite::fromJSON(args$modelsID)
             plotUniqueHash <- paste0(plotUniqueHash, args$modelsID)
         }
+        if (!pandora_assert_owns_resamples(req, res, resampleID)) {
+            return(list(status = FALSE, image = NULL, image_png = NULL, message = "Forbidden"))
+        }
+        if (!is.null(modelsID) && length(unlist(modelsID)) > 0L) {
+            if (!pandora_assert_owns_models(req, res, modelsID)) {
+                return(list(status = FALSE, image = NULL, image_png = NULL, message = "Forbidden"))
+            }
+        }
 
         selectedOutcomeOptionsIDs <- NULL
         if("selectedOutcomeOptionsIDs" %in% names(args)){
@@ -64,7 +72,7 @@ pandora$handle$plots$variableImportance$renderPlot <- expression(
         ## Check if some files where found in cache dir that match our unique hash
         if (length(cachedFile) == 1L && file.exists(cachedFile)) {
             fsize <- file.info(cachedFile)$size
-            if (!is.na(fsize) && fsize > 0) {
+            if (!is.na(fsize) && fsize > 0 && fsize <= 100 * 1024^2) {
                 raw_file <- readBin(cachedFile, "raw", n = fsize)
                 encoded_file <- RCurl::base64Encode(raw_file, "txt")
                 results$image = as.character(encoded_file)
@@ -72,7 +80,7 @@ pandora$handle$plots$variableImportance$renderPlot <- expression(
                 cachedFile_png <- sub("\\.svg$", ".png", cachedFile, ignore.case = TRUE)
                 if (file.exists(cachedFile_png)) {
                     png_size <- file.info(cachedFile_png)$size
-                    if (!is.na(png_size) && png_size > 0) {
+                    if (!is.na(png_size) && png_size > 0 && png_size <= 100 * 1024^2) {
                         results$image_png = as.character(RCurl::base64Encode(readBin(cachedFile_png, "raw", n = png_size), "txt"))
                     }
                 }

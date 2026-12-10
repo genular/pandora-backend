@@ -23,8 +23,8 @@ return [
         // Check internet connectivity using a helper function from the PANDORA Helpers class.
         'is_connected' => false,
 
-        // Control whether detailed error messages should be displayed. Recommended to be false in production environments for security.
-        'displayErrorDetails' => true,
+        // Control whether detailed error messages should be displayed. Keep false outside local debugging.
+        'displayErrorDetails' => false,
 
         // Determines if the Slim application adds a Content-Length header to the response. Disabling can be useful for streaming responses.
         'addContentLengthHeader' => false,

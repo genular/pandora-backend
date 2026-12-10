@@ -57,53 +57,26 @@ pandora$handle$plots$variableImportance$consensus <- expression(
             return(list(success = FALSE, message = "At least 1 valid positive model ID is required in modelsIDs."))
         }
 
-        # Verify resample ownership
+        if (!pandora_assert_owns_resamples(req, res, resampleID)) {
+            return(list(success = FALSE, message = "Forbidden: you do not have access to this resample."))
+        }
+        if (!pandora_assert_owns_models(req, res, modelsIDs)) {
+            return(list(success = FALSE, message = "Forbidden: one or more selected models do not belong to your account."))
+        }
+
         own_sql <- DBI::sqlInterpolate(
             databasePool,
             "SELECT dq.uid AS uid, dr.data_source AS data_source, dr.dqid AS queueID
              FROM dataset_resamples dr
              INNER JOIN dataset_queue dq ON dq.id = dr.dqid
-             WHERE dr.id = ?rid LIMIT 1;",
-            rid = resampleID
+             WHERE dr.id = ?rid AND dq.uid = ?uid LIMIT 1;",
+            rid = resampleID,
+            uid = req_uid
         )
         own_df <- tryCatch(DBI::dbGetQuery(databasePool, own_sql), error = function(e) NULL)
-        if (is.null(own_df) || !is.data.frame(own_df)) {
-            res$status <- 500L
-            return(list(success = FALSE, message = "Database error while checking resample ownership."))
-        }
-        if (nrow(own_df) == 0L) {
+        if (is.null(own_df) || !is.data.frame(own_df) || nrow(own_df) == 0L) {
             res$status <- 404L
             return(list(success = FALSE, message = "Resample was not found."))
-        }
-        if (suppressWarnings(as.integer(own_df$uid[1])) != req_uid) {
-            res$status <- 403L
-            return(list(success = FALSE, message = "Forbidden: you do not have access to this resample."))
-        }
-
-        # Verify model ownership
-        m_sql <- paste0(
-            "SELECT m.id AS modelID, dq.uid AS queue_uid, uf.uid AS file_uid ",
-            "FROM models m ",
-            "LEFT JOIN dataset_resamples dr ON dr.id = m.drid ",
-            "LEFT JOIN dataset_queue dq ON dq.id = dr.dqid ",
-            "LEFT JOIN users_files uf ON uf.id = m.ufid ",
-            "WHERE m.id IN (", paste(modelsIDs, collapse = ", "), ");"
-        )
-        m_own <- tryCatch(DBI::dbGetQuery(databasePool, m_sql), error = function(e) NULL)
-        if (is.null(m_own) || !is.data.frame(m_own)) {
-            res$status <- 500L
-            return(list(success = FALSE, message = "Database error while verifying model ownership."))
-        }
-        if (nrow(m_own) == 0L) {
-            res$status <- 404L
-            return(list(success = FALSE, message = "No matching models found for selected IDs."))
-        }
-        q_u <- suppressWarnings(as.integer(m_own$queue_uid))
-        f_u <- suppressWarnings(as.integer(m_own$file_uid))
-        eff_u <- ifelse(!is.na(q_u), q_u, f_u)
-        if (any(is.na(eff_u) | eff_u != req_uid)) {
-            res$status <- 403L
-            return(list(success = FALSE, message = "Forbidden: one or more selected models do not belong to your account."))
         }
 
         eff_resampleID <- resampleID
@@ -132,7 +105,7 @@ pandora$handle$plots$variableImportance$consensus <- expression(
 
         force_refresh <- parse_bool_val(payload$forceRefresh, default = FALSE)
 
-        cache_key <- digest::digest(
+        cache_key <- pandora_make_scoped_hash(
             list(
                 rid = eff_resampleID,
                 mids = sort(modelsIDs),
@@ -141,16 +114,24 @@ pandora$handle$plots$variableImportance$consensus <- expression(
                 cvFolds = cv_folds,
                 engine = pareto_engine,
                 minMod = min_mod_size,
-                v = 1L
+                v = 3L
             ),
-            algo = "md5"
+            uid = req_uid,
+            hex_len = 40L
         )
-        cache_dir <- cons_resolve_cache_dir()
-        rds_path <- file.path(cache_dir, paste0("varimp_consensus_v1_", cache_key, ".rds"))
+        cache_dir <- get_plots_cache_dir(uid = req_uid)
+        rds_path <- file.path(cache_dir, paste0("varimp_consensus_v3_", cache_key, ".rds"))
 
         if (!force_refresh && file.exists(rds_path)) {
             cached <- tryCatch(readRDS(rds_path), error = function(e) NULL)
-            if (is.list(cached) && !is.null(cached$leaderboardCsvPath) && file.exists(cached$leaderboardCsvPath)) {
+            cached_csv <- if (is.list(cached) && is.character(cached$leaderboardCsvHash) && nzchar(cached$leaderboardCsvHash)) {
+                file.path(cache_dir, paste0(cached$leaderboardCsvHash, ".csv"))
+            } else {
+                ""
+            }
+            if (is.list(cached) && nzchar(cached_csv) && file.exists(cached_csv)) {
+                cached$leaderboardCsvPath <- NULL
+                try(pandora_register_temp_artifact(req_uid, cached_csv, "text/csv; charset=utf-8", cached$leaderboardCsvHash), silent = TRUE)
                 return(list(success = TRUE, message = cached))
             }
         }
@@ -165,20 +146,97 @@ pandora$handle$plots$variableImportance$consensus <- expression(
         }
         rd <- resampleDetails[[1]]
 
-        # Fetch models_variables across selected models (drm_id = 0)
+        # Fetch models_variables across selected models (both overall drm_id = 0 and per-class drm_id > 0)
         vi_sql <- paste0(
-            "SELECT mv.mid, mv.feature_name, mv.score_perc, mv.score_no, mv.rank, mp.internal_id AS modelInternalID ",
+            "SELECT mv.mid, mv.drm_id, mv.feature_name, mv.score_perc, mv.score_no, mv.rank, mp.internal_id AS modelInternalID ",
             "FROM models_variables mv ",
             "INNER JOIN models m ON m.id = mv.mid ",
             "LEFT JOIN models_packages mp ON mp.id = m.mpid ",
-            "WHERE mv.mid IN (", paste(modelsIDs, collapse = ", "), ") AND mv.drm_id = 0 ",
-            "ORDER BY mv.mid ASC, mv.rank ASC;"
+            "WHERE mv.mid IN (", paste(modelsIDs, collapse = ", "), ") ",
+            "ORDER BY mv.mid ASC, mv.drm_id ASC, mv.rank ASC;"
         )
-        vi_df <- tryCatch(DBI::dbGetQuery(databasePool, vi_sql), error = function(e) NULL)
-        if (is.null(vi_df) || !is.data.frame(vi_df) || nrow(vi_df) == 0L) {
+        vi_raw <- tryCatch(DBI::dbGetQuery(databasePool, vi_sql), error = function(e) NULL)
+        if (is.null(vi_raw) || !is.data.frame(vi_raw) || nrow(vi_raw) == 0L) {
             res$status <- 422L
             return(list(success = FALSE, message = "No variable importance scores found in models_variables for the selected models."))
         }
+
+        # Normalize to 1 row per (mid, feature_name): prefer drm_id == 0 when present; otherwise average per-class scores
+        sel_pos_out <- selectedOutcomeOptionsIDs[selectedOutcomeOptionsIDs > 0L]
+        norm_vi_parts <- list()
+        model_meta_list <- list()
+        u_mids <- unique(as.integer(vi_raw$mid))
+        method_counts <- table(vapply(u_mids, function(m_i) {
+            sub0 <- vi_raw[as.integer(vi_raw$mid) == m_i, , drop = FALSE]
+            as.character(sub0$modelInternalID[1L] %||% paste0("model_", m_i))
+        }, character(1L)))
+
+        for (m_i in u_mids) {
+            sub_m <- vi_raw[as.integer(vi_raw$mid) == m_i, , drop = FALSE]
+            m_method <- as.character(sub_m$modelInternalID[1L] %||% paste0("model_", m_i))
+            has_overall <- any(as.integer(sub_m$drm_id) == 0L, na.rm = TRUE)
+            if (has_overall) {
+                sub_use <- sub_m[as.integer(sub_m$drm_id) == 0L, , drop = FALSE]
+            } else {
+                sub_use <- sub_m
+                if (length(sel_pos_out) > 0L && any(as.integer(sub_m$drm_id) %in% sel_pos_out)) {
+                    sub_use <- sub_m[as.integer(sub_m$drm_id) %in% sel_pos_out, , drop = FALSE]
+                }
+            }
+            sub_use$score_perc <- suppressWarnings(as.numeric(sub_use$score_perc))
+            sub_use$score_no <- suppressWarnings(as.numeric(sub_use$score_no))
+            u_fn <- unique(as.character(sub_use$feature_name))
+            agg_sp <- vapply(u_fn, function(fn) {
+                vals <- sub_use$score_perc[as.character(sub_use$feature_name) == fn]
+                vals <- vals[is.finite(vals)]
+                if (length(vals) > 0L) mean(vals) else NA_real_
+            }, numeric(1L))
+            agg_sn <- vapply(u_fn, function(fn) {
+                vals <- sub_use$score_no[as.character(sub_use$feature_name) == fn]
+                vals <- vals[is.finite(vals)]
+                if (length(vals) > 0L) mean(vals) else NA_real_
+            }, numeric(1L))
+            if (any(!is.finite(agg_sp))) {
+                fin_sn <- is.finite(agg_sn)
+                if (any(fin_sn)) {
+                    rng <- range(agg_sn[fin_sn])
+                    rsc <- if (rng[2L] > rng[1L]) 100.0 * (agg_sn[fin_sn] - rng[1L]) / (rng[2L] - rng[1L]) else rep(0.0, sum(fin_sn))
+                    agg_sp[fin_sn & !is.finite(agg_sp)] <- rsc[!is.finite(agg_sp[fin_sn])]
+                }
+                agg_sp[!is.finite(agg_sp)] <- 0.0
+            }
+            is_flat_mod <- (length(agg_sp) <= 1L && all(agg_sp == 0)) ||
+                (length(agg_sp) > 1L && (max(agg_sp, na.rm = TRUE) - min(agg_sp, na.rm = TRUE) < 1e-6) && max(agg_sp, na.rm = TRUE) <= 1e-6)
+            agg_rk <- if (is_flat_mod) rep(length(u_fn), length(u_fn)) else as.integer(rank(-agg_sp, ties.method = "min"))
+            disp_m <- if (method_counts[[m_method]] > 1L) paste0(m_method, " (#", m_i, ")") else m_method
+            norm_df_m <- data.frame(
+                mid = rep(as.integer(m_i), length(u_fn)),
+                feature_name = u_fn,
+                score_perc = as.numeric(agg_sp),
+                score_no = as.numeric(agg_sn),
+                rank = as.integer(agg_rk),
+                modelInternalID = rep(m_method, length(u_fn)),
+                isFlat = rep(isTRUE(is_flat_mod), length(u_fn)),
+                stringsAsFactors = FALSE
+            )
+            norm_vi_parts[[length(norm_vi_parts) + 1L]] <- norm_df_m
+            model_meta_list[[length(model_meta_list) + 1L]] <- list(
+                mid = as.integer(m_i),
+                method = m_method,
+                label = if (is_flat_mod) paste0(disp_m, " [Flat]") else disp_m,
+                isFlat = isTRUE(is_flat_mod)
+            )
+        }
+
+        vi_all_df <- do.call(rbind, norm_vi_parts)
+        has_non_flat <- any(!vi_all_df$isFlat)
+        vi_df <- if (has_non_flat) vi_all_df[!vi_all_df$isFlat, , drop = FALSE] else vi_all_df
+        excluded_flat_models <- vapply(
+            Filter(function(mm) isTRUE(mm$isFlat), model_meta_list),
+            function(mm) paste0(mm$method, " (#", mm$mid, ")"),
+            character(1L)
+        )
+        if (!has_non_flat) excluded_flat_models <- character(0)
 
         # Load strictly TRAINING partition (fallback to main ONLY if train path absent; NEVER touch remotePathTest)
         train_df <- NULL
@@ -250,6 +308,7 @@ pandora$handle$plots$variableImportance$consensus <- expression(
         csv_hash <- paste0("consensus_biomarkers_", cache_key)
         csv_path <- file.path(cache_dir, paste0(csv_hash, ".csv"))
         cons_atomic_write_csv(leaderboard_to_df(leaderboard), csv_path)
+        try(pandora_register_temp_artifact(req_uid, csv_path, "text/csv; charset=utf-8", csv_hash), silent = TRUE)
 
         group_vec <- if (!is.null(rd$groupColumn) && length(rd$groupColumn) > 0L && !is.na(rd$groupColumn[1]) && nzchar(trimws(as.character(rd$groupColumn[1]))) && is.data.frame(train_df) && (rd$groupColumn %in% names(train_df))) {
             as.character(train_df[[rd$groupColumn]])
@@ -313,16 +372,48 @@ pandora$handle$plots$variableImportance$consensus <- expression(
             error = function(e) list(status = "error", matchedFeaturesCount = 0L, totalFeatures = length(leaderboard), modules = list(), plot = NULL, plot_png = NULL, statusNote = conditionMessage(e))
         )
 
+        # Build Cross-Model Biomarker x Model Concordance Matrix (top 30 consensus features x all selected models)
+        ord_mm <- order(vapply(model_meta_list, function(mm) if (isTRUE(mm$isFlat)) 1L else 0L, integer(1L)))
+        ordered_models <- model_meta_list[ord_mm]
+        top_lb <- head(leaderboard, min(30L, length(leaderboard)))
+        cm_feat_rems <- vapply(top_lb, function(r) as.character(r$feature), character(1L))
+        cm_feat_lbls <- vapply(top_lb, function(r) as.character(r$original %||% r$feature), character(1L))
+        cm_mod_lbls <- vapply(ordered_models, function(mm) as.character(mm$label), character(1L))
+        cm_cells <- list()
+        for (mi_idx in seq_along(ordered_models)) {
+            m_obj <- ordered_models[[mi_idx]]
+            sub_mv <- vi_all_df[as.integer(vi_all_df$mid) == m_obj$mid, , drop = FALSE]
+            for (fi_idx in seq_along(cm_feat_rems)) {
+                f_rem <- cm_feat_rems[fi_idx]
+                hit_idx <- match(f_rem, as.character(sub_mv$feature_name))
+                sp_val <- if (!is.na(hit_idx)) round(as.numeric(sub_mv$score_perc[hit_idx]), 1) else 0.0
+                rk_val <- if (!is.na(hit_idx)) as.integer(sub_mv$rank[hit_idx]) else length(cm_feat_rems)
+                cm_cells[[length(cm_cells) + 1L]] <- list(
+                    as.integer(mi_idx - 1L),
+                    as.integer(fi_idx - 1L),
+                    sp_val,
+                    rk_val
+                )
+            }
+        }
+        cross_model_matrix <- list(
+            models = unname(as.list(cm_mod_lbls)),
+            features = unname(as.list(cm_feat_lbls)),
+            featureRemapped = unname(as.list(cm_feat_rems)),
+            cells = cm_cells
+        )
+
         resp_obj <- list(
             resampleID = as.integer(eff_resampleID),
             queueID = as.integer(rd$queueID),
             outcomeColumn = outcome_col,
             outcomeMode = outcome_mode,
             modelsIDs = I(as.integer(modelsIDs)),
+            excludedFlatModels = unname(as.list(excluded_flat_models)),
             totalFeatures = as.integer(length(leaderboard)),
             leaderboard = leaderboard,
             leaderboardCsvHash = csv_hash,
-            leaderboardCsvPath = csv_path,
+            crossModelMatrix = cross_model_matrix,
             pareto = list(
                 curve = pareto$curve,
                 optimalK1SE = pareto$optimalK1SE,

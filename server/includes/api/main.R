@@ -12,15 +12,22 @@ pandora$handle$default <- expression(
 #' @get /stats
 pandora$handle$stats <- expression(
     function(req, res){
+        if (!pandora_require_admin(req, res)) {
+            return(list(status = "error", description = "Administrator privileges required"))
+        }
         status <- "success"
 
         current_time <- as.POSIXct(format(Sys.time()), tz="GMT")
 
-        pandora_started_at <- as.numeric(scan(UPTIME_PID, quiet = TRUE))
-        pandora_started_at <- as.POSIXct(pandora_started_at, origin="1970-01-01", tz="GMT")
-
-        total_time <- difftime(current_time, pandora_started_at,  units = c("secs"))
-        total_time_ms <- ceiling((as.numeric(total_time, units="secs") * 1000))
+        total_time_ms <- 0
+        if (file.exists(UPTIME_PID)) {
+            pandora_started_at <- suppressWarnings(as.numeric(scan(UPTIME_PID, quiet = TRUE)))
+            if (length(pandora_started_at) >= 1L && is.finite(pandora_started_at[1L])) {
+                pandora_started_at <- as.POSIXct(pandora_started_at[1L], origin="1970-01-01", tz="GMT")
+                total_time <- difftime(current_time, pandora_started_at, units = c("secs"))
+                total_time_ms <- ceiling((as.numeric(total_time, units="secs") * 1000))
+            }
+        }
 
         data_count <- db.getTotalCount(c("users", "models", "models_performance"))
         
@@ -40,19 +47,13 @@ pandora$handle$stats <- expression(
 #' @serializer unboxedJSON
 #' @get /status/<hash>
 pandora$handle$status <- expression(
-    function(hash, req){
-        status <- "error"
-
-        cpu_cores <- NULL
-        ram_total <- NULL
-        ram_free <- NULL
-
-        if(nchar(hash) == 32){
-            status <- "success"
-            cpu_cores <- parallel::detectCores(all.tests = FALSE, logical = TRUE)
-            ram_total <- as.numeric(system("awk '/MemTotal/ {print $2}' /proc/meminfo", intern=TRUE))
-            ram_free <- as.numeric(system("awk '/MemFree/ {print $2}' /proc/meminfo", intern=TRUE))
+    function(hash, req, res){
+        if (!pandora_require_admin(req, res)) {
+            return(list(status = "error", description = "Administrator privileges required"))
         }
+        cpu_cores <- parallel::detectCores(all.tests = FALSE, logical = TRUE)
+        ram_total <- pandora_read_meminfo_kb("MemTotal")
+        ram_free <- pandora_read_meminfo_kb("MemFree")
 
         i <- 1
         server_details <- list() 
@@ -63,7 +64,7 @@ pandora$handle$status <- expression(
         }
 
         return(list(
-            status = status,
+            status = "success",
             servers = server_details,
             system = list(            
                 cpu_cores = cpu_cores,

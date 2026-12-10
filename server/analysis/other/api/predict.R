@@ -1,6 +1,6 @@
 #' @get /analysis/other/predict/catboost/renderOptions
 pandora$handle$analysis$other$predict$catboost$renderOptions <- expression(
-    function(){
+    function(req = NULL, res = NULL, ...){
         data <- list()
 
         data$kFolds <-list(value= 5, min= 1, max= 10, step= 1)
@@ -48,8 +48,8 @@ pandora$handle$analysis$other$predict$catboost$submit <- expression(
         }
 
         resampleID <- suppressWarnings(as.integer(if ("resampleID" %in% names(args)) args$resampleID else 0)[1])
-        if (is.na(resampleID) || resampleID <= 0L) {
-            return(null_payload(FALSE, "Invalid resampleID"))
+        if (!pandora_assert_owns_resamples(req, res, resampleID)) {
+            return(null_payload(FALSE, if (identical(res$status, 401L)) "Authentication required" else "Forbidden"))
         }
 
         settings <- list()
@@ -91,9 +91,13 @@ pandora$handle$analysis$other$predict$catboost$submit <- expression(
         }
 
         dataset <- resampleDetails[[1]]
-        if (!is.null(req$uid) && !is.null(dataset$userID) &&
-            !is.na(suppressWarnings(as.integer(dataset$userID))) &&
-            as.integer(dataset$userID) != as.integer(req$uid)) {
+        req_uid <- suppressWarnings(as.integer(if (!is.null(req$uid)) req$uid else NA_integer_)[1L])
+        ds_uid <- suppressWarnings(as.integer(if (!is.null(dataset$userID)) dataset$userID else NA_integer_)[1L])
+        if (is.na(req_uid) || req_uid <= 0L) {
+            res$status <- 401L
+            return(null_payload(FALSE, "Authentication required"))
+        }
+        if (is.na(ds_uid) || ds_uid != req_uid) {
             res$status <- 403L
             return(null_payload(FALSE, "Forbidden"))
         }
@@ -321,10 +325,11 @@ pandora$handle$analysis$other$predict$catboost$submit <- expression(
         } else {
             tempdir(check = TRUE)
         }
-        save_hash <- digest::digest(
-            paste0("catboost_", dataset$resampleID, "_", k_folds, "_", cv_repeats, "_", tune_length, "_", seed_val),
-            algo = "md5",
-            serialize = FALSE
+        save_hash <- pandora_make_scoped_hash(
+            list(tag = "catboost", rid = dataset$resampleID, k = k_folds, r = cv_repeats, t = tune_length, s = seed_val),
+            uid = req_uid,
+            prefix = "catboost_",
+            hex_len = 40L
         )
         bundle <- list(
             trainModel = trainModel,
@@ -332,11 +337,14 @@ pandora$handle$analysis$other$predict$catboost$submit <- expression(
             importance = imp_df,
             outcome_mapping = outcome_mapping
         )
+        rds_out <- file.path(cache_dir, paste0(save_hash, ".rds"))
+        rdata_out <- file.path(cache_dir, paste0(save_hash, ".Rdata"))
         if (exists("atomicSaveRDS", mode = "function")) {
-            tryCatch(atomicSaveRDS(bundle, file.path(cache_dir, paste0(save_hash, ".rds"))), error = function(e) NULL)
+            tryCatch(atomicSaveRDS(bundle, rds_out), error = function(e) NULL)
         }
         if (exists("saveCachedList", mode = "function")) {
-            tryCatch(saveCachedList(file.path(cache_dir, paste0(save_hash, ".Rdata")), bundle), error = function(e) NULL)
+            tryCatch(saveCachedList(rdata_out, bundle), error = function(e) NULL)
+            try(pandora_register_temp_artifact(req_uid, rdata_out, "application/octet-stream", save_hash), silent = TRUE)
         }
 
         sanitize_non_finite <- function(x) {

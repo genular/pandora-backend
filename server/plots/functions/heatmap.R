@@ -55,7 +55,7 @@ calcOrdering = function(mat, distance, linkage, ordering){
     } else if (ordering == 2L) {
         wts <- rank(-apply(mat, 1, median, na.rm = TRUE))
     } else if (ordering == 3L) {
-        wts <- rank(-rowMeans(mat, na.rm = TRUE)) # faster than apply
+        wts <- rank(-base::rowMeans(base::as.matrix(mat), na.rm = TRUE)) # faster than apply
     } else if (ordering == 4L) {
         wts <- rank(apply(mat, 1, median, na.rm = TRUE))
     } else if (ordering == 5L) {
@@ -63,7 +63,7 @@ calcOrdering = function(mat, distance, linkage, ordering){
     } else if (ordering == 6L) {
         wts <- rev(seq_len(nrow(mat))) # reverse original
     } else if (ordering == 7L) {
-        wts <- rank(rowMeans(mat, na.rm = TRUE)) # lower mean value first
+        wts <- rank(base::rowMeans(base::as.matrix(mat), na.rm = TRUE)) # lower mean value first
     } else {
         return(NA)
     }

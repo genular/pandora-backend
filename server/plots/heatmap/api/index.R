@@ -12,6 +12,9 @@ pandora$handle$plots$heatmap$renderPlot <- expression(
             resampleID <- as.numeric(args$resampleID)
             plotUniqueHash <- paste0(plotUniqueHash, resampleID)
         }
+        if (!pandora_assert_owns_resamples(req, res, resampleID)) {
+            return(list(status = FALSE, image = NULL, message = "Forbidden"))
+        }
 
         settings <- NULL
         if("settings" %in% names(args)){
@@ -85,7 +88,7 @@ pandora$handle$plots$heatmap$renderPlot <- expression(
             if (length(best_idx) == 0L || is.na(best_idx)) best_idx <- 1L
             cachedFile <- cachedFiles[best_idx]
             fsize <- if (file.exists(cachedFile)) file.info(cachedFile)$size else NA_real_
-            if (!is.na(fsize) && fsize > 0) {
+            if (!is.na(fsize) && fsize > 0 && fsize <= 100 * 1024^2) {
                 results$status <- TRUE
                 results$image <- as.character(RCurl::base64Encode(readBin(cachedFile, "raw", n = fsize), "txt"))
                 return(list(status = results$status, image = results$image))

@@ -54,38 +54,30 @@ $app->get('/backend/system/validation/database/{validationTable:.*}/{validationF
 			], 429);
 	}
 
-	// Explicit table -> allowed columns map prevents cross-table probing.
+	// Explicit table -> allowed columns map; invite_code and registration_key probing is disabled unauthenticated (SEC-30).
 	$allowedPairs = [
 		'users' => ['username'],
-		'users_details' => ['email', 'registration_key'],
-		'users_organization' => ['invite_code'],
+		'users_details' => ['email'],
 		'organization_details' => ['name', 'email']
 	];
 
 	if (!isset($allowedPairs[$validationTable]) || !in_array($validationField, $allowedPairs[$validationTable], true)) {
-		return $response->withJson(["success" => false, "message" => false], 400);
+		return $response->withJson(["success" => false, "message" => false], 403);
 	}
 
-	if ($success !== false) {
-		if($validationField === 'registration_key'){
-			/** @var \PANDORA\System\AdminService $AdminService */
-			$AdminService = $this->get('PANDORA\System\AdminService');
-			/** @var \PANDORA\Users\Users $Users */
-			$Users = $this->get('PANDORA\Users\Users');
-			$eval = $AdminService->evaluateRegistrationCode((string) $validationValue, (int) $Users->countTotalUsers());
-			if ($eval['valid'] === true) {
-				$recordAvaliable = true;
-			} elseif ($eval['valid'] === false) {
-				$recordAvaliable = false;
-			} else {
-				$recordAvaliable = $system->checkRegistrationKey($validationValue);
-			}
-		}else{
-			$dbResults = $system->databaseAvailability($validationTable, $validationField, $validationValue);
-			if (!$dbResults) {
-				$recordAvaliable = true;
-			}
-		}
+	/** @var \PANDORA\System\AdminService $AdminService */
+	$AdminService = $this->get('PANDORA\System\AdminService');
+	/** @var \PANDORA\Users\Users $Users */
+	$Users = $this->get('PANDORA\Users\Users');
+	$regSettings = $AdminService->getRegistrationSettings();
+	if ((int) $Users->countTotalUsers() >= 1 && empty($regSettings['open_registration_enabled'])) {
+		// Prevent anonymous username/email enumeration while instance is invite-only (SEC-30)
+		return $response->withJson(["success" => false, "message" => false], 403);
+	}
+
+	$dbResults = $system->databaseAvailability($validationTable, $validationField, $validationValue);
+	if (!$dbResults) {
+		$recordAvaliable = true;
 	}
 
 	return $response->withJson(["success" => $success, "message" => $recordAvaliable]);

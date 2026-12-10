@@ -26,54 +26,57 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             tempdir(check = TRUE)
         }
         if (!dir.exists(cache_dir)) {
-            dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE, mode = "0777")
+            dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE, mode = "0770")
         }
 
         safe_atomic_save_rds <- function(obj, path) {
             if (exists("atomicSaveRDS", mode = "function")) {
                 return(atomicSaveRDS(obj, path))
             }
-            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0777")
+            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0770")
             tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
             on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
             saveRDS(obj, tmp_f)
-            tryCatch(Sys.chmod(tmp_f, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            tryCatch(suppressWarnings(Sys.chmod(tmp_f, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             if (!file.rename(tmp_f, path)) {
                 file.copy(tmp_f, path, overwrite = TRUE)
                 unlink(tmp_f)
             }
-            tryCatch(Sys.chmod(path, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            tryCatch(suppressWarnings(Sys.chmod(path, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             invisible(path)
         }
 
         safe_atomic_save_rdata <- function(data, path) {
-            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0777")
+            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0770")
             tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
             on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
             save(data, file = tmp_f)
-            tryCatch(Sys.chmod(tmp_f, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            tryCatch(suppressWarnings(Sys.chmod(tmp_f, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             if (!file.rename(tmp_f, path)) {
                 file.copy(tmp_f, path, overwrite = TRUE)
                 unlink(tmp_f)
             }
-            tryCatch(Sys.chmod(path, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            tryCatch(suppressWarnings(Sys.chmod(path, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             invisible(path)
         }
 
         safe_atomic_write_csv <- function(df, path) {
+            if (exists("pandora_neutralize_csv_df", mode = "function")) {
+                df <- pandora_neutralize_csv_df(df)
+            }
             if (exists("atomicWriteCSV", mode = "function")) {
                 return(atomicWriteCSV(df, path))
             }
-            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0777")
+            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0770")
             tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
             on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
             utils::write.csv(df, file = tmp_f, row.names = FALSE, na = "")
-            tryCatch(Sys.chmod(tmp_f, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            tryCatch(suppressWarnings(Sys.chmod(tmp_f, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             if (!file.rename(tmp_f, path)) {
                 file.copy(tmp_f, path, overwrite = TRUE)
                 unlink(tmp_f)
             }
-            tryCatch(Sys.chmod(path, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            tryCatch(suppressWarnings(Sys.chmod(path, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             invisible(path)
         }
 
@@ -154,6 +157,9 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         if("selectedFileID" %in% names(args)){
             selectedFileID <- as.numeric(args$selectedFileID)
         }
+        if (!pandora_assert_owns_files(req, res, selectedFileID)) {
+            return(list(success = FALSE, message = "Forbidden", details = FALSE))
+        }
         settings <- NULL
         if("settings" %in% names(args)){
             settings <- jsonlite::fromJSON(args$settings)
@@ -163,9 +169,8 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             settings$selectedColumns = NULL
         }
 
-        if(is_var_empty(settings$cutOffColumnSize, "cutOffColumnSize") == TRUE){
-            settings$cutOffColumnSize = 50000
-        }
+        raw_cut_tsne <- suppressWarnings(as.integer(if (is_var_empty(settings$cutOffColumnSize, "cutOffColumnSize")) 50000 else settings$cutOffColumnSize)[1L])
+        settings$cutOffColumnSize <- if (is.na(raw_cut_tsne) || raw_cut_tsne < 2L) 50000L else min(50000L, raw_cut_tsne)
 
         if(is_var_empty(settings$excludedColumns, "excludedColumns") == TRUE){
             settings$excludedColumns = NULL
@@ -352,6 +357,19 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         }
 
 
+        dims <- pandora_clamp_plot_dims(settings$plot_size, settings$aspect_ratio, default_size = 12, default_ratio = 1)
+        settings$plot_size <- dims$plot_size
+        settings$aspect_ratio <- dims$aspect_ratio
+        if (!is.null(settings$max_iter) && length(settings$max_iter) >= 1L) {
+            mi_val <- suppressWarnings(as.integer(settings$max_iter[1L]))
+            settings$max_iter <- if (!is.na(mi_val) && mi_val >= 50L) min(3000L, mi_val) else NULL
+        }
+        if (!is.null(settings$trainingTimeout) && length(settings$trainingTimeout) >= 1L) {
+            tt_val <- suppressWarnings(as.numeric(settings$trainingTimeout[1L]))
+            settings$trainingTimeout <- if (is.finite(tt_val) && tt_val > 0) min(120, max(5, tt_val)) else 120
+        } else {
+            settings$trainingTimeout <- 120
+        }
         settings <- normalize_clustering_settings(settings, default_space_mode = "embedding_2d", default_knn = 250L)
 
         force_refresh <- isTRUE(settings$forceRefresh) ||
@@ -373,7 +391,7 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             if ("file_size" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$file_size) else "",
             if ("updated" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$updated) else ""
         ), collapse = "|")
-        cache_key_base <- paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_v3")
+        cache_key_base <- pandora_make_scoped_hash(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_v3"), uid = req$uid, hex_len = 40L)
 
         plot_unique_hash <- list(
             tsne_plot = list(
@@ -419,6 +437,10 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
             mt_hash_ok <- is.null(resp_check$message$saveMarkerTableHash) ||
                 file.exists(file.path(cache_dir, paste0(resp_check$message$saveMarkerTableHash, ".csv")))
             if (is.list(resp_check) && isTRUE(resp_check$success) && ds_hash_ok && mt_hash_ok) {
+                try(pandora_register_temp_artifact(req$uid, file.path(cache_dir, paste0(resp_check$message$saveDatasetHash, ".csv")), "text/csv; charset=utf-8", resp_check$message$saveDatasetHash), silent = TRUE)
+                if (!is.null(resp_check$message$saveMarkerTableHash)) {
+                    try(pandora_register_temp_artifact(req$uid, file.path(cache_dir, paste0(resp_check$message$saveMarkerTableHash, ".csv")), "text/csv; charset=utf-8", resp_check$message$saveMarkerTableHash), silent = TRUE)
+                }
                 print("==> Serving request response from cache")
                 return(resp_check)
             }
@@ -596,7 +618,7 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         }
         if (is.null(settings$selectedColumns) || length(settings$selectedColumns) < 2L) {
             print("==> Not enough numeric columns to proceed with t-SNE analysis")
-            return(list(success = FALSE, message = FALSE, details = FALSE))
+            return(list(success = FALSE, message = "Not enough numeric columns (need at least 2) to run t-SNE.", details = FALSE))
         }
 
         # Filtering dataset (retain selectedColumns, groupingVariables, AND colorVariables)
@@ -678,7 +700,7 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
 
         if(nrow(dataset_filtered) <= 2L) {
             print("==> Not enough rows to proceed with t-SNE analysis")
-            return (list(success = FALSE, message = FALSE, details = FALSE))
+            return (list(success = FALSE, message = "Not enough complete rows remaining after NA filtering (need at least 3). Enable imputation or disable Remove NA.", details = FALSE))
         }
         dataset_aligned <- dataset[kept_rows, , drop = FALSE]
 
@@ -686,7 +708,12 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
         message("==> Step 13: Calculating t-SNE")
         step_time <- Sys.time()
         set.seed(settings$seed)
-        tsne_calc <- calculate_tsne(dataset_filtered, settings, fileHeader)
+        tsne_calc <- R.utils::withTimeout(
+            calculate_tsne(dataset_filtered, settings, fileHeader),
+            elapsed = 120,
+            cpu = Inf,
+            onTimeout = "error"
+        )
         message("==> Completed Step 13: t-SNE calculation in ", Sys.time() - step_time)
 
 
@@ -1090,14 +1117,17 @@ pandora$handle$plots$editing$tsne$renderPlot <- expression(
 
         safe_atomic_save_rdata(processingData, tmp_path)
         res.data$saveObjectHash = substr(basename(tmp_path), 1, nchar(basename(tmp_path))-6)
+        try(pandora_register_temp_artifact(req$uid, tmp_path, "application/octet-stream", res.data$saveObjectHash), silent = TRUE)
 
         ds_csv_path <- file.path(cache_dir, paste0(plot_unique_hash[["saveDatasetHash"]], ".csv"))
-        safe_atomic_write_csv(dataset_with_clusters, ds_csv_path)
+        safe_atomic_write_csv(pandora_neutralize_csv_df(dataset_with_clusters), ds_csv_path)
         res.data$saveDatasetHash <- plot_unique_hash[["saveDatasetHash"]]
+        try(pandora_register_temp_artifact(req$uid, ds_csv_path, "text/csv; charset=utf-8", res.data$saveDatasetHash), silent = TRUE)
 
         mt_csv_path <- file.path(cache_dir, paste0(plot_unique_hash[["saveMarkerTableHash"]], ".csv"))
-        safe_atomic_write_csv(marker_res$full_table, mt_csv_path)
+        safe_atomic_write_csv(pandora_neutralize_csv_df(marker_res$full_table), mt_csv_path)
         res.data$saveMarkerTableHash <- plot_unique_hash[["saveMarkerTableHash"]]
+        try(pandora_register_temp_artifact(req$uid, mt_csv_path, "text/csv; charset=utf-8", res.data$saveMarkerTableHash), silent = TRUE)
 
         cl_vals <- sort_cluster_labels_numeric(as.character(dataset_with_clusters$pandora_cluster))
         res.data$simonHandoff <- list(

@@ -70,8 +70,8 @@ uploadFile <- function(user_id, file_from, upload_directory, retry_count = 0){
 
     exists <- checkFileExists(file_to)
     if(exists == TRUE){
-        uniqueID <- as.numeric(format(Sys.time(), "%OS3")) * 1000
-        uniqueIDHash <- digest::digest(filename, algo="crc32", serialize=F)
+        uniqueID <- paste0(format(Sys.time(), "%Y%m%d%H%M%OS6"), "_", Sys.getpid(), "_", sample.int(1e6, 1))
+        uniqueIDHash <- tolower(digest::digest(paste0(filename, "_", uniqueID), algo = "sha256", serialize = FALSE))
         file_to = paste0("users/",user_id , "/" , upload_directory , "/", uniqueIDHash , "_" , filename)
     }
     ## Lets make actual upload

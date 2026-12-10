@@ -153,6 +153,118 @@ class AuthSecurityService
         }
 
         try {
+            $stmt = $pdo->query("
+                SELECT CHARACTER_MAXIMUM_LENGTH
+                FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE()
+                  AND TABLE_NAME = 'users_sessions'
+                  AND COLUMN_NAME = 'session'
+                LIMIT 1
+            ");
+            if ($stmt !== false) {
+                $len = $stmt->fetchColumn();
+                if ($len !== false && $len !== null && (int) $len < 128) {
+                    $pdo->exec('ALTER TABLE users_sessions MODIFY COLUMN session VARCHAR(128) NULL DEFAULT NULL');
+                }
+            }
+        } catch (\Throwable $e) {
+            error_log('AuthSecurityService::ensureSchema (users_sessions.session): ' . $e->getMessage());
+        }
+
+        try {
+            $stmt = $pdo->query("
+                SELECT CHARACTER_MAXIMUM_LENGTH
+                FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE()
+                  AND TABLE_NAME = 'users_details'
+                  AND COLUMN_NAME = 'registration_key'
+                LIMIT 1
+            ");
+            if ($stmt !== false) {
+                $len = $stmt->fetchColumn();
+                if ($len !== false && $len !== null && (int) $len < 128) {
+                    $pdo->exec('ALTER TABLE users_details MODIFY COLUMN registration_key VARCHAR(128) NULL DEFAULT NULL');
+                }
+            }
+        } catch (\Throwable $e) {
+            error_log('AuthSecurityService::ensureSchema (users_details.registration_key): ' . $e->getMessage());
+        }
+
+        try {
+            $stmt = $pdo->query("
+                SELECT CHARACTER_MAXIMUM_LENGTH
+                FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE()
+                  AND TABLE_NAME = 'users'
+                  AND COLUMN_NAME = 'validation_hash'
+                LIMIT 1
+            ");
+            if ($stmt !== false) {
+                $len = $stmt->fetchColumn();
+                if ($len !== false && $len !== null && (int) $len < 128) {
+                    $pdo->exec('ALTER TABLE users MODIFY COLUMN validation_hash VARCHAR(128) NULL DEFAULT NULL');
+                }
+            }
+        } catch (\Throwable $e) {
+            error_log('AuthSecurityService::ensureSchema (users.validation_hash): ' . $e->getMessage());
+        }
+
+        try {
+            $stmt = $pdo->query("
+                SELECT COUNT(*)
+                FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE()
+                  AND TABLE_NAME = 'users'
+                  AND COLUMN_NAME = 'validation_hash_expires_at'
+            ");
+            if ($stmt !== false && (int) $stmt->fetchColumn() === 0) {
+                $pdo->exec('ALTER TABLE users ADD COLUMN validation_hash_expires_at DATETIME NULL DEFAULT NULL');
+            }
+        } catch (\Throwable $e) {
+            error_log('AuthSecurityService::ensureSchema (users.validation_hash_expires_at): ' . $e->getMessage());
+        }
+
+        try {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS download_tokens (
+                    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                    token_hash CHAR(64) NOT NULL,
+                    uid INT NOT NULL,
+                    file_path VARCHAR(1024) NOT NULL,
+                    download_name VARCHAR(255) NOT NULL,
+                    mime_type VARCHAR(128) NOT NULL DEFAULT 'application/octet-stream',
+                    delete_after_expiry TINYINT(1) NOT NULL DEFAULT 1,
+                    expires_at DATETIME NOT NULL,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (id),
+                    UNIQUE KEY uniq_download_token_hash (token_hash),
+                    KEY idx_download_uid_exp (uid, expires_at)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            ");
+        } catch (\Throwable $e) {
+            error_log('AuthSecurityService::ensureSchema (download_tokens): ' . $e->getMessage());
+        }
+
+        try {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS temp_artifacts (
+                    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                    object_hash VARCHAR(128) NOT NULL,
+                    uid INT NOT NULL,
+                    file_path VARCHAR(1024) NOT NULL,
+                    mime_type VARCHAR(128) NOT NULL DEFAULT 'application/octet-stream',
+                    expires_at DATETIME NOT NULL,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (id),
+                    UNIQUE KEY uniq_temp_artifact_hash_uid (object_hash, uid),
+                    KEY idx_temp_artifact_exp (expires_at)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            ");
+        } catch (\Throwable $e) {
+            error_log('AuthSecurityService::ensureSchema (temp_artifacts): ' . $e->getMessage());
+        }
+
+        try {
             $pdo->exec("
                 CREATE TABLE IF NOT EXISTS auth_rate_limits (
                     bucket_key CHAR(64) NOT NULL,
@@ -370,7 +482,8 @@ class AuthSecurityService
             || ($rawRemote !== '' && self::ipMatchesAny($rawRemote, $proxies));
 
         if ($isTrusted) {
-            if (!empty($srv['HTTP_CF_CONNECTING_IP']) && is_string($srv['HTTP_CF_CONNECTING_IP'])) {
+            $trustCf = Helpers::getSecurityBool('trust_cloudflare_headers', false);
+            if ($trustCf && !empty($srv['HTTP_CF_CONNECTING_IP']) && is_string($srv['HTTP_CF_CONNECTING_IP'])) {
                 $cfIp = self::normalizeIp($srv['HTTP_CF_CONNECTING_IP']);
                 if ($cfIp !== null) {
                     return $cfIp;
@@ -410,10 +523,50 @@ class AuthSecurityService
      * @param string $identifier Optional username or email
      * @return array
      */
+    /**
+     * Canonicalize an account identifier across username/email alternation and Unicode collation
+     * variants (defeating accent-splitting against utf8mb3_general_ci / utf8mb4_general_ci, SEC-19).
+     */
+    private function canonicalizeIdentifier(string $identifier): string
+    {
+        $trimmed = trim($identifier);
+        if ($trimmed === '') {
+            return '';
+        }
+        try {
+            if (strpos($trimmed, '@') !== false) {
+                $stmt = $this->pdo->prepare('SELECT uid FROM users_details WHERE LOWER(email) = LOWER(:id) LIMIT 1');
+            } else {
+                $stmt = $this->pdo->prepare('SELECT id AS uid FROM users WHERE username = :id LIMIT 1');
+            }
+            if ($stmt && $stmt->execute([':id' => $trimmed])) {
+                $uid = $stmt->fetchColumn();
+                if ($uid !== false && (int) $uid > 0) {
+                    return 'uid:' . (int) $uid;
+                }
+            }
+        } catch (\Throwable $ignored) {
+        }
+
+        $folded = $trimmed;
+        if (class_exists('\Normalizer')) {
+            $norm = \Normalizer::normalize($folded, \Normalizer::FORM_KD);
+            if (is_string($norm)) {
+                $folded = preg_replace('/\p{Mn}+/u', '', $norm) ?? $folded;
+            }
+        } elseif (function_exists('iconv')) {
+            $ascii = @iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $folded);
+            if (is_string($ascii) && $ascii !== '') {
+                $folded = $ascii;
+            }
+        }
+        return 'id:' . strtolower(preg_replace('/\s+/', ' ', trim($folded)));
+    }
+
     public function checkState(string $action, string $ip, string $identifier = ''): array
     {
         $normIp = self::normalizeIp($ip) ?: '0.0.0.0';
-        $normId = strtolower(trim($identifier));
+        $normId = $this->canonicalizeIdentifier($identifier);
         $specs = self::getActionBuckets($action, $normIp, $normId);
 
         $locked = false;
@@ -486,7 +639,7 @@ class AuthSecurityService
     public function recordFailure(string $action, string $ip, string $identifier = ''): array
     {
         $normIp = self::normalizeIp($ip) ?: '0.0.0.0';
-        $normId = strtolower(trim($identifier));
+        $normId = $this->canonicalizeIdentifier($identifier);
         $specs = self::getActionBuckets($action, $normIp, $normId);
 
         foreach ($specs as $spec) {
@@ -540,7 +693,7 @@ class AuthSecurityService
     public function clearAccountIpFailures(string $action, string $ip, string $identifier = ''): void
     {
         $normIp = self::normalizeIp($ip) ?: '0.0.0.0';
-        $normId = strtolower(trim($identifier));
+        $normId = $this->canonicalizeIdentifier($identifier);
 
         if ($action === 'reset') {
             $rawKey = 'reset_acct_ip|' . $normIp . '|' . $normId;
@@ -552,6 +705,61 @@ class AuthSecurityService
 
         $stmt = $this->pdo->prepare('DELETE FROM auth_rate_limits WHERE bucket_key = :k');
         $stmt->execute([':k' => hash('sha256', $rawKey)]);
+    }
+
+    /**
+     * Read-only rate limit check without incrementing the counter.
+     */
+    public function peekRateLimit(string $bucketType, string $ip, int $maxHits, int $windowSeconds): array
+    {
+        $normIp = self::normalizeIp($ip) ?: '0.0.0.0';
+        $key = hash('sha256', $bucketType . '|' . $normIp);
+        $state = $this->fetchBucketState($key, max(1, $windowSeconds));
+        if ($state['hits'] >= max(1, $maxHits) && $state['elapsed'] < $windowSeconds) {
+            return [
+                'allowed' => false,
+                'remaining' => 0,
+                'retry_after' => max(1, $windowSeconds - $state['elapsed']),
+            ];
+        }
+        return [
+            'allowed' => true,
+            'remaining' => max(0, $maxHits - $state['hits']),
+            'retry_after' => 0,
+        ];
+    }
+
+    /**
+     * Increment a per-account or arbitrary non-IP scoped rolling-window rate limit counter (SEC-19, SEC-22).
+     */
+    public function consumeAccountRateLimit(string $bucketType, string $subject, int $maxHits, int $windowSeconds): array
+    {
+        $cleanSubject = strtolower(trim($subject));
+        if ($cleanSubject === '') {
+            $cleanSubject = 'anonymous';
+        }
+        $maxHits = max(1, $maxHits);
+        $windowSeconds = max(1, $windowSeconds);
+        $type = substr($bucketType, 0, 32);
+        $key = hash('sha256', 'acct|' . $bucketType . '|' . $cleanSubject);
+
+        $row = $this->incrementBucket($key, $type, $windowSeconds);
+        $this->maybePruneRateLimits();
+
+        $hits = (int) $row['hits'];
+        $elapsed = max(0, (int) $row['elapsed_sec']);
+        if ($hits > $maxHits) {
+            return [
+                'allowed' => false,
+                'remaining' => 0,
+                'retry_after' => max(1, $windowSeconds - $elapsed),
+            ];
+        }
+        return [
+            'allowed' => true,
+            'remaining' => max(0, $maxHits - $hits),
+            'retry_after' => 0,
+        ];
     }
 
     /**
@@ -636,11 +844,11 @@ class AuthSecurityService
             error_log('AuthSecurityService::issueCaptcha prune warning: ' . $e->getMessage());
         }
 
-        $svg = self::renderCaptchaSvg($code);
+        $pngDataUrl = self::renderCaptchaPngDataUrl($code);
 
         return [
             'id' => $id,
-            'image' => 'data:image/svg+xml;base64,' . base64_encode($svg),
+            'image' => $pngDataUrl,
             'expires_in' => self::CAPTCHA_TTL_SECONDS,
             'length' => self::CAPTCHA_LENGTH,
         ];
@@ -736,7 +944,7 @@ class AuthSecurityService
     private static function getActionBuckets(string $action, string $normIp, string $normId): array
     {
         if ($action === 'reset') {
-            return [
+            $resetBuckets = [
                 [
                     'type' => 'reset_acct_ip',
                     'key' => hash('sha256', 'reset_acct_ip|' . $normIp . '|' . $normId),
@@ -758,6 +966,19 @@ class AuthSecurityService
                     'hard_cap' => 0,
                 ],
             ];
+            if ($normId !== '') {
+                $resetBuckets[] = [
+                    'type' => 'reset_acct',
+                    'key' => hash('sha256', 'reset_acct|' . $normId),
+                    'window' => self::WINDOW_STANDARD,
+                    'captcha_at' => 5,
+                    'locks' => [12 => 900],
+                    'primary' => false,
+                    'on_failure' => true,
+                    'hard_cap' => 0,
+                ];
+            }
+            return $resetBuckets;
         }
 
         if ($action === 'register') {
@@ -952,7 +1173,173 @@ class AuthSecurityService
     }
 
     /**
-     * Render a 200x64 pure vector stroke-path SVG (zero <text> tags).
+     * Render a distorted, wave-warped 220x70 raster PNG CAPTCHA using ext-gd
+     * (zero external TTF font dependencies — works identically on bare-metal, Docker, and debootstrap).
+     * Eliminates direct SVG path parsing exploits (SEC-19).
+     */
+    private static function renderCaptchaPngDataUrl(string $code): string
+    {
+        if (!function_exists('imagecreatetruecolor') || !function_exists('imagepng')) {
+            throw new \RuntimeException('PHP ext-gd with PNG support is required for CAPTCHA generation.');
+        }
+
+        $w = 220;
+        $h = 70;
+        $src = imagecreatetruecolor($w, $h);
+        $dst = imagecreatetruecolor($w, $h);
+
+        // Subtle randomized vertical background gradient
+        $r1 = random_int(238, 248); $g1 = random_int(242, 250); $b1 = random_int(246, 255);
+        $r2 = random_int(224, 238); $g2 = random_int(230, 244); $b2 = random_int(238, 252);
+        for ($y = 0; $y < $h; $y++) {
+            $t = $y / max(1, $h - 1);
+            $col = imagecolorallocate(
+                $src,
+                (int) round($r1 + ($r2 - $r1) * $t),
+                (int) round($g1 + ($g2 - $g1) * $t),
+                (int) round($b1 + ($b2 - $b1) * $t)
+            );
+            imageline($src, 0, $y, $w - 1, $y, $col);
+        }
+
+        $paletteRgb = [
+            [24, 39, 75],
+            [15, 76, 129],
+            [30, 64, 175],
+            [55, 48, 163],
+            [15, 118, 110],
+            [67, 56, 82],
+        ];
+        $paletteMax = count($paletteRgb) - 1;
+
+        // Background clutter arcs and rotated segments
+        imagesetthickness($src, 1);
+        for ($i = 0; $i < 14; $i++) {
+            $cRgb = $paletteRgb[random_int(0, $paletteMax)];
+            $col = imagecolorallocatealpha($src, $cRgb[0], $cRgb[1], $cRgb[2], random_int(75, 105));
+            imageline($src, random_int(0, $w), random_int(0, $h), random_int(0, $w), random_int(0, $h), $col);
+        }
+        for ($e = 0; $e < 6; $e++) {
+            $cRgb = $paletteRgb[random_int(0, $paletteMax)];
+            $col = imagecolorallocatealpha($src, $cRgb[0], $cRgb[1], $cRgb[2], random_int(82, 110));
+            imageellipse($src, random_int(10, $w - 10), random_int(8, $h - 8), random_int(24, 90), random_int(18, 52), $col);
+        }
+
+        // Helper drawing thick round-capped segment onto GD canvas
+        $drawThickSeg = static function ($img, float $x1, float $y1, float $x2, float $y2, float $radius, int $color): void {
+            $dist = hypot($x2 - $x1, $y2 - $y1);
+            $steps = max(1, (int) ceil($dist * 1.4));
+            $diam = max(2, (int) round($radius * 2.0));
+            for ($s = 0; $s <= $steps; $s++) {
+                $px = (int) round($x1 + ($x2 - $x1) * ($s / $steps));
+                $py = (int) round($y1 + ($y2 - $y1) * ($s / $steps));
+                imagefilledellipse($img, $px, $py, $diam, $diam, $color);
+            }
+        };
+
+        // Rasterize slightly tightened, overlapping rotated/sheared/jittered vector glyphs
+        $glyphs = self::getGlyphPaths();
+        $len = strlen($code);
+        $cursorX = 28.0 + (random_int(-40, 40) / 10.0);
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $code[$i];
+            if (!isset($glyphs[$ch])) {
+                continue;
+            }
+            $cx = $cursorX;
+            $cursorX += 29.0 + (random_int(-25, 32) / 10.0);
+            $cy = ($h / 2.0) + (random_int(-70, 70) / 10.0);
+            $rad = deg2rad(random_int(-240, 240) / 10.0);
+            $cos = cos($rad);
+            $sin = sin($rad);
+            $shearX = random_int(-18, 18) / 100.0;
+            $sx = random_int(185, 232) / 100.0;
+            $sy = random_int(185, 232) / 100.0;
+            $radius = random_int(17, 23) / 10.0;
+            $cRgb = $paletteRgb[random_int(0, $paletteMax)];
+            $col = imagecolorallocate($src, $cRgb[0], $cRgb[1], $cRgb[2]);
+
+            foreach ($glyphs[$ch] as $stroke) {
+                $pts = [];
+                foreach ($stroke as $pt) {
+                    $lx = ($pt[0] - 5.0) + (random_int(-65, 65) / 100.0);
+                    $ly = ($pt[1] - 8.0) + (random_int(-65, 65) / 100.0);
+                    $slx = ($lx + $shearX * $ly) * $sx;
+                    $sly = $ly * $sy;
+                    $rx = $slx * $cos - $sly * $sin + $cx;
+                    $ry = $slx * $sin + $sly * $cos + $cy;
+                    $pts[] = [$rx, $ry];
+                }
+                for ($p = 0; $p < count($pts) - 1; $p++) {
+                    $drawThickSeg($src, $pts[$p][0], $pts[$p][1], $pts[$p + 1][0], $pts[$p + 1][1], $radius, $col);
+                }
+            }
+        }
+
+        // Foreground intersecting sinusoidal stroke curves
+        $curveCount = random_int(3, 4);
+        for ($c = 0; $c < $curveCount; $c++) {
+            $cRgb = $paletteRgb[random_int(0, $paletteMax)];
+            $col = imagecolorallocatealpha($src, $cRgb[0], $cRgb[1], $cRgb[2], random_int(42, 68));
+            $amp = random_int(5, 13);
+            $freq = random_int(22, 46) / 1000.0;
+            $phase = random_int(0, 628) / 100.0;
+            $baseY = random_int(14, $h - 14);
+            $prevX = 0.0;
+            $prevY = $baseY + sin($phase) * $amp;
+            for ($x = 4; $x < $w; $x += 4) {
+                $ny = $baseY + sin($x * $freq + $phase) * $amp;
+                $drawThickSeg($src, $prevX, $prevY, (float) $x, $ny, 0.9, $col);
+                $prevX = (float) $x;
+                $prevY = $ny;
+            }
+        }
+
+        // Non-linear 2D sinusoidal wave displacement into destination raster
+        $ampX = random_int(22, 42) / 10.0;
+        $ampY = random_int(24, 46) / 10.0;
+        $periodX = random_int(36, 58);
+        $periodY = random_int(26, 44);
+        $phaseX = random_int(0, 628) / 100.0;
+        $phaseY = random_int(0, 628) / 100.0;
+        $bgEdge = imagecolorallocate($dst, $r1, $g1, $b1);
+        for ($y = 0; $y < $h; $y++) {
+            $dx = sin((2.0 * M_PI * $y) / $periodY + $phaseX) * $ampX;
+            for ($x = 0; $x < $w; $x++) {
+                $dy = sin((2.0 * M_PI * $x) / $periodX + $phaseY) * $ampY;
+                $sxPos = (int) round($x + $dx);
+                $syPos = (int) round($y + $dy);
+                if ($sxPos >= 0 && $sxPos < $w && $syPos >= 0 && $syPos < $h) {
+                    imagesetpixel($dst, $x, $y, imagecolorat($src, $sxPos, $syPos));
+                } else {
+                    imagesetpixel($dst, $x, $y, $bgEdge);
+                }
+            }
+        }
+
+        // Speckled pixel noise post-warp
+        $speckles = random_int(260, 380);
+        for ($n = 0; $n < $speckles; $n++) {
+            $cRgb = $paletteRgb[random_int(0, $paletteMax)];
+            $col = imagecolorallocatealpha($dst, $cRgb[0], $cRgb[1], $cRgb[2], random_int(55, 100));
+            imagesetpixel($dst, random_int(0, $w - 1), random_int(0, $h - 1), $col);
+        }
+
+        ob_start();
+        imagepng($dst, null, 6);
+        $png = ob_get_clean();
+        imagedestroy($src);
+        imagedestroy($dst);
+
+        if (!is_string($png) || $png === '') {
+            throw new \RuntimeException('Failed to encode PNG CAPTCHA.');
+        }
+
+        return 'data:image/png;base64,' . base64_encode($png);
+    }
+
+    /**
+     * Render a 200x64 pure vector stroke-path SVG (deprecated; retained privately only for reference).
      *
      * @param string $code
      * @return string

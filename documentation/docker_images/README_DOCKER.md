@@ -132,15 +132,20 @@ docker run --rm --detach --name genular_latest_custom --tty --interactive \
 
 After starting the container, access PANDORA at `http://localhost:3010` to create your account.
 
-### Optional Security Environment Variables
+### Security & Runtime Environment Variables
 
-No extra environment variables are required for standalone `http://localhost:3010` or direct LAN installations. Both settings below are optional and persisted into `config.yml` on startup when set:
+No extra environment variables are required for standalone `http://localhost:3010` or direct LAN installations. On first setup, `ComposerScripts::updateConfiguration` automatically generates cryptographically random hex values for `default.salt`, `default.secret`, and `default.security.app_key` when empty or placeholder, creates the private runtime scratch subdirectories with mode `2770` (`genular:www-data`), and restricts `config.yml` to mode `0640`.
 
-- `PANDORA_TRUSTED_PROXIES`: Comma-separated list of reverse-proxy IP addresses or CIDR ranges allowed to supply forwarded client IP headers (`CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`). Defaults strictly to loopback (`127.0.0.1,::1`). Set this only when terminating traffic through a proxy on another host or Docker bridge network, for example:
-  `--env PANDORA_TRUSTED_PROXIES="127.0.0.1,::1,172.18.0.0/16"`
-- `PANDORA_APP_KEY`: Optional 32-byte symmetric key (`base64:...` or 64-character hex) enabling AES-256-GCM at-rest encryption (`enc:v1:...`) for stored per-user API keys (`users_details.llm_api_key`). Generate one with:
+- `PANDORA_APP_KEY`: Mandatory 32-byte symmetric key (`base64:...` or 64-character hex) for AES-256-GCM at-rest encryption (`enc:v1:...`) of stored per-user API keys (`users_details.llm_api_key`). Auto-generated into `config.yml` when omitted; generate an explicit one with:
   `echo "base64:$(openssl rand -base64 32)"`
   Keep the same value across container recreations when reusing a persistent MySQL volume so previously encrypted keys remain readable.
+- `PANDORA_TRUSTED_PROXIES`: Comma-separated list of reverse-proxy IP addresses or CIDR ranges allowed to supply forwarded client IP headers (`X-Forwarded-For`, `X-Real-IP`, and `CF-Connecting-IP` when enabled). Defaults strictly to loopback (`127.0.0.1,::1`). Set this only when terminating traffic through a proxy on another host or Docker bridge network, for example:
+  `--env PANDORA_TRUSTED_PROXIES="127.0.0.1,::1,172.18.0.0/16"`
+- `PANDORA_TRUST_CLOUDFLARE_HEADERS`: Boolean (`true`/`false`, default `false`). Enable only when the container is deployed behind Cloudflare Tunnel or a Cloudflare reverse proxy.
+- `PANDORA_RUNTIME_PATH`: Optional private scratch/runtime directory outside `/tmp` (mode `2770`). Defaults to `/mnt/usrdata/runtime` when `/mnt/usrdata` is mounted, or `/mnt/runtime` otherwise.
+- `PANDORA_AGY_API_URL` / `PANDORA_AGY_API_SOCKET` / `PANDORA_AGY_API_BIN` / `PANDORA_AGY_API_KEY` / `PANDORA_AGY_API_ACCESS` (also accepting `AGY_API_*` fallbacks, or `default.security.agy_api_*` in `config.yml`): Optional server-only integration with a host `agy-api` daemon for the embedded AI Assistant and ROC `describe_ai`. In standalone Docker containers where the binary is absent and neither URL nor socket is configured, the local `agy-api` option stays hidden automatically and users configure their own external OpenAI-compatible HTTPS API key. To bridge a host daemon from a container, pass `--env PANDORA_AGY_API_URL="http://host.docker.internal:8787"` (with an appropriate `--add-host` / network route and optional `PANDORA_AGY_API_KEY`) or mount its Unix socket via `PANDORA_AGY_API_SOCKET`. Set `PANDORA_AGY_API_ACCESS` to `all` (default), `admin` (Global Admins only), or `disabled`.
+- `MYSQL_ROOT_PASSWORD` / `MYSQL_APP_PASSWORD` (base-image build time only): Optional overrides when running `base_image/make_image.sh` / `base_image/debootstrap`. When unset, `debootstrap` generates random 48-character hex passwords, writes `/root/.my.cnf` with mode `0600`, restricts both `root` and `genular` accounts to `localhost`, and binds MariaDB to `127.0.0.1`.
+- **Automatic Idempotent Schema Migrations:** Fresh installs load `documentation/installation/schema.sql` directly. On container startup (including upgrades reusing an existing `/mnt/usrdata/mysql` volume), `prepare_docker_storage.sh` automatically waits for MariaDB readiness and applies every `*.sql` script in `documentation/installation/migrations/` idempotently before starting PM2 workers. No extra R/Bioconductor, PHP, or Node packages are required beyond the base image (train-only Empirical-Bayes ComBat and OLS covariate residualization run in pure base R).
 
 ## Helper Commands
 

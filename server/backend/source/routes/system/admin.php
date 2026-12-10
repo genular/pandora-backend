@@ -44,14 +44,7 @@ $pandoraResolveAdminContext = function ($container, Request $request, Response $
         ];
     }
 
-    $ip = '127.0.0.1';
-    if (!empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
-        $ip = trim(explode(',', (string) $_SERVER['HTTP_CF_CONNECTING_IP'])[0]);
-    } elseif (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
-        $ip = trim(explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR'])[0]);
-    } elseif (!empty($_SERVER['REMOTE_ADDR'])) {
-        $ip = trim((string) $_SERVER['REMOTE_ADDR']);
-    }
+    $ip = \PANDORA\System\AuthSecurityService::resolveClientIp();
 
     return [
         'ok' => true,
@@ -121,7 +114,7 @@ $pandoraHandleAdminCall = function (
         $container->get('Monolog\Logger')->error('Admin API error: ' . $e->getMessage());
         return $response->withJson([
             'success' => false,
-            'message' => 'Administration request failed: ' . $e->getMessage(),
+            'message' => 'Administration request failed.',
         ], 500);
     }
 };
@@ -181,7 +174,7 @@ $app->post('/backend/admin/users/reset-password', function (Request $request, Re
         $payload = $pandoraParseAdminPayload($request);
         $targetUid = isset($payload['uid']) ? (int) $payload['uid'] : 0;
         $newPassword = isset($payload['password']) ? (string) $payload['password'] : null;
-        $revoke = !empty($payload['revoke_sessions']);
+        $revoke = !array_key_exists('revoke_sessions', $payload) || !empty($payload['revoke_sessions']);
         return $admin->adminResetPassword($uid, $targetUid, $newPassword, $revoke, $sessId, $ip);
     });
 });
@@ -251,9 +244,9 @@ $app->get('/backend/admin/files', function (Request $request, Response $response
 });
 
 $app->get('/backend/admin/files/{fileID:[0-9]+}/preview', function (Request $request, Response $response, array $args) use ($pandoraHandleAdminCall) {
-    return $pandoraHandleAdminCall($this, $request, $response, function (AdminService $admin) use ($request, $args) {
+    return $pandoraHandleAdminCall($this, $request, $response, function (AdminService $admin, int $uid) use ($request, $args) {
         $rows = (int) $request->getQueryParam('rows', 25);
-        return $admin->previewFile((int) $args['fileID'], $rows);
+        return $admin->previewFile((int) $args['fileID'], $rows, $uid);
     });
 });
 

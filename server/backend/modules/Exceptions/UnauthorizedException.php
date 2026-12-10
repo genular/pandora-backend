@@ -8,7 +8,5 @@
  */
 namespace PANDORA\Exceptions;
 
-use Slim\Middleware\TokenAuthentication\UnauthorizedExceptionInterface;
-
-class UnauthorizedException extends \Exception implements UnauthorizedExceptionInterface {
+class UnauthorizedException extends \Exception {
 }

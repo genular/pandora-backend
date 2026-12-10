@@ -335,9 +335,9 @@ pandoraGroupFolds <- function(group, y = NULL, k = 10L, repeats = 1L) {
     index_list
 }
 
-#' @title Wrap a caret modelInfo list to execute 4-stage leak-free assay + caret preprocessing inside each CV fold
+#' @title Wrap a caret modelInfo list to execute leak-free assay + caret + batch preprocessing inside each CV fold
 #' @keywords internal
-pandoraCaretWrap <- function(orig_model_info, pp_split) {
+pandoraCaretWrap <- function(orig_model_info, pp_split, batch_spec = NULL) {
     wrapped <- orig_model_info
     orig_fit <- orig_model_info$fit
     orig_predict <- orig_model_info$predict
@@ -345,8 +345,13 @@ pandoraCaretWrap <- function(orig_model_info, pp_split) {
     orig_grid <- orig_model_info$grid
     orig_trim <- orig_model_info$trim
 
+    # Hold transient fold metadata solely inside an isolated environment so callers can clear it before serializing .RData
+    meta_env <- new.env(parent = emptyenv())
+    meta_env$batch_spec <- batch_spec
+    batch_spec <- NULL
+
     wrapped$fit <- function(x, y, wts, param, lev, last, classProbs, ...) {
-        pp_res <- pandoraFitFoldPP(x, y = y, pp_split = pp_split)
+        pp_res <- pandoraFitFoldPP(x, y = y, pp_split = pp_split, batch_spec = meta_env$batch_spec)
         mod_fit <- orig_fit(
             x = pp_res$x_proc, y = y, wts = wts, param = param,
             lev = lev, last = last, classProbs = classProbs, ...
@@ -358,7 +363,8 @@ pandoraCaretWrap <- function(orig_model_info, pp_split) {
     wrapped$predict <- function(modelFit, newdata, preProc = NULL, submodels = NULL) {
         fold_pp <- attr(modelFit, "pandora_fold_pp")
         if (!is.null(newdata) && !is.null(fold_pp)) {
-            newdata <- pandoraApplyFoldPP(newdata, fold_pp)
+            ml <- if (!is.null(meta_env$batch_spec)) meta_env$batch_spec$meta_lookup else NULL
+            newdata <- pandoraApplyFoldPP(newdata, fold_pp, meta_lookup = ml)
         }
         if ("preProc" %in% names(formals(orig_predict))) {
             orig_predict(modelFit = modelFit, newdata = newdata, preProc = preProc, submodels = submodels)
@@ -371,7 +377,8 @@ pandoraCaretWrap <- function(orig_model_info, pp_split) {
         wrapped$prob <- function(modelFit, newdata, preProc = NULL, submodels = NULL) {
             fold_pp <- attr(modelFit, "pandora_fold_pp")
             if (!is.null(newdata) && !is.null(fold_pp)) {
-                newdata <- pandoraApplyFoldPP(newdata, fold_pp)
+                ml <- if (!is.null(meta_env$batch_spec)) meta_env$batch_spec$meta_lookup else NULL
+                newdata <- pandoraApplyFoldPP(newdata, fold_pp, meta_lookup = ml)
             }
             if ("preProc" %in% names(formals(orig_prob))) {
                 orig_prob(modelFit = modelFit, newdata = newdata, preProc = preProc, submodels = submodels)
@@ -383,7 +390,7 @@ pandoraCaretWrap <- function(orig_model_info, pp_split) {
 
     if (is.function(orig_grid)) {
         wrapped$grid <- function(x, y, len = NULL, search = "grid") {
-            x_tmp <- tryCatch(pandoraFitFoldPP(x, y = y, pp_split = pp_split)$x_proc, error = function(e) x)
+            x_tmp <- tryCatch(pandoraFitFoldPP(x, y = y, pp_split = pp_split, batch_spec = meta_env$batch_spec)$x_proc, error = function(e) x)
             orig_grid(x = x_tmp, y = y, len = len, search = search)
         }
     }
@@ -397,6 +404,7 @@ pandoraCaretWrap <- function(orig_model_info, pp_split) {
         }
     }
 
+    attr(wrapped, "pandora_meta_env") <- meta_env
     wrapped
 }
 
@@ -411,19 +419,43 @@ pandoraCaretWrap <- function(orig_model_info, pp_split) {
 #' @param dataDir Data root save dir for current analysis (TEMP_DIR,"/cron_data/",dataset$userID,"/",dataset$queueID,"/",dataset$resampleID)
 #' @param groupVec Optional donor/batch grouping vector aligned with nrow(data)
 #' @param imbalanceSampling Optional fold-internal sampling mode: "none", "down", "up", "smote"
+#' @param batch_spec Optional train-only batch/covariate adjustment specification list
 #' @return model fit
-caretTrainModel <- function(data, model_details, problemType, outcomeColumn, preProcess = NULL, resampleID, dataDir, groupVec = NULL, imbalanceSampling = "none"){
+caretTrainModel <- function(data, model_details, problemType, outcomeColumn, preProcess = NULL, resampleID, dataDir, groupVec = NULL, imbalanceSampling = "none", batch_spec = NULL){
     set.seed(1337)
 
     results <- list(status = FALSE, data = NULL)
     trControl <- NULL
+    meta_env_ref <- NULL
     old_warn <- getOption("warn")
-    on.exit(options(warn = old_warn), add = TRUE)
+    on.exit({
+        if (is.environment(meta_env_ref)) meta_env_ref$batch_spec <- NULL
+        batch_spec <- NULL
+        if (!is.null(model_details) && "batch_spec" %in% names(model_details)) {
+            model_details[["batch_spec"]] <- NULL
+        }
+        options(warn = old_warn)
+    }, add = TRUE)
+
+    if (is.null(batch_spec) && !is.null(model_details[["batch_spec"]])) {
+        bs_tmp <- model_details[["batch_spec"]]
+        if (is.list(bs_tmp) && is.null(names(bs_tmp)) && length(bs_tmp) == 1L && is.list(bs_tmp[[1L]])) {
+            bs_tmp <- bs_tmp[[1L]]
+        }
+        batch_spec <- bs_tmp
+    }
 
     tc_cfg <- model_details[["trControl"]]
-    tc_method <- if (is.null(tc_cfg[["method"]])) "repeatedcv" else tc_cfg[["method"]]
-    tc_number <- if (is.null(tc_cfg[["number"]])) 10 else as.integer(tc_cfg[["number"]])
-    tc_repeats <- if (is.null(tc_cfg[["repeats"]])) 2 else as.integer(tc_cfg[["repeats"]])
+    if (is.list(tc_cfg) && is.null(names(tc_cfg)) && length(tc_cfg) == 1L && is.list(tc_cfg[[1L]])) {
+        tc_cfg <- tc_cfg[[1L]]
+    }
+    tc_method_raw <- if (is.null(tc_cfg[["method"]])) "repeatedcv" else tolower(trimws(as.character(tc_cfg[["method"]])[1L]))
+    tc_method <- if (tc_method_raw %in% c("repeatedcv", "cv")) tc_method_raw else "repeatedcv"
+    tc_num_raw <- suppressWarnings(as.integer(if (is.null(tc_cfg[["number"]])) 10L else tc_cfg[["number"]])[1L])
+    tc_number <- if (is.na(tc_num_raw)) 10L else max(3L, min(10L, tc_num_raw))
+    tc_rep_raw <- suppressWarnings(as.integer(if (is.null(tc_cfg[["repeats"]])) 2L else tc_cfg[["repeats"]])[1L])
+    tc_repeats <- if (is.na(tc_rep_raw)) 2L else max(1L, min(5L, tc_rep_raw))
+    if (identical(tc_method, "cv")) tc_repeats <- 1L
     tc_save_preds <- if (is.null(tc_cfg[["savePredictions"]])) "final" else tc_cfg[["savePredictions"]]
     tc_class_probs <- if (is.null(tc_cfg[["classProbs"]])) isTRUE(model_details$prob) else isTRUE(tc_cfg[["classProbs"]])
     tc_summary_fn <- if (is.null(tc_cfg[["summaryFunction"]])) caret::multiClassSummary else tc_cfg[["summaryFunction"]]
@@ -513,8 +545,21 @@ caretTrainModel <- function(data, model_details, problemType, outcomeColumn, pre
         pp_split <- splitPreProcessMethods(filtered_m)
     }
 
+    has_batch <- !is.null(batch_spec) && isTRUE(batch_spec$enabled)
+    tr_keys <- NULL
+    if (has_batch) {
+        tr_keys <- sprintf("tr_%d", seq_len(nrow(data)))
+        rownames(data) <- tr_keys
+        if (!is.null(batch_spec$meta_lookup) && is.data.frame(batch_spec$meta_lookup) && nrow(batch_spec$meta_lookup) == nrow(data)) {
+            rownames(batch_spec$meta_lookup) <- tr_keys
+        } else if (!is.null(batch_spec$meta_df) && is.data.frame(batch_spec$meta_df) && nrow(batch_spec$meta_df) == nrow(data)) {
+            batch_spec$meta_lookup <- batch_spec$meta_df
+            rownames(batch_spec$meta_lookup) <- tr_keys
+        }
+    }
+
     tune_len <- if (!is.null(model_details[["tuneLength"]])) as.integer(model_details$tuneLength) else 2L
-    use_wrapped_pp <- length(pp_split$assay_all) > 0L
+    use_wrapped_pp <- (length(pp_split$assay_all) > 0L) || has_batch
 
     if (use_wrapped_pp) {
         orig_info <- if (identical(model_details$internal_id, "catboost.caret")) {
@@ -530,7 +575,8 @@ caretTrainModel <- function(data, model_details, problemType, outcomeColumn, pre
             if (is.null(mi) || length(mi) == 0L) stop(paste0("Unknown caret model: ", model_details$internal_id))
             mi[[1]]
         }
-        wrapped_spec <- pandoraCaretWrap(orig_info, pp_split)
+        wrapped_spec <- pandoraCaretWrap(orig_info, pp_split, batch_spec = if (has_batch) batch_spec else NULL)
+        meta_env_ref <- attr(wrapped_spec, "pandora_meta_env")
         tuneList <- list(method = wrapped_spec, tuneLength = tune_len, preProcess = NULL)
     } else {
         caret_pp <- if (length(pp_split$caret_all) > 0L) pp_split$caret_all else NULL
@@ -595,6 +641,7 @@ caretTrainModel <- function(data, model_details, problemType, outcomeColumn, pre
     ## Matrix vs formula target (numeric for regression, factor for classification)
     if(model_details$interface == "matrix"){
         data_x <- data[, !(names(data) %in% outcomeColumn), drop = FALSE]
+        if (has_batch) rownames(data_x) <- tr_keys
         data_y <- data[[outcomeColumn]]
         y_arg <- if (identical(problemType, "regression")) {
             suppressWarnings(as.numeric(as.character(data_y)))
@@ -605,10 +652,16 @@ caretTrainModel <- function(data, model_details, problemType, outcomeColumn, pre
 
     }else if(model_details$interface == "formula"){
         data_train <- data
+        if (has_batch) rownames(data_train) <- tr_keys
         if (identical(problemType, "regression")) {
             data_train[[outcomeColumn]] <- suppressWarnings(as.numeric(as.character(data_train[[outcomeColumn]])))
         }
-        train_args <- list(form = stats::as.formula(paste0("`", outcomeColumn, "` ~ .")), data = data_train, trControl = trControl, na.action = quote(na.pass))
+        if (!is.character(outcomeColumn) || length(outcomeColumn) != 1L || is.na(outcomeColumn) ||
+            !grepl("^[A-Za-z0-9_.]+$", outcomeColumn) || !(outcomeColumn %in% colnames(data_train))) {
+            stop("Invalid outcomeColumn identifier for formula interface")
+        }
+        train_form <- stats::as.formula(bquote(.(as.name(outcomeColumn)) ~ .), env = environment())
+        train_args <- list(form = train_form, data = data_train, trControl = trControl, na.action = quote(na.pass))
     }else{
         cat(paste0("===> ERROR: model_details$interface is not defined \r\n"))
         print(model_details)
@@ -702,11 +755,12 @@ caretTrainModel <- function(data, model_details, problemType, outcomeColumn, pre
 #' @param dataTesting Testing set data with features and outcomes
 #' @param outcomeColumn Name of the outcome column
 #' @param model_details model_details list
+#' @param batch_meta Optional data.frame aligned row-for-row with dataTesting containing batch/nuisance covariate columns
 #' @return list(status, type, predictions, error)
-caretPredict <- function(trainingFit, dataTesting, outcomeColumn, model_details){
+caretPredict <- function(trainingFit, dataTesting, outcomeColumn, model_details, batch_meta = NULL){
     if (isTRUE(trainingFit$isSurvival) || identical(trainingFit$modelType, "Survival")) {
         if (exists("predictSurvivalModel", mode = "function")) {
-            return(predictSurvivalModel(trainingFit, dataTesting))
+            return(predictSurvivalModel(trainingFit, dataTesting, batch_meta = batch_meta))
         }
         return(list(status = FALSE, type = "risk", predictions = NULL, error = "Survival predictor not loaded"))
     }
@@ -734,10 +788,43 @@ caretPredict <- function(trainingFit, dataTesting, outcomeColumn, model_details)
         }
 
         # Anti-double-transform guard: wrapped models already apply Stage 1-4 inside wrapped$predict/$prob
-        has_wrapped_fold_pp <- !is.null(trainingFit$finalModel) && !is.null(attr(trainingFit$finalModel, "pandora_fold_pp"))
+        fold_pp <- if (!is.null(trainingFit$finalModel)) attr(trainingFit$finalModel, "pandora_fold_pp") else NULL
+        has_wrapped_fold_pp <- !is.null(fold_pp)
         assay_fit <- trainingFit$pandora_assay_fit
         if (!has_wrapped_fold_pp && !is.null(assay_fit) && length(assay_fit$methods) > 0L) {
             predictOnData <- pandoraAssayTransformApply(predictOnData, assay_fit)
+        }
+
+        # caret::predict.train subsets/coerces newdata, which strips custom attributes like attr(newdata, "pandora_batch_meta").
+        # Temporarily inject deterministic "te_<idx>"-keyed meta_lookup into the wrapper's isolated meta_env (cleared via on.exit())
+        # so Stage 2.5 batch adjustment still executes strictly after pp2 imputation and before fit3 Pareto / pp4 PCA/ICA/corr.
+        has_batch_meta <- !is.null(batch_meta) && is.data.frame(batch_meta) && nrow(batch_meta) == nrow(predictOnData)
+        if (has_batch_meta) {
+            te_keys <- sprintf("te_%d", seq_len(nrow(predictOnData)))
+            bm_copy <- batch_meta
+            rownames(bm_copy) <- te_keys
+            rownames(predictOnData) <- te_keys
+            attr(predictOnData, "pandora_batch_meta") <- bm_copy
+
+            has_wrapped_batch <- has_wrapped_fold_pp && !is.null(fold_pp$batch_fit) && isTRUE(fold_pp$batch_fit$enabled)
+            if (has_wrapped_batch) {
+                meta_env <- attr(trainingFit$modelInfo, "pandora_meta_env")
+                if (is.null(meta_env) && is.function(trainingFit$modelInfo$predict)) {
+                    pe <- environment(trainingFit$modelInfo$predict)
+                    if (!is.null(pe) && exists("meta_env", envir = pe, inherits = FALSE)) {
+                        meta_env <- base::get("meta_env", envir = pe, inherits = FALSE)
+                    }
+                }
+                if (is.environment(meta_env)) {
+                    meta_env$batch_spec <- list(enabled = TRUE, meta_lookup = bm_copy)
+                    on.exit({ meta_env$batch_spec <- NULL }, add = TRUE)
+                } else if (exists("pandoraBatchAdjustApply", mode = "function")) {
+                    # Fallback when modelInfo was serialized without pandora_meta_env
+                    attr(predictOnData, "pandora_batch_meta") <- NULL
+                    predictOnData <- pandoraBatchAdjustApply(predictOnData, bm_copy, fold_pp$batch_fit)
+                    rownames(predictOnData) <- te_keys
+                }
+            }
         }
     }
 
@@ -818,8 +905,9 @@ caretPredict <- function(trainingFit, dataTesting, outcomeColumn, model_details)
 #' @param outcomeColumn Name of the outcome column in data
 #' @param preProcessMethods Optional preprocessing methods
 #' @param outcomeMode "classification" or "regression"
+#' @param group_vec Optional donor/subject grouping vector aligned with nrow(data) for group-blocked RFE resampling
 #' @return list(status, modelData, modelPredictors)
-recursiveFeatureElimination <- function(data, model_details, outcomeColumn, preProcessMethods = NULL, outcomeMode = "classification"){
+recursiveFeatureElimination <- function(data, model_details, outcomeColumn, preProcessMethods = NULL, outcomeMode = "classification", group_vec = NULL){
     set.seed(1337)
     old_warn <- getOption("warn")
     on.exit(options(warn = old_warn), add = TRUE)
@@ -923,8 +1011,20 @@ recursiveFeatureElimination <- function(data, model_details, outcomeColumn, preP
         }
     }
 
+    rfe_index <- NULL
+    if (!is.null(group_vec) && length(group_vec) == nrow(data)) {
+        g_chr <- as.character(group_vec)
+        na_g <- is.na(g_chr) | !nzchar(trimws(g_chr))
+        if (any(na_g)) g_chr[na_g] <- paste0("__ungrouped_", seq_len(sum(na_g)))
+        n_u_g <- length(unique(g_chr))
+        if (n_u_g >= 2L && exists("pandoraGroupFolds", mode = "function")) {
+            k_folds <- max(2L, min(k_folds, as.integer(n_u_g)))
+            rfe_index <- pandoraGroupFolds(group = g_chr, y = data_y, k = k_folds, repeats = 5L)
+        }
+    }
+
     # Set up RFE control
-    rfeControl <- caret::rfeControl(
+    rfe_ctrl_args <- list(
         method = "repeatedcv",
         number = k_folds,
         repeats = 5,
@@ -933,6 +1033,10 @@ recursiveFeatureElimination <- function(data, model_details, outcomeColumn, preP
         saveDetails = TRUE,
         allowParallel = TRUE
     )
+    if (!is.null(rfe_index)) {
+        rfe_ctrl_args$index <- rfe_index
+    }
+    rfeControl <- do.call(caret::rfeControl, rfe_ctrl_args)
 
     # Avoid evaluating 1..20000 subsets on high-dimensional omics datasets
     subset_sizes <- if (ncol(data_x) <= 50) {

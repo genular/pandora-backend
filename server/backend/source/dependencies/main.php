@@ -24,3 +24,18 @@ require 'notFound.php';
 require 'database.php';
 require 'logger.php';
 require 'renderer.php';
+
+$genericErrorFactory = function () {
+	return function ($request, $response, $error) {
+		error_log('PANDORA unhandled backend exception: ' . get_class($error) . ': ' . $error->getMessage() . ' in ' . $error->getFile() . ':' . $error->getLine());
+		return $response->withJson([
+			'error' => [
+				'message' => 'Internal server error',
+				'status' => 500,
+				'error' => true,
+			],
+		], 500);
+	};
+};
+$container->share('errorHandler', $genericErrorFactory);
+$container->share('phpErrorHandler', $genericErrorFactory);

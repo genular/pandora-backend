@@ -39,54 +39,57 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
             tempdir(check = TRUE)
         }
         if (!dir.exists(cache_dir)) {
-            dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE, mode = "0777")
+            dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE, mode = "0770")
         }
 
         safe_atomic_save_rds <- function(obj, path) {
             if (exists("atomicSaveRDS", mode = "function")) {
                 return(atomicSaveRDS(obj, path))
             }
-            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0777")
+            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0770")
             tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
             on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
             saveRDS(obj, tmp_f)
-            tryCatch(Sys.chmod(tmp_f, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            tryCatch(suppressWarnings(Sys.chmod(tmp_f, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             if (!file.rename(tmp_f, path)) {
                 file.copy(tmp_f, path, overwrite = TRUE)
                 unlink(tmp_f)
             }
-            tryCatch(Sys.chmod(path, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            tryCatch(suppressWarnings(Sys.chmod(path, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             invisible(path)
         }
 
         safe_atomic_save_rdata <- function(data, path) {
-            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0777")
+            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0770")
             tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
             on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
             save(data, file = tmp_f)
-            tryCatch(Sys.chmod(tmp_f, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            tryCatch(suppressWarnings(Sys.chmod(tmp_f, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             if (!file.rename(tmp_f, path)) {
                 file.copy(tmp_f, path, overwrite = TRUE)
                 unlink(tmp_f)
             }
-            tryCatch(Sys.chmod(path, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            tryCatch(suppressWarnings(Sys.chmod(path, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             invisible(path)
         }
 
         safe_atomic_write_csv <- function(df, path) {
+            if (exists("pandora_neutralize_csv_df", mode = "function")) {
+                df <- pandora_neutralize_csv_df(df)
+            }
             if (exists("atomicWriteCSV", mode = "function")) {
                 return(atomicWriteCSV(df, path))
             }
-            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0777")
+            dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0770")
             tmp_f <- paste0(path, ".tmp.", Sys.getpid(), ".", as.integer(stats::runif(1, 1e5, 9e5)))
             on.exit(if (file.exists(tmp_f)) unlink(tmp_f), add = TRUE)
             utils::write.csv(df, file = tmp_f, row.names = FALSE, na = "")
-            tryCatch(Sys.chmod(tmp_f, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            tryCatch(suppressWarnings(Sys.chmod(tmp_f, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             if (!file.rename(tmp_f, path)) {
                 file.copy(tmp_f, path, overwrite = TRUE)
                 unlink(tmp_f)
             }
-            tryCatch(Sys.chmod(path, mode = "0666", use_umask = FALSE), error = function(e) NULL)
+            tryCatch(suppressWarnings(Sys.chmod(path, mode = "0660", use_umask = FALSE)), error = function(e) NULL)
             invisible(path)
         }
 
@@ -191,6 +194,9 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         if("selectedFileID" %in% names(args)){
             selectedFileID <- as.numeric(args$selectedFileID)
         }
+        if (!pandora_assert_owns_files(req, res, selectedFileID)) {
+            return(list(success = FALSE, message = "Forbidden", details = FALSE))
+        }
 
         settings <- NULL
         if("settings" %in% names(args)){
@@ -201,9 +207,8 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
             settings$selectedColumns = NULL
         }
 
-        if(is_var_empty(settings$cutOffColumnSize) == TRUE){
-            settings$cutOffColumnSize = 50000
-        }
+        raw_cut_pca <- suppressWarnings(as.integer(if (is_var_empty(settings$cutOffColumnSize)) 50000 else settings$cutOffColumnSize)[1L])
+        settings$cutOffColumnSize <- if (is.na(raw_cut_pca) || raw_cut_pca < 2L) 50000L else min(50000L, raw_cut_pca)
 
         if(is_var_empty(settings$excludedColumns) == TRUE){
             settings$excludedColumns = NULL
@@ -277,13 +282,9 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
             settings$colorPalette <- "RdPu"
         }
 
-        if(is_var_empty(settings$aspect_ratio) == TRUE){
-            settings$aspect_ratio <- 1
-        }
-
-        if(is_var_empty(settings$plot_size) == TRUE){
-            settings$plot_size <- 12
-        }
+        dims <- pandora_clamp_plot_dims(settings$plot_size, settings$aspect_ratio, default_size = 12, default_ratio = 1)
+        settings$plot_size <- dims$plot_size
+        settings$aspect_ratio <- dims$aspect_ratio
 
         if(is_var_empty(settings$kmo_bartlett_limit) == TRUE){
             settings$kmo_bartlett_limit <- 1500
@@ -322,7 +323,7 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
             if ("file_size" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$file_size) else "",
             if ("updated" %in% names(selectedFileDetails)) as.character(selectedFileDetails[1, ]$updated) else ""
         ), collapse = "|")
-        cache_key_base <- paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_v2")
+        cache_key_base <- pandora_make_scoped_hash(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_v2"), uid = req$uid, hex_len = 40L)
 
         plot_unique_hash <- list(
             plot_scree = digest::digest(paste0(cache_key_base, "plot_scree"), algo="md5", serialize=F),
@@ -361,7 +362,7 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
             }
         }
 
-        resp_cache_path <- file.path(cache_dir, paste0("pca_resp_v2_", digest::digest(cache_key_base, algo = "md5", serialize = FALSE), ".rds"))
+        resp_cache_path <- file.path(cache_dir, paste0("pca_resp_v3_", digest::digest(cache_key_base, algo = "md5", serialize = FALSE), ".rds"))
         if (isTRUE(force_refresh)) {
             if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
         } else if (file.exists(resp_cache_path)) {
@@ -458,7 +459,7 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
 
         if(length(settings$selectedColumns) <= 2) {
             print("==> No enough columns to proceed with PCA analysis")
-            return (list(success = FALSE, message = FALSE, details = FALSE))
+            return (list(success = FALSE, message = "Not enough eligible columns (need at least 3) to run PCA/MCA.", details = FALSE))
         }else{
             print(paste("==> Selected Columns 3: ", length(settings$selectedColumns), " Dataset columns:",ncol(dataset_filtered)))
         }
@@ -502,7 +503,7 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
 
         if(nrow(dataset_filtered) <= 2) {
             print("==> No enough rows to proceed with PCA analysis")
-            return (list(success = FALSE, message = FALSE, details = FALSE))
+            return (list(success = FALSE, message = "Not enough complete rows remaining after NA filtering (need at least 3). Enable imputation or disable Remove NA.", details = FALSE))
         }
 
         input_data <- dataset_filtered
@@ -539,11 +540,11 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
             }
             if (ncol(input_data) < 2L) {
                 print("==> Not enough non-constant numeric columns to proceed with PCA analysis")
-                return(list(success = FALSE, message = FALSE, details = FALSE))
+                return(list(success = FALSE, message = "Not enough non-constant numeric columns (need at least 2) to run PCA.", details = FALSE))
             }
         } else if (ncol(input_data) < 2L) {
             print("==> Not enough columns to proceed with MCA analysis")
-            return(list(success = FALSE, message = FALSE, details = FALSE))
+            return(list(success = FALSE, message = "Not enough columns (need at least 2) to run MCA.", details = FALSE))
         }
 
         res.info$input_dataset_example <- convertToString(str(input_data))
@@ -906,14 +907,81 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         )
         safe_atomic_save_rdata(processingData, tmp_path)
         res.data$saveObjectHash = substr(basename(tmp_path), 1, nchar(basename(tmp_path))-6)
+        try(pandora_register_temp_artifact(req$uid, tmp_path, "application/octet-stream", res.data$saveObjectHash), silent = TRUE)
 
 
         tmp_path <- tempfile(pattern = plot_unique_hash[["saveDatasetHash"]], tmpdir = cache_dir, fileext = ".csv")
         safe_atomic_write_csv(input_data, tmp_path)
         res.data$saveDatasetHash = substr(basename(tmp_path), 1, nchar(basename(tmp_path))-4)
+        try(pandora_register_temp_artifact(req$uid, tmp_path, "text/csv; charset=utf-8", res.data$saveDatasetHash), silent = TRUE)
 
         # Omit large unused var/ind raw matrices from JSON response (retained inside exported .Rdata)
         res.info.response <- res.info
+        res.info.response$eigenvalues <- tryCatch({
+            ev <- if (exists("eig.val") && !is.null(eig.val)) eig.val else get_eigenvalue(analysis_results)
+            if (!is.null(ev) && (is.matrix(ev) || is.data.frame(ev)) && nrow(ev) > 0L && ncol(ev) >= 3L) {
+                n_ev <- min(15L, nrow(ev))
+                out_ev <- vector("list", n_ev)
+                for (ei in seq_len(n_ev)) {
+                    e_val <- suppressWarnings(as.numeric(ev[ei, 1]))
+                    v_pct <- suppressWarnings(as.numeric(ev[ei, 2]))
+                    c_pct <- suppressWarnings(as.numeric(ev[ei, 3]))
+                    out_ev[[ei]] <- list(
+                        component = paste0("PC", ei),
+                        eigenvalue = if (is.finite(e_val)) round(e_val, 4L) else NULL,
+                        variance_pct = if (is.finite(v_pct)) round(v_pct, 4L) else NULL,
+                        cumulative_pct = if (is.finite(c_pct)) round(c_pct, 4L) else NULL
+                    )
+                }
+                out_ev
+            } else {
+                NULL
+            }
+        }, error = function(e) NULL)
+        res.info.response$top_var_loadings <- tryCatch({
+            v_src <- if (!is.null(res.info$var) && is.list(res.info$var)) res.info$var else tryCatch(plots_fviz_var(analysis_results, settings), error = function(e) NULL)
+            v_coord <- if (!is.null(v_src)) v_src$coord else NULL
+            v_contrib <- if (!is.null(v_src)) v_src$contrib else NULL
+            v_cos2 <- if (!is.null(v_src)) v_src$cos2 else NULL
+            if (!is.null(v_coord) && !is.null(v_contrib) &&
+                (is.matrix(v_coord) || is.data.frame(v_coord)) &&
+                (is.matrix(v_contrib) || is.data.frame(v_contrib)) &&
+                nrow(v_coord) > 0L && ncol(v_coord) > 0L &&
+                nrow(v_contrib) == nrow(v_coord) && ncol(v_contrib) > 0L) {
+                n_pcs <- min(5L, ncol(v_coord), ncol(v_contrib))
+                feat_names <- rownames(v_coord)
+                if (is.null(feat_names) || length(feat_names) != nrow(v_coord)) {
+                    feat_names <- paste0("Var", seq_len(nrow(v_coord)))
+                }
+                has_cos2 <- !is.null(v_cos2) && (is.matrix(v_cos2) || is.data.frame(v_cos2)) && nrow(v_cos2) == nrow(v_coord)
+                out_loadings <- stats::setNames(vector("list", n_pcs), paste0("PC", seq_len(n_pcs)))
+                for (pc_i in seq_len(n_pcs)) {
+                    contrib_vec <- suppressWarnings(as.numeric(v_contrib[, pc_i]))
+                    coord_vec <- suppressWarnings(as.numeric(v_coord[, pc_i]))
+                    cos2_vec <- if (has_cos2 && ncol(v_cos2) >= pc_i) suppressWarnings(as.numeric(v_cos2[, pc_i])) else rep(NA_real_, nrow(v_coord))
+                    ord <- order(ifelse(is.finite(contrib_vec), contrib_vec, -Inf), decreasing = TRUE)
+                    k_top <- min(10L, length(ord))
+                    pc_items <- list()
+                    for (ii in seq_len(k_top)) {
+                        idx <- ord[ii]
+                        c_val <- contrib_vec[idx]
+                        x_val <- coord_vec[idx]
+                        q_val <- cos2_vec[idx]
+                        if (!is.finite(c_val) && !is.finite(x_val)) next
+                        pc_items[[length(pc_items) + 1L]] <- list(
+                            feature = as.character(feat_names[idx]),
+                            coord = if (is.finite(x_val)) round(x_val, 4L) else NULL,
+                            contrib_pct = if (is.finite(c_val)) round(c_val, 4L) else NULL,
+                            cos2 = if (is.finite(q_val)) round(q_val, 4L) else NULL
+                        )
+                    }
+                    out_loadings[[pc_i]] <- pc_items
+                }
+                out_loadings
+            } else {
+                NULL
+            }
+        }, error = function(e) NULL)
         res.info.response$var <- NULL
         res.info.response$ind <- NULL
 

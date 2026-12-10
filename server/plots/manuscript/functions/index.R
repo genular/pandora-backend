@@ -14,12 +14,62 @@ ms_resolve_cache_dir <- function() {
     d
 }
 
+ms_single_line <- function(x, default = "", max_chars = 512L) {
+    if (is.null(x) || length(x) == 0L || is.na(x[1L])) {
+        return(default)
+    }
+    s <- as.character(x[1L])
+    s <- gsub("[[:cntrl:]]+", " ", s, perl = TRUE)
+    s <- trimws(gsub("\\s+", " ", s, perl = TRUE))
+    if (!nzchar(s)) return(default)
+    if (is.finite(max_chars) && max_chars > 0L && nchar(s, type = "chars", allowNA = TRUE) > max_chars) {
+        s <- substr(s, 1L, as.integer(max_chars))
+    }
+    s
+}
+
+ms_escape_md <- function(x, default = "", inline_code = FALSE, max_chars = 512L) {
+    s <- ms_single_line(x, default = default, max_chars = max_chars)
+    if (isTRUE(inline_code)) {
+        s <- gsub("`", "'", s, fixed = TRUE)
+        s <- gsub("|", "/", s, fixed = TRUE)
+        return(s)
+    }
+    s <- gsub("\\", "\\\\", s, fixed = TRUE)
+    s <- gsub("`", "\\`", s, fixed = TRUE)
+    s <- gsub("<", "&lt;", s, fixed = TRUE)
+    s <- gsub(">", "&gt;", s, fixed = TRUE)
+    s <- gsub("|", "/", s, fixed = TRUE)
+    s <- gsub("[", "\\[", s, fixed = TRUE)
+    s <- gsub("]", "\\]", s, fixed = TRUE)
+    s
+}
+
+ms_escape_r_string <- function(x, default = "") {
+    s <- ms_single_line(x, default = default, max_chars = 2048L)
+    paste(deparse(s), collapse = "")
+}
+
+ms_safe_fence <- function(text, lang = "") {
+    txt <- if (is.null(text) || length(text) == 0L) "" else paste(as.character(text), collapse = "\n")
+    m <- regmatches(txt, gregexpr("`{3,}", txt, perl = TRUE))[[1L]]
+    fence_len <- if (length(m) > 0L) max(nchar(m)) + 1L else 3L
+    fence <- paste(rep("`", fence_len), collapse = "")
+    c(paste0(fence, lang), txt, fence)
+}
+
 ms_atomic_write_text <- function(txt, path) {
-    dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
+    if (exists("create_directory", mode = "function")) {
+        create_directory(dirname(path))
+    } else {
+        dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE, mode = "0770")
+    }
     tmp <- paste0(path, ".tmp.", Sys.getpid(), ".", sample.int(1e6, 1L))
     on.exit(if (file.exists(tmp)) unlink(tmp), add = TRUE)
     writeLines(txt, con = tmp, useBytes = TRUE)
+    invisible(try(suppressWarnings(Sys.chmod(tmp, mode = "0660", use_umask = FALSE)), silent = TRUE))
     file.rename(tmp, path)
+    invisible(try(suppressWarnings(Sys.chmod(path, mode = "0660", use_umask = FALSE)), silent = TRUE))
     invisible(TRUE)
 }
 
@@ -49,25 +99,27 @@ ms_fmt_pval <- function(x) {
 
 #' @title Build copy-ready STAR Methods / Nature Immunology prose
 build_star_methods_prose <- function(ctx) {
-    mode_chr <- tolower(trimws(as.character(ctx$outcomeMode %||% "classification")[1]))
-    q_name <- as.character(ctx$queueName %||% paste0("Queue #", ctx$queueID %||% 0L))
-    out_col <- as.character(ctx$outcomeOrig %||% ctx$outcomeCol %||% "Outcome")
-    n_tot <- as.integer(ctx$nTotal %||% 0L)
-    n_tr <- as.integer(ctx$nTrain %||% 0L)
-    n_te <- as.integer(ctx$nTest %||% 0L)
-    split_pct <- if (!is.null(ctx$partitionSplit) && is.finite(as.numeric(ctx$partitionSplit))) {
-        pct <- as.numeric(ctx$partitionSplit)
+    mode_chr <- tolower(ms_single_line(ctx$outcomeMode, default = "classification", max_chars = 32L))
+    if (!(mode_chr %in% c("classification", "regression", "survival"))) mode_chr <- "classification"
+    q_name <- ms_escape_md(ctx$queueName, default = paste0("Queue #", as.integer(ctx$queueID %||% 0L)), inline_code = TRUE)
+    out_col <- ms_escape_md(ctx$outcomeOrig %||% ctx$outcomeCol, default = "Outcome", inline_code = TRUE)
+    n_tot <- suppressWarnings(as.integer(ctx$nTotal %||% 0L)[1L]); if (is.na(n_tot)) n_tot <- 0L
+    n_tr <- suppressWarnings(as.integer(ctx$nTrain %||% 0L)[1L]); if (is.na(n_tr)) n_tr <- 0L
+    n_te <- suppressWarnings(as.integer(ctx$nTest %||% 0L)[1L]); if (is.na(n_te)) n_te <- 0L
+    split_pct <- if (!is.null(ctx$partitionSplit) && is.finite(suppressWarnings(as.numeric(ctx$partitionSplit)[1L]))) {
+        pct <- suppressWarnings(as.numeric(ctx$partitionSplit)[1L])
         if (pct <= 1) round(pct * 100) else round(pct)
     } else if (n_tot > 0L && n_tr > 0L) {
         round(100 * n_tr / n_tot)
     } else {
         75L
     }
-    n_feat <- as.integer(ctx$nFeatures %||% 0L)
-    grp_col <- ctx$groupColumnOrig %||% ctx$groupColumn
-    has_grp <- !is.null(grp_col) && length(grp_col) > 0L && !is.na(grp_col[1]) && nzchar(trimws(as.character(grp_col)[1]))
-    surv_col <- ctx$survivalTimeOrig %||% ctx$survivalTimeColumn
-    classes_vec <- as.character(unlist(ctx$outcomeClasses %||% character(0)))
+    n_feat <- suppressWarnings(as.integer(ctx$nFeatures %||% 0L)[1L]); if (is.na(n_feat)) n_feat <- 0L
+    grp_col_raw <- ms_single_line(ctx$groupColumnOrig %||% ctx$groupColumn, default = "")
+    has_grp <- nzchar(grp_col_raw)
+    grp_col <- ms_escape_md(grp_col_raw, inline_code = TRUE)
+    surv_col <- ms_escape_md(ctx$survivalTimeOrig %||% ctx$survivalTimeColumn, default = "time", inline_code = TRUE)
+    classes_vec <- vapply(as.character(unlist(ctx$outcomeClasses %||% character(0))), function(v) ms_escape_md(v, default = ""), character(1))
     classes_vec <- classes_vec[nzchar(classes_vec)]
 
     # 1. Cohort & Partitioning
@@ -126,7 +178,8 @@ build_star_methods_prose <- function(ctx) {
         ica = "ICA projection"
     )
     pp_desc <- if (length(pp_vec) > 0L) {
-        labels <- ifelse(pp_vec %in% names(pp_map), pp_map[pp_vec], paste0("`", pp_vec, "`"))
+        pp_clean <- vapply(pp_vec, function(v) ms_escape_md(v, inline_code = TRUE, max_chars = 64L), character(1))
+        labels <- ifelse(pp_vec %in% names(pp_map), pp_map[pp_vec], paste0("`", pp_clean, "`"))
         paste0("Feature preprocessing applied ", paste(labels, collapse = ", "), ". All transformation parameters (LOD floors, pseudocounts, centering/scaling moments, and imputation statistics) were fitted strictly inside training data and cross-validation folds without accessing held-out test or external validation cohorts.")
     } else {
         "Features were analyzed on their native scale without additional parametric transformations; fold-internal missing-value safeguards were restricted strictly to training statistics."
@@ -143,13 +196,14 @@ build_star_methods_prose <- function(ctx) {
     s2 <- sprintf("#### Assay-Aware Preprocessing & Resampling Controls\n\n%s%s", pp_desc, imb_desc)
 
     # 3. Model Training & CV
-    pkg_labels <- vapply(ctx$packages %||% list(), function(p) sprintf("%s (`%s`)", p$label %||% p$internal_id, p$internal_id), character(1))
+    pkg_labels <- vapply(ctx$packages %||% list(), function(p) sprintf("%s (`%s`)", ms_escape_md(p$label %||% p$internal_id, default = "model"), ms_escape_md(p$internal_id, default = "model", inline_code = TRUE)), character(1))
     pkg_txt <- if (length(pkg_labels) > 0L) paste(pkg_labels, collapse = "; ") else "configured PANDORA estimators"
-    cv_txt <- if (!is.null(ctx$cvMethod) && length(ctx$cvMethod) > 0L && !is.na(ctx$cvMethod[1]) && nzchar(trimws(as.character(ctx$cvMethod)[1]))) {
+    cv_method_safe <- ms_escape_md(ctx$cvMethod, default = "", inline_code = TRUE, max_chars = 64L)
+    cv_txt <- if (nzchar(cv_method_safe)) {
         if (has_grp) {
             sprintf("group-blocked %d-fold cross-validation (`caret::groupKFold`, %d repeat(s))", as.integer(ctx$cvFolds %||% 10L), as.integer(ctx$cvRepeats %||% 1L))
         } else {
-            sprintf("%d-fold cross-validation (`%s`, %d repeat(s))", as.integer(ctx$cvFolds %||% 10L), ctx$cvMethod, as.integer(ctx$cvRepeats %||% 2L))
+            sprintf("%d-fold cross-validation (`%s`, %d repeat(s))", as.integer(ctx$cvFolds %||% 10L), cv_method_safe, as.integer(ctx$cvRepeats %||% 2L))
         }
     } else {
         if (has_grp) "group-blocked cross-validation (`caret::groupKFold`)" else "repeated stratified k-fold cross-validation"
@@ -196,21 +250,22 @@ build_star_methods_prose <- function(ctx) {
 
     # 5. Performance, Biomarkers & External Validation
     best <- ctx$bestModel
+    best_name_safe <- if (!is.null(best)) ms_escape_md(best$modelName, default = "model", inline_code = TRUE) else "model"
     perf_txt <- if (!is.null(best)) {
         if (identical(mode_chr, "regression")) {
             sprintf(
                 "The top-performing model (`%s`) achieved held-out testing RMSE = %s, R^2 = %s, MAE = %s, Pearson r = %s, and Spearman rho = %s.",
-                best$modelName, ms_fmt_num(best$RMSE), ms_fmt_num(best$Rsquared), ms_fmt_num(best$MAE), ms_fmt_num(best$PearsonR), ms_fmt_num(best$SpearmanRho)
+                best_name_safe, ms_fmt_num(best$RMSE), ms_fmt_num(best$Rsquared), ms_fmt_num(best$MAE), ms_fmt_num(best$PearsonR), ms_fmt_num(best$SpearmanRho)
             )
         } else if (identical(mode_chr, "survival")) {
             sprintf(
                 "The top-performing Cox model (`%s`) achieved training C-index = %s, held-out testing C-index = %s, log-rank p = %s, and High- vs. Low-risk Hazard Ratio = %s.",
-                best$modelName, ms_fmt_num(best$TrainCIndex), ms_fmt_num(best$CIndex), ms_fmt_pval(best$LogRankPValue), ms_fmt_num(best$HazardRatio)
+                best_name_safe, ms_fmt_num(best$TrainCIndex), ms_fmt_num(best$CIndex), ms_fmt_pval(best$LogRankPValue), ms_fmt_num(best$HazardRatio)
             )
         } else {
             sprintf(
                 "The top-performing classifier (`%s`) achieved held-out testing Accuracy = %s, Balanced Accuracy = %s, and AUROC = %s (binomial p vs. theoretical chance = %s).",
-                best$modelName, ms_fmt_num(best$Accuracy), ms_fmt_num(best$BalancedAccuracy), ms_fmt_num(best$PredictAUC), ms_fmt_pval(best$binomPValueTheoretical)
+                best_name_safe, ms_fmt_num(best$Accuracy), ms_fmt_num(best$BalancedAccuracy), ms_fmt_num(best$PredictAUC), ms_fmt_pval(best$binomPValueTheoretical)
             )
         }
     } else {
@@ -220,7 +275,8 @@ build_star_methods_prose <- function(ctx) {
     top_feats <- ctx$topFeatures
     feat_txt <- if (is.data.frame(top_feats) && nrow(top_feats) > 0L) {
         top_n <- utils::head(top_feats, 8L)
-        items <- sprintf("%s (mean importance %.1f, rank %.1f)", top_n$original, as.numeric(top_n$meanImportance), as.numeric(top_n$meanRank))
+        safe_fn <- vapply(as.character(top_n$original), function(v) ms_escape_md(v, default = "feature"), character(1))
+        items <- sprintf("%s (mean importance %.1f, rank %.1f)", safe_fn, suppressWarnings(as.numeric(top_n$meanImportance)), suppressWarnings(as.numeric(top_n$meanRank)))
         paste0(" Top consensus predictive biomarkers across evaluated models included ", paste(items, collapse = "; "), ".")
     } else {
         ""
@@ -229,10 +285,11 @@ build_star_methods_prose <- function(ctx) {
     ext_txt <- ""
     if (!is.null(ctx$externalCohortResult) && is.list(ctx$externalCohortResult)) {
         ext <- ctx$externalCohortResult
-        n_ext <- ext$summary$nSamples %||% ext$nSamples %||% ext$preflight$nSamples %||% NA
+        n_ext_raw <- ext$summary$nSamples %||% ext$nSamples %||% ext$preflight$nSamples %||% NA
+        n_ext_int <- suppressWarnings(as.integer(if (length(n_ext_raw) >= 1L) n_ext_raw[1L] else NA_integer_))
         ext_txt <- sprintf(
             " External cohort validation was performed on an independent dataset%s using saved training-fitted preprocessing parameters.",
-            if (!is.null(n_ext) && !is.na(n_ext)) sprintf(" (n = %s samples)", as.character(n_ext)) else ""
+            if (!is.na(n_ext_int) && n_ext_int >= 0L) sprintf(" (n = %d samples)", n_ext_int) else ""
         )
     }
 
@@ -254,18 +311,26 @@ build_tripod_ai_checklist <- function(ctx) {
     has_feats <- is.data.frame(ctx$topFeatures) && nrow(ctx$topFeatures) > 0L
     imb_mode <- tolower(trimws(as.character(ctx$imbalanceSampling %||% "none")[1]))
 
+    ms_out_c <- ms_escape_md(ctx$outcomeOrig %||% ctx$outcomeCol, default = "Outcome", inline_code = TRUE)
+    ms_q_c <- ms_escape_md(ctx$queueName, default = "Dataset")
+    ms_grp_c <- ms_escape_md(ctx$groupColumnOrig %||% ctx$groupColumn, default = "", inline_code = TRUE)
+    ms_surv_c <- ms_escape_md(ctx$survivalTimeOrig %||% ctx$survivalTimeColumn, default = "time", inline_code = TRUE)
+    ms_pp_c <- paste(vapply(pp_vec, function(v) ms_escape_md(v, default = "", max_chars = 64L), character(1)), collapse = ", ")
+    ms_cv_c <- ms_escape_md(ctx$cvMethod, default = "repeatedcv", max_chars = 64L)
+    ms_best_c <- if (has_best) ms_escape_md(ctx$bestModel$modelName, default = "model") else ""
+
     items <- list(
         list(id = 1L, domain = "Title & Abstract", item = "Specify prediction task, outcome mode, and study cohort", status = "Reported",
-             evidence = sprintf("%s modeling on `%s` (%s)", mode_chr, as.character(ctx$outcomeOrig %||% ctx$outcomeCol %||% "Outcome"), as.character(ctx$queueName %||% "Dataset"))),
+             evidence = sprintf("%s modeling on `%s` (%s)", mode_chr, ms_out_c, ms_q_c)),
         list(id = 2L, domain = "Source of Data", item = "Describe cohort size and train/test partition counts",
              status = if (isTRUE(as.integer(ctx$nTotal %||% 0L) > 0L) && isTRUE(as.integer(ctx$nTest %||% 0L) > 0L)) "Reported" else "Partial",
              evidence = sprintf("N = %d (Train = %d, Test = %d)", as.integer(ctx$nTotal %||% 0L), as.integer(ctx$nTrain %||% 0L), as.integer(ctx$nTest %||% 0L))),
         list(id = 3L, domain = "Participants", item = "Account for subject/donor/batch clustering across splits",
              status = if (has_grp) "Reported" else "Partial",
-             evidence = if (has_grp) sprintf("Donor/batch column `%s` enforced via group-disjoint split & groupKFold", as.character(ctx$groupColumnOrig %||% ctx$groupColumn)) else "No subject/batch grouping column specified; independent samples assumed"),
+             evidence = if (has_grp) sprintf("Donor/batch column `%s` enforced via group-disjoint split & groupKFold", ms_grp_c) else "No subject/batch grouping column specified; independent samples assumed"),
         list(id = 4L, domain = "Outcome", item = "Define outcome variable, classes/units, or survival censoring time",
              status = "Reported",
-             evidence = if (identical(mode_chr, "survival")) sprintf("Event `%s`, Time `%s`", as.character(ctx$outcomeOrig %||% ctx$outcomeCol), as.character(ctx$survivalTimeOrig %||% ctx$survivalTimeColumn)) else sprintf("Outcome `%s` (%s)", as.character(ctx$outcomeOrig %||% ctx$outcomeCol), mode_chr)),
+             evidence = if (identical(mode_chr, "survival")) sprintf("Event `%s`, Time `%s`", ms_out_c, ms_surv_c) else sprintf("Outcome `%s` (%s)", ms_out_c, mode_chr)),
         list(id = 5L, domain = "Predictors", item = "Specify candidate predictor count and feature selection/RFE",
              status = if (isTRUE(as.integer(ctx$nFeatures %||% 0L) > 0L)) "Reported" else "Partial",
              evidence = sprintf("%d features; RFE = %s", as.integer(ctx$nFeatures %||% 0L), if (isTRUE(ctx$backwardSelection)) "Enabled" else "Disabled")),
@@ -277,16 +342,16 @@ build_tripod_ai_checklist <- function(ctx) {
              evidence = if (has_imp) sprintf("Fold-internal imputation enabled (%s)", paste(intersect(pp_vec, c("knnImpute", "bagImpute", "medianImpute")), collapse = ", ")) else "No explicit imputation transform configured; complete/median fallback used where required"),
         list(id = 8L, domain = "Analytical Methods", item = "Specify assay preprocessing, CV resampling, and tuning metric",
              status = "Reported",
-             evidence = sprintf("preProcess = [%s]; CV = %s; %d model(s)", paste(pp_vec, collapse = ", "), as.character(ctx$cvMethod %||% "repeatedcv"), length(ctx$packages %||% list()))),
+             evidence = sprintf("preProcess = [%s]; CV = %s; %d model(s)", ms_pp_c, ms_cv_c, length(ctx$packages %||% list()))),
         list(id = 9L, domain = "Class Imbalance / Risk", item = "Detail fold-internal imbalance sampling or survival risk cutpoint",
              status = if (identical(mode_chr, "regression")) "Not Applicable" else "Reported",
-             evidence = if (identical(mode_chr, "classification")) sprintf("imbalanceSampling = `%s` (fold-internal)", imb_mode) else if (identical(mode_chr, "survival")) "Training-median linear predictor cutoff (zero test leakage)" else "Continuous regression"),
+             evidence = if (identical(mode_chr, "classification")) sprintf("imbalanceSampling = `%s` (fold-internal)", ms_escape_md(imb_mode, default = "none", inline_code = TRUE)) else if (identical(mode_chr, "survival")) "Training-median linear predictor cutoff (zero test leakage)" else "Continuous regression"),
         list(id = 10L, domain = "Null Control", item = "Benchmark models against permuted-label null controls",
              status = if (has_null) "Reported" else "Partial",
              evidence = if (has_null) "Paired permuted-label twin resample (data_source = 3) evaluated in parallel" else "Permuted-label null control not enabled for this queue (available via Permutation & Chance tab)"),
         list(id = 11L, domain = "Model Performance", item = "Report held-out test discrimination, error, or survival metrics",
              status = if (has_best) "Reported" else "Missing / User Action",
-             evidence = if (has_best) sprintf("Top model: %s", as.character(ctx$bestModel$modelName)) else "No succeeded model metrics found"),
+             evidence = if (has_best) sprintf("Top model: %s", ms_best_c) else "No succeeded model metrics found"),
         list(id = 12L, domain = "Interpretability", item = "Report top predictive biomarkers and directionality",
              status = if (has_feats) "Reported" else "Partial",
              evidence = if (has_feats) sprintf("%d ranked biomarkers in models_variables", nrow(ctx$topFeatures)) else "Variable importance table unavailable for selected models"),
@@ -414,9 +479,10 @@ build_deduplicated_bibtex <- function(ctx) {
             }
             if (!added_from_r && is.list(c_map) && !is.null(c_map[[dp]])) {
                 idx_counter <- idx_counter + 1L
-                note_txt <- gsub("[{}]", "", as.character(c_map[[dp]])[1])
-                key_safe <- sprintf("%s_DB_%d", gsub("[^A-Za-z0-9]", "", dp), idx_counter)
-                raw_entries <- c(raw_entries, sprintf("@Misc{%s,\n  title = {%s: R package citation},\n  author = {{%s Contributors}},\n  note = {%s}\n}", key_safe, dp, dp, note_txt))
+                dp_safe <- gsub("[{}\\\\]", "", ms_single_line(dp, default = "pkg", max_chars = 128L))
+                note_txt <- gsub("[{}\\\\]", "", ms_single_line(c_map[[dp]], default = "", max_chars = 1024L))
+                key_safe <- sprintf("%s_DB_%d", gsub("[^A-Za-z0-9]", "", dp_safe), idx_counter)
+                raw_entries <- c(raw_entries, sprintf("@Misc{%s,\n  title = {%s: R package citation},\n  author = {{%s Contributors}},\n  note = {%s}\n}", key_safe, dp_safe, dp_safe, note_txt))
             }
         }
     }
@@ -470,18 +536,20 @@ build_deduplicated_bibtex <- function(ctx) {
 
 #' @title Build syntactically valid standalone reproducible .R script
 build_reproducible_r_script <- function(ctx) {
-    q_lit <- function(x) paste(deparse(as.character(x)[1]), collapse = "")
+    q_lit <- function(x) ms_escape_r_string(x, default = "")
     q_vec <- function(x) {
         v <- as.character(unlist(x))
         if (length(v) == 0L) return("character(0)")
         paste0("c(", paste(vapply(v, q_lit, character(1)), collapse = ", "), ")")
     }
 
-    mode_chr <- tolower(trimws(as.character(ctx$outcomeMode %||% "classification")[1]))
-    out_col <- as.character(ctx$outcomeCol %||% "Outcome")[1]
-    surv_col <- as.character(ctx$survivalTimeColumn %||% "")[1]
-    grp_col <- as.character(ctx$groupColumn %||% "")[1]
-    pp_vec <- as.character(unlist(ctx$preProcess %||% character(0)))
+    mode_chr <- tolower(ms_single_line(ctx$outcomeMode, default = "classification", max_chars = 32L))
+    if (!(mode_chr %in% c("classification", "regression", "survival"))) mode_chr <- "classification"
+    q_title_line <- ms_single_line(ctx$queueName, default = paste0("Queue_", as.integer(ctx$queueID %||% 0L)), max_chars = 256L)
+    out_col <- ms_single_line(ctx$outcomeCol, default = "Outcome", max_chars = 256L)
+    surv_col <- ms_single_line(ctx$survivalTimeColumn, default = "", max_chars = 256L)
+    grp_col <- ms_single_line(ctx$groupColumn, default = "", max_chars = 256L)
+    pp_vec <- vapply(as.character(unlist(ctx$preProcess %||% character(0))), function(z) ms_single_line(z, default = "", max_chars = 64L), character(1))
     pp_vec <- pp_vec[nzchar(pp_vec)]
     feat_vec <- if (is.data.frame(ctx$features) && "remapped" %in% names(ctx$features)) {
         as.character(ctx$features$remapped)
@@ -490,14 +558,18 @@ build_reproducible_r_script <- function(ctx) {
     } else {
         character(0)
     }
-    pkg_ids <- vapply(ctx$packages %||% list(), function(p) as.character(p$internal_id %||% "rf"), character(1))
+    feat_vec <- vapply(feat_vec, function(z) ms_single_line(z, default = "", max_chars = 256L), character(1))
+    feat_vec <- feat_vec[nzchar(feat_vec)]
+    pkg_ids <- vapply(ctx$packages %||% list(), function(p) ms_single_line(p$internal_id, default = "rf", max_chars = 64L), character(1))
+    pkg_ids <- pkg_ids[grepl("^[A-Za-z0-9._-]+$", pkg_ids)]
     if (length(pkg_ids) == 0L) pkg_ids <- "rf"
-    imb_mode <- tolower(trimws(as.character(ctx$imbalanceSampling %||% "none")[1]))
+    imb_mode <- tolower(ms_single_line(ctx$imbalanceSampling, default = "none", max_chars = 32L))
+    if (!(imb_mode %in% c("none", "down", "up", "smote"))) imb_mode <- "none"
     split_val <- suppressWarnings(as.numeric(ctx$partitionSplit %||% 0.75)[1])
     if (is.na(split_val) || split_val <= 0 || split_val >= 1) split_val <- if (!is.na(split_val) && split_val > 1 && split_val < 100) split_val / 100 else 0.75
 
     lines <- c(
-        sprintf("# Reproducible PANDORA Analysis Script -- %s", as.character(ctx$queueName %||% paste0("Queue_", ctx$queueID %||% 0L))),
+        sprintf("# Reproducible PANDORA Analysis Script -- %s", q_title_line),
         sprintf("# Outcome Mode: %s | Generated: %s", mode_chr, format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")),
         "",
         "library(caret)",
@@ -641,19 +713,23 @@ build_reproducible_r_script <- function(ctx) {
     paste(lines, collapse = "\n")
 }
 
-#' @title Build Markdown report and self-contained offline HTML report
+#' @title Build Markdown report and self-contained offline HTML report (strictly non-executing Pandoc conversion)
 build_markdown_and_html_report <- function(ctx, star_methods, tripod_res, bibtex_str, repro_r) {
-    mode_chr <- tolower(trimws(as.character(ctx$outcomeMode %||% "classification")[1]))
-    q_name <- as.character(ctx$queueName %||% paste0("Queue #", ctx$queueID %||% 0L))
+    mode_chr <- tolower(ms_single_line(ctx$outcomeMode, default = "classification", max_chars = 32L))
+    if (!(mode_chr %in% c("classification", "regression", "survival"))) mode_chr <- "classification"
+    q_name_plain <- ms_single_line(ctx$queueName, default = paste0("Queue #", as.integer(ctx$queueID %||% 0L)), max_chars = 256L)
+    q_name_md <- ms_escape_md(q_name_plain, default = paste0("Queue #", as.integer(ctx$queueID %||% 0L)))
+    out_col_md <- ms_escape_md(ctx$outcomeOrig %||% ctx$outcomeCol, default = "Outcome", inline_code = TRUE)
+    pp_items <- vapply(as.character(unlist(ctx$preProcess %||% "none")), function(v) ms_escape_md(v, default = "none", max_chars = 64L), character(1))
 
     md_parts <- c(
-        sprintf("# PANDORA Reproducible Analysis & TRIPOD+AI Report: %s", q_name),
+        sprintf("# PANDORA Reproducible Analysis & TRIPOD+AI Report: %s", q_name_md),
         "",
         sprintf("- **Outcome Mode:** `%s`", mode_chr),
-        sprintf("- **Outcome Column:** `%s`", as.character(ctx$outcomeOrig %||% ctx$outcomeCol %||% "Outcome")),
+        sprintf("- **Outcome Column:** `%s`", out_col_md),
         sprintf("- **Sample Counts:** Total = %d | Train = %d | Test = %d", as.integer(ctx$nTotal %||% 0L), as.integer(ctx$nTrain %||% 0L), as.integer(ctx$nTest %||% 0L)),
         sprintf("- **Predictors:** %d features", as.integer(ctx$nFeatures %||% 0L)),
-        sprintf("- **Preprocessing:** %s", paste(as.character(unlist(ctx$preProcess %||% "none")), collapse = ", ")),
+        sprintf("- **Preprocessing:** %s", paste(pp_items, collapse = ", ")),
         sprintf("- **Generated (UTC):** %s", format(Sys.time(), "%Y-%m-%d %H:%M:%S UTC", tz = "UTC")),
         "",
         "## 1. STAR Methods",
@@ -665,10 +741,13 @@ build_markdown_and_html_report <- function(ctx, star_methods, tripod_res, bibtex
     if (is.data.frame(ctx$modelsTable) && nrow(ctx$modelsTable) > 0L) {
         md_parts <- c(md_parts, "## 2. Model Performance Summary", "")
         mt <- ctx$modelsTable
-        hdr <- paste0("| ", paste(colnames(mt), collapse = " | "), " |")
+        safe_cols <- vapply(colnames(mt), function(cn) ms_escape_md(cn, default = "col"), character(1))
+        hdr <- paste0("| ", paste(safe_cols, collapse = " | "), " |")
         sep <- paste0("| ", paste(rep("---", ncol(mt)), collapse = " | "), " |")
         rows_md <- vapply(seq_len(nrow(mt)), function(r) {
-            vals <- vapply(mt[r, , drop = FALSE], function(v) gsub("\\|", "/", as.character(v)[1]), character(1))
+            vals <- vapply(mt[r, , drop = FALSE], function(v) {
+                if (is.numeric(v)) ms_fmt_num(v, 4L) else ms_escape_md(v, default = "NA")
+            }, character(1))
             paste0("| ", paste(vals, collapse = " | "), " |")
         }, character(1))
         md_parts <- c(md_parts, hdr, sep, rows_md, "")
@@ -678,7 +757,7 @@ build_markdown_and_html_report <- function(ctx, star_methods, tripod_res, bibtex
         md_parts <- c(md_parts, "## 3. Top Consensus Biomarkers", "", "| Feature | Mean Importance | Median Rank | Models |", "| --- | --- | --- | --- |")
         tf <- utils::head(ctx$topFeatures, 20L)
         f_rows <- vapply(seq_len(nrow(tf)), function(r) {
-            sprintf("| %s | %.2f | %.1f | %d |", gsub("\\|", "/", as.character(tf$original[r])), as.numeric(tf$meanImportance[r]), as.numeric(tf$meanRank[r]), as.integer(tf$nModels[r]))
+            sprintf("| %s | %.2f | %.1f | %d |", ms_escape_md(tf$original[r], default = "feature"), suppressWarnings(as.numeric(tf$meanImportance[r])), suppressWarnings(as.numeric(tf$meanRank[r])), suppressWarnings(as.integer(tf$nModels[r])))
         }, character(1))
         md_parts <- c(md_parts, f_rows, "")
     }
@@ -686,22 +765,28 @@ build_markdown_and_html_report <- function(ctx, star_methods, tripod_res, bibtex
     md_parts <- c(
         md_parts,
         sprintf("## 4. TRIPOD+AI Checklist (%d/%d Reported, %d Partial, %d Missing)",
-                tripod_res$summary$reported, tripod_res$summary$total, tripod_res$summary$partial, tripod_res$summary$missing),
+                as.integer(tripod_res$summary$reported), as.integer(tripod_res$summary$total), as.integer(tripod_res$summary$partial), as.integer(tripod_res$summary$missing)),
         "",
         "| # | Domain | Requirement | Status | Evidence |",
         "| --- | --- | --- | --- | --- |"
     )
     t_rows <- vapply(tripod_res$items, function(it) {
-        sprintf("| %d | %s | %s | **%s** | %s |", it$id, it$domain, it$item, it$status, gsub("\\|", "/", it$evidence))
+        sprintf("| %d | %s | %s | **%s** | %s |",
+                as.integer(it$id),
+                ms_escape_md(it$domain),
+                ms_escape_md(it$item),
+                ms_escape_md(it$status),
+                gsub("\\|", "/", ms_single_line(it$evidence, default = "", max_chars = 1024L)))
     }, character(1))
     md_parts <- c(md_parts, t_rows, "")
 
     if (!is.null(ctx$externalCohortResult) && is.list(ctx$externalCohortResult)) {
+        cohort_lbl <- ms_escape_md(ctx$externalCohortResult$summary$cohortName %||% ctx$externalCohortResult$cohortName, default = "Independent Cohort", inline_code = TRUE)
         md_parts <- c(
             md_parts,
             "## 5. External Cohort Validation",
             "",
-            sprintf("External validation payload recorded (`%s`).", as.character(ctx$externalCohortResult$summary$cohortName %||% "Independent Cohort")),
+            sprintf("External validation payload recorded (`%s`).", cohort_lbl),
             ""
         )
     }
@@ -710,28 +795,30 @@ build_markdown_and_html_report <- function(ctx, star_methods, tripod_res, bibtex
         md_parts,
         "## 6. BibTeX Citations",
         "",
-        "```bibtex",
-        bibtex_str,
-        "```",
+        ms_safe_fence(bibtex_str, "bibtex"),
         "",
         "## 7. Reproducible R Script",
         "",
-        "```r",
-        repro_r,
-        "```"
+        ms_safe_fence(repro_r, "r")
     )
     markdown_str <- paste(md_parts, collapse = "\n")
 
-    # Render standalone self-contained HTML offline via rmarkdown::html_document(self_contained=TRUE, theme=NULL, highlight=NULL)
+    # Convert pure Markdown directly via Pandoc in --sandbox mode (NEVER knitr / rmarkdown::render).
+    # Note: Pandoc 2.17 ignores -raw_html under gfm, whereas markdown-raw_html-raw_attribute-... escapes all raw HTML while keeping tables & fenced code.
     uid_tag <- paste0(Sys.getpid(), "_", sample.int(1e6, 1L))
-    tmp_dir <- file.path(tempdir(check = TRUE), paste0("ms_rmd_", uid_tag))
-    dir.create(tmp_dir, recursive = TRUE, showWarnings = FALSE)
-    rmd_path <- file.path(tmp_dir, "report.Rmd")
+    base_tmp <- if (exists("TEMP_DIR", inherits = TRUE) && dir.exists(file.path(base::get("TEMP_DIR", inherits = TRUE), "extract"))) {
+        file.path(base::get("TEMP_DIR", inherits = TRUE), "extract")
+    } else {
+        tempdir(check = TRUE)
+    }
+    tmp_dir <- file.path(base_tmp, paste0("ms_md_", uid_tag))
+    dir.create(tmp_dir, recursive = TRUE, showWarnings = FALSE, mode = "0700")
+    md_path <- file.path(tmp_dir, "report.md")
+    css_path <- file.path(tmp_dir, "report.css")
     html_path <- file.path(tmp_dir, "report.html")
     on.exit(if (dir.exists(tmp_dir)) unlink(tmp_dir, recursive = TRUE), add = TRUE)
 
-    css_block <- paste(
-        "<style>",
+    css_rules <- paste(
         "body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; line-height: 1.6; max-width: 1020px; margin: 2rem auto; padding: 0 1.25rem; color: #0f172a; background: #ffffff; }",
         "h1, h2, h3, h4 { color: #1e293b; border-bottom: 1px solid #e2e8f0; padding-bottom: 0.25rem; }",
         "table { border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: 0.92rem; }",
@@ -739,36 +826,27 @@ build_markdown_and_html_report <- function(ctx, star_methods, tripod_res, bibtex
         "th { background: #f1f5f9; font-weight: 600; }",
         "pre, code { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; }",
         "pre { padding: 0.85rem; overflow-x: auto; }",
-        "</style>",
         sep = "\n"
     )
-    rmd_content <- paste(
-        "---",
-        sprintf("title: %s", paste(deparse(paste("PANDORA Manuscript Report -", q_name)), collapse = "")),
-        "output:",
-        "  html_document:",
-        "    self_contained: true",
-        "    theme: null",
-        "    highlight: null",
-        "---",
-        "",
-        css_block,
-        "",
-        markdown_str,
-        sep = "\n"
-    )
-    writeLines(rmd_content, con = rmd_path, useBytes = TRUE)
+    safe_title <- gsub("[<>\"'`]", "", paste("PANDORA Manuscript Report -", q_name_plain))
+    writeLines(css_rules, con = css_path, useBytes = TRUE)
+    writeLines(markdown_str, con = md_path, useBytes = TRUE)
 
     html_str <- tryCatch({
-        rmarkdown::render(
-            input = rmd_path,
-            output_file = "report.html",
-            output_dir = tmp_dir,
-            intermediates_dir = tmp_dir,
-            knit_root_dir = tmp_dir,
-            output_format = rmarkdown::html_document(self_contained = TRUE, theme = NULL, highlight = NULL),
-            quiet = TRUE,
-            envir = new.env(parent = globalenv())
+        rmarkdown::pandoc_convert(
+            input = md_path,
+            from = "markdown-raw_html-raw_attribute-raw_tex-native_divs-native_spans-yaml_metadata_block-tex_math_dollars",
+            to = "html5",
+            output = html_path,
+            options = c(
+                "--standalone",
+                "--self-contained",
+                "--sandbox",
+                "--no-highlight",
+                "--css", css_path,
+                "--metadata", paste0("title=", safe_title)
+            ),
+            verbose = FALSE
         )
         if (!file.exists(html_path)) stop("Rendered HTML file missing.")
         paste(readLines(html_path, warn = FALSE, encoding = "UTF-8"), collapse = "\n")
@@ -779,9 +857,9 @@ build_markdown_and_html_report <- function(ctx, star_methods, tripod_res, bibtex
             gsub(">", "&gt;", s, fixed = TRUE)
         }
         paste0(
-            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>PANDORA Manuscript Report</title>",
-            css_block,
-            "</head><body><pre>", esc(markdown_str), "</pre></body></html>"
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>", esc(safe_title), "</title><style>",
+            css_rules,
+            "</style></head><body><pre>", esc(markdown_str), "</pre></body></html>"
         )
     })
 

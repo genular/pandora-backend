@@ -1,6 +1,6 @@
 #' @get /plots/correlation/renderOptions
 pandora$handle$plots$correlation$renderOptions <- expression(
-    function(){
+    function(req = NULL, res = NULL, ...){
         data <- list()
 
         data$correlation_method <- eval(formals(cor)$method)
@@ -55,6 +55,9 @@ pandora$handle$plots$correlation$renderPlot <- expression(
             resampleID <- as.numeric(args$resampleID)
             plotUniqueHash <- paste0(plotUniqueHash, resampleID)
         }
+        if (!pandora_assert_owns_resamples(req, res, resampleID)) {
+            return(list(status = FALSE, image = NULL, image_png = NULL, message = "Forbidden"))
+        }
 
         settings <- NULL
         if("settings" %in% names(args)){
@@ -75,7 +78,7 @@ pandora$handle$plots$correlation$renderPlot <- expression(
             fsize <- if (file.exists(cachedFile)) file.info(cachedFile)$size else NA_real_
             cachedFile_png <- sub("\\.svg$", ".png", cachedFile, ignore.case = TRUE)
             png_size <- if (file.exists(cachedFile_png)) file.info(cachedFile_png)$size else NA_real_
-            if (!is.na(fsize) && fsize > 0 && !is.na(png_size) && png_size > 0) {
+            if (!is.na(fsize) && fsize > 0 && fsize <= 100 * 1024^2 && !is.na(png_size) && png_size > 0 && png_size <= 100 * 1024^2) {
                 results$status <- TRUE
                 results$image <- as.character(RCurl::base64Encode(readBin(cachedFile, "raw", n = fsize), "txt"))
                 results$image_png <- as.character(RCurl::base64Encode(readBin(cachedFile_png, "raw", n = png_size), "txt"))

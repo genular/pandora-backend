@@ -30,26 +30,96 @@ if (length(env_port) == 1L && !is.na(env_port) && env_port >= 1L && env_port <= 
     pandoraConfig[[SERVER_NAME]]$server$proxy_port <- env_port
 }
 
-TEMP_DIR <- paste0("/tmp/", pandoraConfig$salt)
-PLOTS_CACHE_DIR <- paste0(TEMP_DIR, "/plots_cache")
-UPTIME_PID <- paste0(TEMP_DIR, "/uptime_",SERVER_NAME,".pid")
-
-get_plots_cache_dir <- function() {
-    if (!dir.exists(PLOTS_CACHE_DIR)) {
-        dir.create(PLOTS_CACHE_DIR, recursive = TRUE, showWarnings = FALSE)
+pandora_ensure_private_dir <- function(path, mode = "2770", fallback_mode = "0770") {
+    if (is.null(path) || !is.character(path) || length(path) != 1L || is.na(path) || !nzchar(path)) {
+        return(invisible(FALSE))
     }
-    PLOTS_CACHE_DIR
+    if (!dir.exists(path)) {
+        dir.create(path, recursive = TRUE, showWarnings = FALSE, mode = fallback_mode)
+    }
+    if (dir.exists(path)) {
+        ok <- isTRUE(tryCatch(suppressWarnings(Sys.chmod(path, mode = mode, use_umask = FALSE)), error = function(e) FALSE))
+        if (!ok && !identical(mode, fallback_mode)) {
+            invisible(tryCatch(suppressWarnings(Sys.chmod(path, mode = fallback_mode, use_umask = FALSE)), error = function(e) FALSE))
+        }
+    }
+    invisible(dir.exists(path))
 }
 
-resolve_plots_cache_dir <- function() {
+pandora_resolve_runtime_dir <- function() {
+    env_rt <- trimws(Sys.getenv("PANDORA_RUNTIME_PATH", unset = ""))
+    if (nzchar(env_rt)) {
+        return(sub("/+$", "", env_rt))
+    }
+    cfg_rt <- tryCatch({
+        v <- pandoraConfig$storage$runtime_path
+        if (is.null(v) || length(v) < 1L || is.na(v[1L])) "" else trimws(as.character(v[1L]))
+    }, error = function(e) "")
+    if (nzchar(cfg_rt) && !identical(cfg_rt, "PLACEHOLDER")) {
+        return(sub("/+$", "", cfg_rt))
+    }
+    data_path <- tryCatch({
+        v <- pandoraConfig$storage$local$data_path
+        if (is.null(v) || length(v) < 1L || is.na(v[1L])) "" else trimws(as.character(v[1L]))
+    }, error = function(e) "")
+    if (nzchar(data_path) && !identical(data_path, "PLACEHOLDER")) {
+        parent_dir <- dirname(sub("/+$", "", data_path))
+        cand_rt <- file.path(parent_dir, "runtime")
+        if ((dir.exists(cand_rt) && file.access(cand_rt, 2) == 0) ||
+            (dir.exists(parent_dir) && file.access(parent_dir, 2) == 0)) {
+            return(cand_rt)
+        }
+    }
+    file.path(normalizePath(file.path(getwd(), ".."), mustWork = FALSE), "runtime")
+}
+
+.pandora_secret_env <- new.env(parent = emptyenv())
+
+pandora_cache_secret <- function() {
+    cfg_sec <- tryCatch({
+        v <- pandoraConfig$secret
+        if (is.null(v) || length(v) < 1L || is.na(v[1L])) "" else trimws(as.character(v[1L]))
+    }, error = function(e) "")
+    if (nzchar(cfg_sec) && !identical(cfg_sec, "SECRET_PLACEHOLDER") && !identical(cfg_sec, "PLACEHOLDER")) {
+        return(cfg_sec)
+    }
+    if (!base::exists("ephemeral", envir = .pandora_secret_env, inherits = FALSE)) {
+        raw_b <- tryCatch(
+            openssl::rand_bytes(32L),
+            error = function(e) {
+                con <- file("/dev/urandom", "rb")
+                on.exit(close(con), add = TRUE)
+                readBin(con, "raw", n = 32L)
+            }
+        )
+        base::assign("ephemeral", paste(sprintf("%02x", as.integer(raw_b)), collapse = ""), envir = .pandora_secret_env)
+    }
+    base::get("ephemeral", envir = .pandora_secret_env, inherits = FALSE)
+}
+
+TEMP_DIR <- pandora_resolve_runtime_dir()
+PLOTS_CACHE_DIR <- file.path(TEMP_DIR, "plots_cache")
+UPTIME_PID <- file.path(TEMP_DIR, paste0("uptime_", SERVER_NAME, ".pid"))
+
+get_plots_cache_dir <- function(uid = NULL) {
+    eff_uid <- if (!is.null(uid)) uid else getOption("pandora.current_uid", NULL)
+    uid_int <- if (!is.null(eff_uid) && length(eff_uid) >= 1L) suppressWarnings(as.integer(eff_uid[1L])) else NA_integer_
+    target_dir <- if (!is.na(uid_int) && uid_int > 0L) {
+        file.path(PLOTS_CACHE_DIR, paste0("uid_", uid_int))
+    } else {
+        PLOTS_CACHE_DIR
+    }
+    pandora_ensure_private_dir(target_dir, mode = "2770", fallback_mode = "0770")
+    target_dir
+}
+
+resolve_plots_cache_dir <- function(uid = NULL) {
     if (exists("get_plots_cache_dir", mode = "function")) {
-        return(get_plots_cache_dir())
+        return(get_plots_cache_dir(uid = uid))
     }
     if (exists("PLOTS_CACHE_DIR", inherits = TRUE)) {
         d <- base::get("PLOTS_CACHE_DIR", inherits = TRUE)
-        if (!dir.exists(d)) {
-            dir.create(d, recursive = TRUE, showWarnings = FALSE)
-        }
+        pandora_ensure_private_dir(d, mode = "2770", fallback_mode = "0770")
         return(d)
     }
     tempdir(check = TRUE)
@@ -95,7 +165,10 @@ source("server/includes/functions/database.R")
 source("server/includes/functions/user_logger.R")
 
 create_directory(TEMP_DIR)
-create_directory(PLOTS_CACHE_DIR)
+for (.rt_sub in c("downloads", "plots_cache", "locks", "cron_data", "extract")) {
+    pandora_ensure_private_dir(file.path(TEMP_DIR, .rt_sub), mode = "2770", fallback_mode = "0770")
+}
+rm(.rt_sub)
 
 ## local or remote
 WORKING_MODE <- get_working_mode(pandoraConfig)

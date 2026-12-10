@@ -48,7 +48,7 @@ buildSurvivalFoldIds <- function(train_event, train_groups = NULL, n_obs = lengt
 
 #' @title Prepare leak-free survival training design matrix & preprocessing pipeline
 #' @keywords internal
-prepareSurvivalTrainDesign <- function(train_df, features, outcome_col, time_col, preProcess = NULL) {
+prepareSurvivalTrainDesign <- function(train_df, features, outcome_col, time_col, preProcess = NULL, batch_spec = NULL) {
     raw_pred_cols <- setdiff(intersect(as.character(features), names(train_df)), c(outcome_col, time_col))
     if (length(raw_pred_cols) == 0L) {
         stop("No valid predictor columns available for survival modeling")
@@ -71,6 +71,20 @@ prepareSurvivalTrainDesign <- function(train_df, features, outcome_col, time_col
         stop("All predictor columns are non-finite/all-NA in training partition")
     }
 
+    has_batch <- !is.null(batch_spec) && isTRUE(batch_spec$enabled)
+    bs_local <- NULL
+    if (has_batch) {
+        tr_keys <- sprintf("tr_%d", seq_len(nrow(X_raw)))
+        rownames(X_raw) <- tr_keys
+        bs_local <- batch_spec
+        if (!is.null(bs_local$meta_lookup) && is.data.frame(bs_local$meta_lookup) && nrow(bs_local$meta_lookup) == nrow(X_raw)) {
+            rownames(bs_local$meta_lookup) <- tr_keys
+        } else if (!is.null(bs_local$meta_df) && is.data.frame(bs_local$meta_df) && nrow(bs_local$meta_df) == nrow(X_raw)) {
+            bs_local$meta_lookup <- bs_local$meta_df
+            rownames(bs_local$meta_lookup) <- tr_keys
+        }
+    }
+
     pp_split <- if (exists("splitPreProcessMethods", mode = "function")) {
         splitPreProcessMethods(preProcess)
     } else {
@@ -87,8 +101,8 @@ prepareSurvivalTrainDesign <- function(train_df, features, outcome_col, time_col
 
     fold_pp <- NULL
     X_proc <- X_raw
-    if (length(pp_split$all) > 0L) {
-        fold_res <- pandoraFitFoldPP(X_raw, y = NULL, pp_split = pp_split)
+    if (length(pp_split$all) > 0L || has_batch) {
+        fold_res <- pandoraFitFoldPP(X_raw, y = NULL, pp_split = pp_split, batch_spec = bs_local)
         X_proc <- as.data.frame(fold_res$x_proc, stringsAsFactors = FALSE, check.names = FALSE)
         fold_pp <- fold_res$fold_pp
     }
@@ -147,8 +161,13 @@ prepareSurvivalTrainDesign <- function(train_df, features, outcome_col, time_col
 }
 
 #' @title Fit one of the 4 built-in Cox survival engines (coxnet_lasso, coxnet_elastic, coxnet_ridge, coxph)
-trainSurvivalModel <- function(train_df, model_name, outcome_col, time_col, features, preProcess = NULL, groupVec = NULL, timeout_sec = 300) {
+trainSurvivalModel <- function(train_df, model_name, outcome_col, time_col, features, preProcess = NULL, groupVec = NULL, timeout_sec = 300, batch_spec = NULL) {
     results <- list(status = FALSE, data = NULL)
+    tr_batch_meta <- NULL
+    on.exit({
+        batch_spec <- NULL
+        tr_batch_meta <- NULL
+    }, add = TRUE)
     t_start <- Sys.time()
 
     if (!isSurvivalEngine(model_name)) {
@@ -168,7 +187,7 @@ trainSurvivalModel <- function(train_df, model_name, outcome_col, time_col, feat
     }
 
     design <- tryCatch(
-        prepareSurvivalTrainDesign(train_df, features, outcome_col, time_col, preProcess = preProcess),
+        prepareSurvivalTrainDesign(train_df, features, outcome_col, time_col, preProcess = preProcess, batch_spec = batch_spec),
         error = function(e) e
     )
     if (inherits(design, "error")) {
@@ -288,10 +307,15 @@ trainSurvivalModel <- function(train_df, model_name, outcome_col, time_col, feat
                 if (length(screened) == 0L) screened <- ordered_feats[1L]
 
                 fit_coxph_safe <- function(cand_feats) {
+                    cand_feats <- as.character(cand_feats)
+                    if (length(cand_feats) == 0L || any(is.na(cand_feats) | !grepl("^[A-Za-z0-9_.]+$", cand_feats)) || !all(cand_feats %in% colnames(X_df))) {
+                        return(NULL)
+                    }
                     df_sub <- X_df[, cand_feats, drop = FALSE]
                     df_sub$.surv_time <- train_time
                     df_sub$.surv_event <- train_event
-                    frm <- stats::as.formula(paste0("survival::Surv(.surv_time, .surv_event) ~ ", paste(paste0("`", cand_feats, "`"), collapse = " + ")))
+                    rhs_expr <- Reduce(function(a, b) call("+", a, b), lapply(cand_feats, as.name))
+                    frm <- stats::as.formula(bquote(survival::Surv(.surv_time, .surv_event) ~ .(rhs_expr)), env = environment())
                     has_sep <- FALSE
                     cph <- tryCatch(
                         withCallingHandlers(
@@ -322,7 +346,10 @@ trainSurvivalModel <- function(train_df, model_name, outcome_col, time_col, feat
                     df_sub <- X_df[, screened, drop = FALSE]
                     df_sub$.surv_time <- train_time
                     df_sub$.surv_event <- train_event
-                    frm <- stats::as.formula(paste0("survival::Surv(.surv_time, .surv_event) ~ `", screened[1L], "`"))
+                    if (is.na(screened[1L]) || !grepl("^[A-Za-z0-9_.]+$", screened[1L]) || !(screened[1L] %in% colnames(X_df))) {
+                        stop("Invalid feature column identifier for survival formula")
+                    }
+                    frm <- stats::as.formula(bquote(survival::Surv(.surv_time, .surv_event) ~ .(as.name(screened[1L]))), env = environment())
                     cph_fit <- suppressWarnings(survival::coxph(frm, data = df_sub, ties = "efron", control = survival::coxph.control(iter.max = 50)))
                 }
 
@@ -387,7 +414,12 @@ trainSurvivalModel <- function(train_df, model_name, outcome_col, time_col, feat
     )
 
     # Compute strictly training-partition linear predictor & median cutpoint
-    tr_pred <- predictSurvivalModel(fit_obj, train_df)
+    tr_batch_meta <- if (!is.null(batch_spec) && isTRUE(batch_spec$enabled)) {
+        if (!is.null(batch_spec$meta_lookup)) batch_spec$meta_lookup else batch_spec$meta_df
+    } else {
+        NULL
+    }
+    tr_pred <- predictSurvivalModel(fit_obj, train_df, batch_meta = tr_batch_meta)
     if (!isTRUE(tr_pred$status)) {
         results$data <- tr_pred$error %||% "Failed predicting survival risk on training set"
         return(results)
@@ -407,7 +439,7 @@ trainSurvivalModel <- function(train_df, model_name, outcome_col, time_col, feat
 }
 
 #' @title Predict linear predictor risk scores for a fitted PANDORA survival model
-predictSurvivalModel <- function(survivalFitObj, newdata) {
+predictSurvivalModel <- function(survivalFitObj, newdata, batch_meta = NULL) {
     results <- list(status = FALSE, type = "risk", predictions = NULL, riskGroup = NULL, riskMedianTrain = NULL, error = NULL)
     if (is.null(survivalFitObj) || !isTRUE(survivalFitObj$isSurvival)) {
         results$error <- "Invalid survival model object"
@@ -426,8 +458,16 @@ predictSurvivalModel <- function(survivalFitObj, newdata) {
         cur[[cn]] <- if (is.numeric(v)) as.numeric(v) else suppressWarnings(as.numeric(as.character(v)))
     }
 
+    ml <- NULL
+    if (!is.null(batch_meta) && is.data.frame(batch_meta) && nrow(batch_meta) == nrow(cur)) {
+        te_keys <- sprintf("te_%d", seq_len(nrow(cur)))
+        rownames(cur) <- te_keys
+        ml <- batch_meta
+        rownames(ml) <- te_keys
+    }
+
     if (!is.null(survivalFitObj$foldPP) && exists("pandoraApplyFoldPP", mode = "function")) {
-        cur <- pandoraApplyFoldPP(cur, survivalFitObj$foldPP)
+        cur <- pandoraApplyFoldPP(cur, survivalFitObj$foldPP, meta_lookup = ml)
     } else if (!is.null(survivalFitObj$pandora_assay_fit) && exists("pandoraAssayTransformApply", mode = "function")) {
         cur <- pandoraAssayTransformApply(cur, survivalFitObj$pandora_assay_fit)
     }
@@ -481,14 +521,14 @@ predictSurvivalModel <- function(survivalFitObj, newdata) {
 }
 
 #' @title Compute survival evaluation metrics using strictly training-median dichotomization
-computeSurvivalMetrics <- function(survivalFitObj, train_df, test_df, outcome_col, time_col) {
+computeSurvivalMetrics <- function(survivalFitObj, train_df, test_df, outcome_col, time_col, train_batch_meta = NULL, test_batch_meta = NULL) {
     tr_ev <- as.integer(suppressWarnings(as.numeric(as.character(train_df[[outcome_col]]))))
     tr_tm <- suppressWarnings(as.numeric(as.character(train_df[[time_col]])))
     te_ev <- as.integer(suppressWarnings(as.numeric(as.character(test_df[[outcome_col]]))))
     te_tm <- suppressWarnings(as.numeric(as.character(test_df[[time_col]])))
 
-    tr_pred <- predictSurvivalModel(survivalFitObj, train_df)$predictions
-    te_pred <- predictSurvivalModel(survivalFitObj, test_df)$predictions
+    tr_pred <- predictSurvivalModel(survivalFitObj, train_df, batch_meta = train_batch_meta)$predictions
+    te_pred <- predictSurvivalModel(survivalFitObj, test_df, batch_meta = test_batch_meta)$predictions
 
     risk_med <- survivalFitObj$riskMedianTrain
     if (is.null(risk_med) || !is.finite(risk_med)) {
