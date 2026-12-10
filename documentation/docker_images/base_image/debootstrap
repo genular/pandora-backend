@@ -26,25 +26,27 @@ while [ $# -gt 0 ] && [[ "$1" == -* ]]; do
 	shift
 done
 
-suite="$1"
+suite="${1:-}"
 if [ -z "$suite" ]; then
 	echo >&2 "error: suite is missing"
 	echo >&2
 	usage
 fi
-shift
-
-FRESH_START="$1"
-if [ -z "$FRESH_START" ]; then
-	FRESH_START=n
+if ! [[ "$suite" =~ ^[a-z0-9-]+$ ]]; then
+	echo >&2 "error: invalid Debian suite name: $suite"
+	exit 1
 fi
 shift
 
-GITHUB_PAT="$1"
-if [ -z "$GITHUB_PAT" ]; then
-	GITHUB_PAT=n
+FRESH_START="${1:-n}"
+if [ $# -gt 0 ]; then
+	shift
 fi
-shift
+
+GITHUB_PAT="${1:-n}"
+if [ $# -gt 0 ]; then
+	shift
+fi
 
 # get path to "chroot" in our current PATH
 chrootPath="$(type -P chroot || :)"
@@ -56,19 +58,22 @@ fi
 
 mount_paths(){
 	echo "START => mount_paths"
-	sudo mount --bind /dev     ${rootfsDir}/dev
-	sudo mount --bind /dev/pts ${rootfsDir}/dev/pts
-	sudo mount --bind /proc    ${rootfsDir}/proc
-	sudo mount --bind /sys     ${rootfsDir}/sys
+	sudo mount --bind /dev     "${rootfsDir}/dev"
+	sudo mount --bind /dev/pts "${rootfsDir}/dev/pts"
+	sudo mount --bind /proc    "${rootfsDir}/proc"
+	sudo mount --bind /sys     "${rootfsDir}/sys"
 }
 
 unmount_paths(){
 	echo "START => unmount_paths"
-	sudo mount | grep -qs ${rootfsDir}/dev 	    && sudo umount -lf ${rootfsDir}/dev
-	sudo mount | grep -qs ${rootfsDir}/dev/pts  && sudo umount -lf ${rootfsDir}/dev/pts
-	sudo mount | grep -qs ${rootfsDir}/proc     && sudo umount -lf ${rootfsDir}/proc
-	sudo mount | grep -qs ${rootfsDir}/sys      && sudo umount -lf ${rootfsDir}/sys
+	local mp
+	for mp in "${rootfsDir}/dev/pts" "${rootfsDir}/dev" "${rootfsDir}/proc" "${rootfsDir}/sys"; do
+		if [ -d "$mp" ] && sudo mountpoint -q "$mp" 2>/dev/null; then
+			sudo umount -lf "$mp" || true
+		fi
+	done
 }
+trap unmount_paths EXIT
 
 rootfs_chroot() {
 	# "chroot" doesn't set PATH, so we need to set it explicitly to something our new debootstrap chroot can use appropriately!
@@ -135,25 +140,25 @@ ff02::1		ip6-allnodes
 ff02::2		ip6-allrouters
 __EOS__
 
-cat > "$rootfsDir/etc/apt/sources.list" << '__EOS__'
+cat > "$rootfsDir/etc/apt/sources.list" << __EOS__
 #------------------------------------------------------------------------------#
 #                   OFFICIAL DEBIAN REPOS                    
 #------------------------------------------------------------------------------#
 
-deb http://deb.debian.org/debian stable main contrib non-free
-deb-src http://deb.debian.org/debian stable main contrib non-free
+deb http://deb.debian.org/debian ${suite} main contrib non-free
+deb-src http://deb.debian.org/debian ${suite} main contrib non-free
 
-deb http://deb.debian.org/debian-security  stable-security main contrib non-free
-deb-src http://deb.debian.org/debian-security  stable-security main contrib non-free
+deb http://deb.debian.org/debian-security  ${suite}-security main contrib non-free
+deb-src http://deb.debian.org/debian-security  ${suite}-security main contrib non-free
 
-deb http://deb.debian.org/debian stable-updates main contrib non-free
-deb-src http://deb.debian.org/debian stable-updates main contrib non-free
+deb http://deb.debian.org/debian ${suite}-updates main contrib non-free
+deb-src http://deb.debian.org/debian ${suite}-updates main contrib non-free
 
 ###### Debian Main Repos
-#deb https://deb.debian.org/debian/ stable main
-#deb-src https://deb.debian.org/debian/ stable main
-#deb https://deb.debian.org/debian/ stable-updates main
-#deb-src https://deb.debian.org/debian/ stable-updates main
+#deb https://deb.debian.org/debian/ ${suite} main
+#deb-src https://deb.debian.org/debian/ ${suite} main
+#deb https://deb.debian.org/debian/ ${suite}-updates main
+#deb-src https://deb.debian.org/debian/ ${suite}-updates main
 __EOS__
 
 ( rootfs_chroot /bin/sh << '__EOS__'
@@ -490,6 +495,9 @@ echo "Installation of advanced dependencies START"
 	    mysql -e "CREATE USER IF NOT EXISTS '${MAINDB}'@'localhost' IDENTIFIED BY '${PASSWDDB_SQL}';"
 	    mysql -e "ALTER USER '${MAINDB}'@'localhost' IDENTIFIED BY '${PASSWDDB_SQL}';"
 	    mysql -e "GRANT ALL PRIVILEGES ON ${MAINDB}.* TO '${MAINDB}'@'localhost';"
+	    mysql -e "CREATE USER IF NOT EXISTS '${MAINDB}'@'127.0.0.1' IDENTIFIED BY '${PASSWDDB_SQL}';"
+	    mysql -e "ALTER USER '${MAINDB}'@'127.0.0.1' IDENTIFIED BY '${PASSWDDB_SQL}';"
+	    mysql -e "GRANT ALL PRIVILEGES ON ${MAINDB}.* TO '${MAINDB}'@'127.0.0.1';"
 	    mysql -e "DELETE FROM mysql.user WHERE User='${MAINDB}' AND Host NOT IN ('localhost', '127.0.0.1', '::1');"
 	    mysql -e "FLUSH PRIVILEGES;"
 
@@ -501,6 +509,9 @@ echo "Installation of advanced dependencies START"
 	    MYSQL_PWD="${rootpasswd}" mysql -uroot -e "CREATE USER IF NOT EXISTS '${MAINDB}'@'localhost' IDENTIFIED BY '${PASSWDDB_SQL}';"
 	    MYSQL_PWD="${rootpasswd}" mysql -uroot -e "ALTER USER '${MAINDB}'@'localhost' IDENTIFIED BY '${PASSWDDB_SQL}';"
 	    MYSQL_PWD="${rootpasswd}" mysql -uroot -e "GRANT ALL PRIVILEGES ON ${MAINDB}.* TO '${MAINDB}'@'localhost';"
+	    MYSQL_PWD="${rootpasswd}" mysql -uroot -e "CREATE USER IF NOT EXISTS '${MAINDB}'@'127.0.0.1' IDENTIFIED BY '${PASSWDDB_SQL}';"
+	    MYSQL_PWD="${rootpasswd}" mysql -uroot -e "ALTER USER '${MAINDB}'@'127.0.0.1' IDENTIFIED BY '${PASSWDDB_SQL}';"
+	    MYSQL_PWD="${rootpasswd}" mysql -uroot -e "GRANT ALL PRIVILEGES ON ${MAINDB}.* TO '${MAINDB}'@'127.0.0.1';"
 	    MYSQL_PWD="${rootpasswd}" mysql -uroot -e "DELETE FROM mysql.user WHERE User='${MAINDB}' AND Host NOT IN ('localhost', '127.0.0.1', '::1');"
 	    MYSQL_PWD="${rootpasswd}" mysql -uroot -e "FLUSH PRIVILEGES;"
 	    unset rootpasswd

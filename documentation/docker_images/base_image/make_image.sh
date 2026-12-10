@@ -1,9 +1,13 @@
 #!/bin/bash
+set -euo pipefail
 
 # Script to create a base Docker image for Genular
 
 # Whether to start fresh, set 'y' to clean and start over
-FRESH_START='y'
+FRESH_START="${FRESH_START:-y}"
+
+# Pin Debian suite (override with DEBIAN_SUITE=trixie etc. when intentionally upgrading)
+DEBIAN_SUITE="${DEBIAN_SUITE:-bookworm}"
 
 # Define image name and working directory
 IMAGE_NAME="genular"
@@ -13,16 +17,17 @@ DATE_TAG=$(date +%Y_%m_%d) # Tag image with current date
 # Root filesystem directory for the Docker image
 ROOT_FS="${WORKING_DIR}/images/${IMAGE_NAME}"
 
-# GitHub Personal Access Token for private repositories access, passed as first script argument
-GITHUB_PAT=$1
+# Optional GitHub Personal Access Token for private repositories access, passed as first script argument
+GITHUB_PAT="${1:-n}"
 
-# Function to clean up mount points on script exit
+# Function to clean up mount points on script exit (unmount dev/pts before dev)
 function cleanup {
-    # Unmount all mounted points to avoid any lock
-    sudo mount | grep -qs "${ROOT_FS}/dev" && sudo umount -lf "${ROOT_FS}/dev"
-    sudo mount | grep -qs "${ROOT_FS}/dev/pts" && sudo umount -lf "${ROOT_FS}/dev/pts"
-    sudo mount | grep -qs "${ROOT_FS}/proc" && sudo umount -lf "${ROOT_FS}/proc"
-    sudo mount | grep -qs "${ROOT_FS}/sys" && sudo umount -lf "${ROOT_FS}/sys"
+    local mp
+    for mp in "${ROOT_FS}/dev/pts" "${ROOT_FS}/dev" "${ROOT_FS}/proc" "${ROOT_FS}/sys"; do
+        if [ -d "$mp" ] && sudo mountpoint -q "$mp" 2>/dev/null; then
+            sudo umount -lf "$mp" || true
+        fi
+    done
     echo "Cleanup complete: all mount points unmounted."
 }
 # Trap EXIT signal to ensure cleanup is called on script exit
@@ -41,15 +46,19 @@ if [ -f "./images/${IMAGE_NAME}_$DATE_TAG.tar" ]; then
 fi
 
 
-## Build stable debian image currently (stretch/Debian 9) - new stable version 11.5
-build_command="sudo ./debootstrap $ROOT_FS stable $FRESH_START $GITHUB_PAT"
+## Build pinned Debian base image (default: bookworm / Debian 12)
+env_args=()
+for pass_var in MYSQL_ROOT_PASSWORD MYSQL_APP_PASSWORD TZ; do
+    if [ -n "${!pass_var:-}" ]; then
+        env_args+=("${pass_var}=${!pass_var}")
+    fi
+done
 
-echo "Building base docker image: "
-eval $build_command
-
+echo "Building base docker image (suite=${DEBIAN_SUITE}):"
+sudo "${env_args[@]}" ./debootstrap "$ROOT_FS" "$DEBIAN_SUITE" "$FRESH_START" "$GITHUB_PAT"
 
 echo "File-system size:"
-sudo du -h --summarize $ROOT_FS
+sudo du -h --summarize "$ROOT_FS"
 
 if [ -d "./images/${IMAGE_NAME}" ]; then
 	## Create archive with Debian base system.
