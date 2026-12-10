@@ -158,6 +158,131 @@ sq_escape() {
     printf '%s' "$1" | tr -d '\r\n' | sed "s/'/'\\\\''/g"
 }
 
+ZONEINFO_DIR="${PANDORA_ZONEINFO_DIR:-/usr/share/zoneinfo}"
+ZONEINFO_DIR="${ZONEINFO_DIR%/}"
+LOCALTIME_PATH="${PANDORA_LOCALTIME_PATH:-/etc/localtime}"
+TIMEZONE_FILE="${PANDORA_TIMEZONE_FILE:-/etc/timezone}"
+
+normalize_tz_id() {
+    local cand="$1"
+    cand="$(printf '%s' "$cand" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    if [ -z "$cand" ] || [ "$cand" = ":/etc/localtime" ] || [ "$cand" = "/etc/localtime" ]; then
+        return 1
+    fi
+    cand="${cand#:}"
+    cand="${cand#"${ZONEINFO_DIR}/"}"
+    cand="${cand#posix/}"
+    cand="${cand#right/}"
+    cand="${cand#/}"
+    cand="${cand%/}"
+    if [ -z "$cand" ] || [[ "$cand" == *".."* ]] || ! [[ "$cand" =~ ^[A-Za-z0-9._+/=-]{1,64}$ ]]; then
+        return 1
+    fi
+    if [ -f "${ZONEINFO_DIR}/${cand}" ]; then
+        printf '%s' "$cand"
+        return 0
+    fi
+    return 1
+}
+
+detect_system_timezone() {
+    local cand target zi_real lt_size f rel fallback_etc=""
+
+    if [ -n "${TZ:-}" ]; then
+        if cand="$(normalize_tz_id "$TZ")"; then
+            printf '%s' "$cand"
+            return 0
+        fi
+    fi
+
+    zi_real="$(readlink -f "$ZONEINFO_DIR" 2>/dev/null || printf '%s' "$ZONEINFO_DIR")"
+    zi_real="${zi_real%/}"
+
+    if [ -L "$LOCALTIME_PATH" ]; then
+        target="$(readlink -f "$LOCALTIME_PATH" 2>/dev/null || true)"
+        if [ -n "$target" ] && [[ "$target" == "${zi_real}/"* ]]; then
+            if cand="$(normalize_tz_id "${target#"${zi_real}/"}")"; then
+                printf '%s' "$cand"
+                return 0
+            fi
+        fi
+    fi
+
+    if [ -r "$TIMEZONE_FILE" ]; then
+        cand="$(head -n 1 "$TIMEZONE_FILE" 2>/dev/null || true)"
+        if cand="$(normalize_tz_id "$cand")"; then
+            if [ ! -f "$LOCALTIME_PATH" ] || cmp -s "$LOCALTIME_PATH" "${ZONEINFO_DIR}/${cand}" 2>/dev/null; then
+                printf '%s' "$cand"
+                return 0
+            fi
+        fi
+    fi
+
+    if [ -f "$LOCALTIME_PATH" ] && [ -r "$LOCALTIME_PATH" ] && [ -d "$zi_real" ]; then
+        lt_size="$(wc -c < "$LOCALTIME_PATH" 2>/dev/null | tr -d '[:space:]' || true)"
+        if [[ "$lt_size" =~ ^[0-9]+$ ]] && [ "$lt_size" -gt 0 ]; then
+            while IFS= read -r f; do
+                rel="${f#"${zi_real}/"}"
+                case "$rel" in
+                    posix/*|right/*|localtime|posixrules|*.tab|*.zi|*.list|+VERSION)
+                        continue
+                        ;;
+                esac
+                if cmp -s "$LOCALTIME_PATH" "$f" 2>/dev/null; then
+                    if cand="$(normalize_tz_id "$rel")"; then
+                        case "$cand" in
+                            Etc/*|*[!/]*)
+                                if [[ "$cand" == */* ]] && [[ "$cand" != Etc/* ]]; then
+                                    printf '%s' "$cand"
+                                    return 0
+                                elif [ -z "$fallback_etc" ]; then
+                                    fallback_etc="$cand"
+                                fi
+                                ;;
+                        esac
+                    fi
+                fi
+            done < <(find "$zi_real" -type f -size "${lt_size}c" 2>/dev/null | LC_ALL=C sort)
+            if [ -n "$fallback_etc" ]; then
+                printf '%s' "$fallback_etc"
+                return 0
+            fi
+        fi
+    fi
+
+    printf 'UTC'
+}
+
+is_mountpoint_entry() {
+    local target="$1"
+    [ -r /proc/mounts ] && awk -v t="$target" '$2 == t { found = 1 } END { exit !found }' /proc/mounts
+}
+
+RESOLVED_TZ="$(detect_system_timezone)"
+export TZ="$RESOLVED_TZ"
+
+# Sync container /etc/localtime and /etc/timezone only when NOT bind-mounted from the host (never mutate host mounts)
+if [ -z "$OUT_ROOT" ] && [ "$(id -u)" -eq 0 ] && [ -f "${ZONEINFO_DIR}/${RESOLVED_TZ}" ]; then
+    if ! is_mountpoint_entry "$LOCALTIME_PATH"; then
+        if [ ! -e "$LOCALTIME_PATH" ] || ! cmp -s "$LOCALTIME_PATH" "${ZONEINFO_DIR}/${RESOLVED_TZ}" 2>/dev/null; then
+            ln -sfn "${ZONEINFO_DIR}/${RESOLVED_TZ}" "$LOCALTIME_PATH" 2>/dev/null || true
+        fi
+    fi
+    if ! is_mountpoint_entry "$TIMEZONE_FILE"; then
+        current_tz_file="$(head -n 1 "$TIMEZONE_FILE" 2>/dev/null | tr -d '\r\n' || true)"
+        if [ "$current_tz_file" != "$RESOLVED_TZ" ]; then
+            printf '%s\n' "$RESOLVED_TZ" > "$TIMEZONE_FILE" 2>/dev/null || true
+            chmod 0644 "$TIMEZONE_FILE" 2>/dev/null || true
+        fi
+    fi
+    # Remove legacy hardcoded image-build timezone entry if inherited from an older base image
+    for renv in /etc/R/Renviron /usr/local/lib/R/etc/Renviron /home/genular/.Renviron; do
+        if [ -f "$renv" ] && [ -w "$renv" ] && grep -qx 'TZ="Europe/Amsterdam"' "$renv" 2>/dev/null; then
+            sed -i '/^TZ="Europe\/Amsterdam"$/d' "$renv" 2>/dev/null || true
+        fi
+    done
+fi
+
 # Port allocation contract shared byte-for-byte with ecosystem.config(.example).js:
 #   build_ports <count> <overflow_base> [legacy_ports...]
 build_ports() {
@@ -392,10 +517,11 @@ fi
     done
 } | write_atomic "${OUT_ROOT}/etc/php/8.2/fpm/pool.d/zz-pandora.conf" 0644 "root:root"
 
-# 3. /etc/php/8.2/fpm/conf.d/99-pandora.ini
+# 3. /etc/php/8.2/fpm/conf.d/99-pandora.ini (and PHP CLI timezone drop-in)
 cat <<__PHP_INI__ | write_atomic "${OUT_ROOT}/etc/php/8.2/fpm/conf.d/99-pandora.ini" 0644 "root:root"
-; Managed by configure_runtime_pool.sh (detected: ${MEM_GIB} GiB RAM, ${CPU_COUNT} CPUs)
+; Managed by configure_runtime_pool.sh (detected: ${MEM_GIB} GiB RAM, ${CPU_COUNT} CPUs, TZ=${RESOLVED_TZ})
 ; PANDORA hardened PHP-FPM defaults & OPcache tuning
+date.timezone = "$(sanitize_fpm_value "$RESOLVED_TZ")"
 display_errors = Off
 display_startup_errors = Off
 expose_php = Off
@@ -420,11 +546,19 @@ opcache.revalidate_freq = 2
 opcache.validate_timestamps = 1
 __PHP_INI__
 
+if [ -n "$OUT_ROOT" ] || [ -d /etc/php/8.2/cli/conf.d ]; then
+    cat <<__PHP_CLI_TZ__ | write_atomic "${OUT_ROOT}/etc/php/8.2/cli/conf.d/99-pandora-tz.ini" 0644 "root:root"
+; Managed by configure_runtime_pool.sh
+date.timezone = "$(sanitize_fpm_value "$RESOLVED_TZ")"
+__PHP_CLI_TZ__
+fi
+
 # 4. /etc/mysql/mariadb.conf.d/99-pandora-tuning.cnf
 cat <<__MYSQL_CNF__ | write_atomic "${OUT_ROOT}/etc/mysql/mariadb.conf.d/99-pandora-tuning.cnf" 0644 "root:root"
-# Managed by configure_runtime_pool.sh (detected: ${MEM_GIB} GiB RAM, ${CPU_COUNT} CPUs)
+# Managed by configure_runtime_pool.sh (detected: ${MEM_GIB} GiB RAM, ${CPU_COUNT} CPUs, TZ=${RESOLVED_TZ})
 [mysqld]
 bind-address = 127.0.0.1
+default-time-zone = 'SYSTEM'
 general_log = 0
 query_cache_type = 0
 query_cache_size = 0
@@ -438,10 +572,11 @@ __MYSQL_CNF__
 
 # 5. /etc/cron.d/genular
 {
-    printf '# Managed by configure_runtime_pool.sh (detected: %s GiB RAM, %s CPUs)\n' "$MEM_GIB" "$CPU_COUNT"
+    printf '# Managed by configure_runtime_pool.sh (detected: %s GiB RAM, %s CPUs, TZ=%s)\n' "$MEM_GIB" "$CPU_COUNT" "$RESOLVED_TZ"
     printf '# /etc/cron.d/genular: multi-slot crontab fragment for genular\n'
     printf 'SHELL=/bin/bash\n'
     printf 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n'
+    printf 'TZ=%s\n' "$RESOLVED_TZ"
     printf 'OPENBLAS_NUM_THREADS=1\n'
     printf 'OMP_NUM_THREADS=1\n'
     printf 'MKL_NUM_THREADS=1\n'
@@ -500,6 +635,7 @@ UPDATED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 {
     printf '# Managed by configure_runtime_pool.sh (detected: %s GiB RAM, %s CPUs)\n' "$MEM_GIB" "$CPU_COUNT"
     printf "export NODE_ENV='production'\n"
+    printf "export TZ='%s'\n" "$(sq_escape "$RESOLVED_TZ")"
     printf "export PANDORA_RUNTIME_PATH='%s'\n" "$(sq_escape "$RUNTIME_DIR")"
     printf "export PANDORA_ANALYSIS_WORKERS='%s'\n" "$ANALYSIS_WORKERS"
     printf "export PANDORA_PLOTS_FAST_WORKERS='%s'\n" "$PLOTS_FAST_WORKERS"
@@ -526,4 +662,4 @@ UPDATED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
     printf "export R_DATATABLE_NUM_THREADS='2'\n"
 } | write_atomic "${OUT_ROOT}/etc/pandora-pool.env" 0644 "root:root"
 
-echo "[configure_runtime_pool] mem=${MEM_GIB}GiB cpus=${CPU_COUNT} runtime=${RUNTIME_DIR} analysis=${ANALYSIS_WORKERS} plots_fast=${PLOTS_FAST_WORKERS} plots_heavy=${PLOTS_HEAVY_WORKERS} cron_slots=${CRON_SLOTS} php_fpm=${FPM_MAX_CHILDREN} (${FPM_MEMORY_LIMIT}) mariadb_pool=${DB_BUFFER_POOL_SIZE} max_conn=${DB_MAX_CONNECTIONS}"
+echo "[configure_runtime_pool] tz=${RESOLVED_TZ} mem=${MEM_GIB}GiB cpus=${CPU_COUNT} runtime=${RUNTIME_DIR} analysis=${ANALYSIS_WORKERS} plots_fast=${PLOTS_FAST_WORKERS} plots_heavy=${PLOTS_HEAVY_WORKERS} cron_slots=${CRON_SLOTS} php_fpm=${FPM_MAX_CHILDREN} (${FPM_MEMORY_LIMIT}) mariadb_pool=${DB_BUFFER_POOL_SIZE} max_conn=${DB_MAX_CONNECTIONS}"

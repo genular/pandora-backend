@@ -30,6 +30,9 @@ if (PHP_SAPI == 'cli-server') {
 }
 require 'vendor/autoload.php';
 
+// Align PHP default timezone dynamically with the host/container OS timezone (or explicit TZ env)
+date_default_timezone_set(\PANDORA\Helpers\Helpers::resolveSystemTimezone());
+
 // Suppress raw error output in HTTP responses; send errors to the configured log instead
 ini_set('display_errors', '0');
 ini_set('display_startup_errors', '0');

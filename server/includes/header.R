@@ -10,6 +10,26 @@ for (.thr_var in c("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
 }
 rm(.thr_var)
 
+## Follow the host/container /etc/localtime symlink when TZ is unset (avoids stale /etc/timezone mismatch)
+.cur_tz <- trimws(Sys.getenv("TZ", unset = ""))
+if (!nzchar(.cur_tz) || identical(.cur_tz, ":/etc/localtime") || identical(.cur_tz, "/etc/localtime")) {
+    .lt_link <- tryCatch(Sys.readlink("/etc/localtime"), error = function(e) NA_character_)
+    if (length(.lt_link) == 1L && !is.na(.lt_link) && nzchar(.lt_link)) {
+        .lt_real <- tryCatch(normalizePath("/etc/localtime", mustWork = FALSE), error = function(e) "")
+        .zi_prefix <- "/usr/share/zoneinfo/"
+        if (startsWith(.lt_real, .zi_prefix)) {
+            .tz_cand <- sub("^(posix|right)/", "", substr(.lt_real, nchar(.zi_prefix) + 1L, nchar(.lt_real)))
+            if (nzchar(.tz_cand) && (.tz_cand %in% OlsonNames())) {
+                Sys.setenv(TZ = .tz_cand)
+            }
+            rm(.tz_cand)
+        }
+        rm(.lt_real, .zi_prefix)
+    }
+    rm(.lt_link)
+}
+rm(.cur_tz)
+
 suppressPackageStartupMessages(require(pacman, quietly = TRUE))
 
 ## Variables defined in this file should be always globally accessible in any other R file/script

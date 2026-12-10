@@ -61,8 +61,9 @@ docker run \
   --memory="16g" \
   --memory-swap="16g" \
   --env IS_DOCKER="true" \
-  --env TZ="Europe/London" \
   --env PANDORA_APP_KEY="base64:REPLACE_WITH_32_BYTE_BASE64_KEY" \
+  --volume /etc/localtime:/etc/localtime:ro \
+  --volume /etc/timezone:/etc/timezone:ro \
   --volume genular_frontend_latest:/var/www/genular/pandora \
   --volume genular_backend_latest:/var/www/genular/pandora-backend \
   --volume genular_data_latest:/mnt/usrdata \
@@ -89,8 +90,9 @@ docker run \
   --memory="16g" \
   --memory-swap="16g" \
   --env IS_DOCKER="true" \
-  --env TZ="Europe/London" \
   --env PANDORA_APP_KEY="base64:REPLACE_WITH_32_BYTE_BASE64_KEY" \
+  --volume /etc/localtime:/etc/localtime:ro \
+  --volume /etc/timezone:/etc/timezone:ro \
   --env SERVER_FRONTEND_URL="http://localhost:4010" \
   --env SERVER_HOMEPAGE_URL="http://localhost:4010" \
   --env SERVER_BACKEND_URL="http://localhost:4011" \
@@ -127,7 +129,7 @@ No extra security environment variables are required for a standalone `http://lo
 | Variable | Default | Scope | Description |
 | :--- | :--- | :--- | :--- |
 | `IS_DOCKER` | `true` | Runtime | Enables Docker-specific storage and runtime handling across PHP-FPM and startup scripts. |
-| `TZ` | `Europe/London` | Runtime | IANA timezone applied to logs, queue timestamps, and cron jobs (e.g., `America/New_York`, `Europe/Berlin`). |
+| `TZ` | Inherited from mounted `/etc/localtime` (fallback `UTC`) | Runtime | Optional IANA timezone override (e.g., `America/New_York`, `Europe/Berlin`). On Linux, mounting `--volume /etc/localtime:/etc/localtime:ro` (and optionally `/etc/timezone:ro`) automatically syncs Nginx, PHP-FPM, PHP CLI, MariaDB, R Plumber workers, and `cron` with the host timezone without setting `TZ`. On macOS/Windows Docker Desktop, pass `--env TZ="..."` if you prefer an explicit override. |
 | `SERVER_FRONTEND_URL` | `http://localhost:3010` | Runtime / build | Public browser URL of the Vue frontend. Triggers frontend rebuild and `composer post-install` together with `SERVER_BACKEND_URL` and `SERVER_HOMEPAGE_URL`. |
 | `SERVER_HOMEPAGE_URL` | `http://localhost:3010` | Runtime / build | Redirect homepage URL embedded in the compiled frontend bundle. |
 | `SERVER_BACKEND_URL` | `http://localhost:3011` | Runtime / build | Browser-reachable URL of the PHP 8.2 backend API (`pandora-backend`). |

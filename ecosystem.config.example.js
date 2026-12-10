@@ -255,8 +255,49 @@ const watchOptions = {
     ignoreInitial: true
 };
 
+function resolveSystemTimezone() {
+    const zoneinfoRoot = "/usr/share/zoneinfo";
+    const normalize = (raw) => {
+        if (!raw || typeof raw !== "string") return null;
+        let cand = raw.trim();
+        if (!cand || cand === ":/etc/localtime" || cand === "/etc/localtime") return null;
+        if (cand.startsWith(":")) cand = cand.slice(1).trim();
+        const prefix = zoneinfoRoot + "/";
+        if (cand.startsWith(prefix)) cand = cand.slice(prefix.length);
+        cand = cand.replace(/^(posix|right)\//, "").replace(/^\/+|\/+$/g, "");
+        if (!cand || cand.includes("..") || !/^[A-Za-z0-9._+\/-]{1,64}$/.test(cand)) return null;
+        try {
+            return fs.statSync(path.join(zoneinfoRoot, cand)).isFile() ? cand : null;
+        } catch (_) {
+            return null;
+        }
+    };
+    const fromEnv = normalize(process.env.TZ);
+    if (fromEnv) return fromEnv;
+    try {
+        if (fs.lstatSync("/etc/localtime").isSymbolicLink()) {
+            const real = fs.realpathSync("/etc/localtime");
+            const fromLink = normalize(real);
+            if (fromLink) return fromLink;
+        }
+    } catch (_) { /* ignore */ }
+    const fromFile = normalize(readTrimmed("/etc/timezone"));
+    if (fromFile) {
+        try {
+            const ltBuf = fs.readFileSync("/etc/localtime");
+            const ziBuf = fs.readFileSync(path.join(zoneinfoRoot, fromFile));
+            if (ltBuf.equals(ziBuf)) return fromFile;
+        } catch (_) {
+            return fromFile;
+        }
+    }
+    return null;
+}
+
+const systemTimezone = resolveSystemTimezone();
 const sharedEnv = {
-    NODE_ENV: process.env.NODE_ENV || "production"
+    NODE_ENV: process.env.NODE_ENV || "production",
+    ...(systemTimezone ? { TZ: systemTimezone } : {})
 };
 
 const threadEnv = {

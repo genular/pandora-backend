@@ -101,8 +101,8 @@ local({
   options(repos = r)
 })
 EOF
-echo 'TZ="Europe/London"' >> ~/.Renviron
-chmod 0600 ~/.Renviron
+# Leave TZ unset in ~/.Renviron so R inherits the host OS timezone (/etc/localtime) automatically
+touch ~/.Renviron && chmod 0600 ~/.Renviron
 
 sudo R CMD javareconf
 ```

@@ -12,6 +12,176 @@ class Helpers {
     /** @var array|null */
     private static $securityConfigCache = null;
 
+    /** @var array<string,string> */
+    private static $localtimeHashTzCache = [];
+
+    /**
+     * Validate and canonicalize a candidate timezone string relative to zoneinfo.
+     */
+    private static function normalizeValidTimezone(string $raw, string $zoneinfoDir): ?string {
+        $cand = trim($raw);
+        if ($cand === '' || $cand === ':/etc/localtime' || $cand === '/etc/localtime') {
+            return null;
+        }
+        if ($cand[0] === ':') {
+            $cand = ltrim(substr($cand, 1));
+        }
+        $ziPrefix = rtrim($zoneinfoDir, '/') . '/';
+        if (strpos($cand, $ziPrefix) === 0) {
+            $cand = substr($cand, strlen($ziPrefix));
+        }
+        foreach (['posix/', 'right/'] as $subPrefix) {
+            if (strpos($cand, $subPrefix) === 0) {
+                $cand = substr($cand, strlen($subPrefix));
+            }
+        }
+        $cand = trim($cand, "/ \t\r\n");
+        if ($cand === '' || strpos($cand, '..') !== false || !preg_match('/^[A-Za-z0-9._+\/-]{1,64}$/', $cand)) {
+            return null;
+        }
+        try {
+            new \DateTimeZone($cand);
+            return $cand;
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    /**
+     * Match a regular-file /etc/localtime (e.g. non-symlink Docker bind mount) against zoneinfo files by size and SHA-256.
+     */
+    private static function matchZoneinfoFileByContent(string $localtimePath, string $zoneinfoDir): ?string {
+        if (!is_file($localtimePath) || !is_readable($localtimePath) || !is_dir($zoneinfoDir)) {
+            return null;
+        }
+        $size = @filesize($localtimePath);
+        $hash = @hash_file('sha256', $localtimePath);
+        if ($size === false || $size <= 0 || $hash === false) {
+            return null;
+        }
+        $cacheKey = $zoneinfoDir . '|' . $hash;
+        if (array_key_exists($cacheKey, self::$localtimeHashTzCache)) {
+            return self::$localtimeHashTzCache[$cacheKey] !== '' ? self::$localtimeHashTzCache[$cacheKey] : null;
+        }
+
+        $ziRoot = rtrim(realpath($zoneinfoDir) ?: $zoneinfoDir, '/');
+        $prefixLen = strlen($ziRoot) + 1;
+        $fallbackEtc = null;
+        $canonicalMatches = [];
+        try {
+            $it = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator($ziRoot, \FilesystemIterator::SKIP_DOTS)
+            );
+            foreach ($it as $entry) {
+                if (!$entry->isFile() || $entry->isLink() || $entry->getSize() !== $size) {
+                    continue;
+                }
+                $rel = substr($entry->getPathname(), $prefixLen);
+                if (
+                    strpos($rel, 'posix/') === 0 ||
+                    strpos($rel, 'right/') === 0 ||
+                    $rel === 'localtime' ||
+                    $rel === 'posixrules' ||
+                    strpos($rel, '.') !== false && strpos($rel, '/') === false
+                ) {
+                    continue;
+                }
+                if (@hash_file('sha256', $entry->getPathname()) !== $hash) {
+                    continue;
+                }
+                $valid = self::normalizeValidTimezone($rel, $ziRoot);
+                if ($valid === null) {
+                    continue;
+                }
+                if (strpos($valid, 'Etc/') === 0 || strpos($valid, '/') === false) {
+                    if ($fallbackEtc === null || strcmp($valid, $fallbackEtc) < 0) {
+                        $fallbackEtc = $valid;
+                    }
+                } else {
+                    $canonicalMatches[] = $valid;
+                }
+            }
+        } catch (\Throwable $e) {
+            return null;
+        }
+        sort($canonicalMatches, SORT_STRING);
+        $resolved = $canonicalMatches[0] ?? $fallbackEtc;
+        self::$localtimeHashTzCache[$cacheKey] = $resolved ?? '';
+        return $resolved;
+    }
+
+    /**
+     * Resolve the active host/container IANA timezone dynamically so PHP follows the host OS clock zone
+     * instead of defaulting to UTC on raw installs or stale image defaults inside Docker.
+     *
+     * Priority: explicit TZ env -> /etc/localtime symlink target -> /etc/timezone (verified against /etc/localtime bytes)
+     * -> /etc/localtime content match against /usr/share/zoneinfo -> php.ini date.timezone -> UTC.
+     */
+    public static function resolveSystemTimezone(
+        string $localtimePath = '/etc/localtime',
+        string $timezoneFile = '/etc/timezone',
+        string $zoneinfoDir = '/usr/share/zoneinfo',
+        ?string $tzOverride = null
+    ): string {
+        $envTz = $tzOverride;
+        if ($envTz === null) {
+            $rawEnv = getenv('TZ');
+            if ($rawEnv !== false && $rawEnv !== '') {
+                $envTz = (string) $rawEnv;
+            } elseif (!empty($_ENV['TZ'])) {
+                $envTz = (string) $_ENV['TZ'];
+            } elseif (!empty($_SERVER['TZ'])) {
+                $envTz = (string) $_SERVER['TZ'];
+            }
+        }
+        if ($envTz !== null && $envTz !== '') {
+            $valid = self::normalizeValidTimezone($envTz, $zoneinfoDir);
+            if ($valid !== null) {
+                return $valid;
+            }
+        }
+
+        $ziReal = rtrim(realpath($zoneinfoDir) ?: $zoneinfoDir, '/') . '/';
+        if (is_link($localtimePath)) {
+            $target = @realpath($localtimePath);
+            if ($target !== false && strpos($target, $ziReal) === 0) {
+                $valid = self::normalizeValidTimezone(substr($target, strlen($ziReal)), $zoneinfoDir);
+                if ($valid !== null) {
+                    return $valid;
+                }
+            }
+        }
+
+        $hasLocaltime = is_file($localtimePath) && is_readable($localtimePath);
+        if (is_readable($timezoneFile)) {
+            $fileTz = trim((string) @file_get_contents($timezoneFile));
+            $valid = self::normalizeValidTimezone($fileTz, $zoneinfoDir);
+            if ($valid !== null) {
+                $ziCandidate = $ziReal . $valid;
+                if (!$hasLocaltime || (is_file($ziCandidate) && @filesize($ziCandidate) === @filesize($localtimePath) && @file_get_contents($ziCandidate) === @file_get_contents($localtimePath))) {
+                    return $valid;
+                }
+            }
+        }
+
+        if ($hasLocaltime) {
+            $matched = self::matchZoneinfoFileByContent($localtimePath, $zoneinfoDir);
+            if ($matched !== null) {
+                return $matched;
+            }
+        }
+
+        if ($tzOverride === null) {
+            $iniTz = (string) ini_get('date.timezone');
+            $valid = self::normalizeValidTimezone($iniTz, $zoneinfoDir);
+            if ($valid !== null) {
+                return $valid;
+            }
+        }
+
+        return 'UTC';
+    }
+
     /**
      * Constructor for the Helpers class.
      * 

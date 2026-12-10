@@ -456,11 +456,7 @@ if [ "${MODS[pandora_cron]}" == y ] || [ "${MODS[pandora_plots]}" == y ] || [ "$
         # Add CRAN mirror to the system-wide Rprofile.site for R configuration
         echo 'local({r <- getOption("repos"); r["CRAN"] <- "https://cloud.r-project.org"; options(repos = r)})' | sudo tee -a "$R_HOME/etc/Rprofile.site" >/dev/null
 
-        # Optionally, manage timezone setting for R in Renviron
-        echo 'TZ="Europe/Amsterdam"' | sudo tee -a "$R_HOME/etc/Renviron" >/dev/null
-        
-        # Optionally, manage timezone setting for R in local user-specific Renviron
-        echo 'TZ="Europe/Amsterdam"' | sudo tee -a "/home/genular/.Renviron" >/dev/null
+        # Leave TZ unset in Renviron so R follows the host OS timezone (/etc/localtime) automatically
 
         # Confirm addition
         echo -e "\e[32m==========> GitHub PAT token and CRAN mirror set in R environment \e[0m"

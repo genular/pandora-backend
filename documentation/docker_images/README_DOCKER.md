@@ -88,7 +88,8 @@ Run the image to verify it works:
 ```bash
 docker run --rm --detach --name genular_latest --tty --interactive \
   --env IS_DOCKER='true' \
-  --env TZ=Europe/London \
+  --volume /etc/localtime:/etc/localtime:ro \
+  --volume /etc/timezone:/etc/timezone:ro \
   --memory=16g \
   --volume genular_frontend_latest:/var/www/genular/pandora \
   --volume genular_backend_latest:/var/www/genular/pandora-backend \
@@ -114,7 +115,8 @@ Prepare the environment and pull the [genular/pandora](https://cloud.docker.com/
 ```bash
 docker run --rm --detach --name genular_latest_custom --tty --interactive \
   --env IS_DOCKER='true' \
-  --env TZ=Europe/London \
+  --volume /etc/localtime:/etc/localtime:ro \
+  --volume /etc/timezone:/etc/timezone:ro \
   --env SERVER_FRONTEND_URL="http://localhost:4010" \
   --env SERVER_BACKEND_URL="http://localhost:4011" \
   --env SERVER_HOMEPAGE_URL="http://localhost:4010" \
@@ -136,6 +138,7 @@ After starting the container, access PANDORA at `http://localhost:3010` to creat
 
 No extra environment variables are required for standalone `http://localhost:3010` or direct LAN installations. On first setup, `ComposerScripts::updateConfiguration` automatically generates cryptographically random hex values for `default.salt`, `default.secret`, and `default.security.app_key` when empty or placeholder, creates the private runtime scratch subdirectories with mode `2770` (`genular:www-data`), and restricts `config.yml` to mode `0640`.
 
+- `TZ` / host `/etc/localtime`: Mount `--volume /etc/localtime:/etc/localtime:ro` (and optionally `--volume /etc/timezone:/etc/timezone:ro` on Debian/Ubuntu Linux) so the container always matches the main host's clock and timezone across Nginx, PHP-FPM, PHP CLI, MariaDB, R Plumber workers, and cron — `configure_runtime_pool.sh` detects the canonical IANA timezone automatically without mutating host bind mounts. On Windows/macOS (or to override the host timezone explicitly), pass `--env TZ="America/New_York"` instead.
 - `PANDORA_APP_KEY`: Mandatory 32-byte symmetric key (`base64:...` or 64-character hex) for AES-256-GCM at-rest encryption (`enc:v1:...`) of stored per-user API keys (`users_details.llm_api_key`). Auto-generated into `config.yml` when omitted; generate an explicit one with:
   `echo "base64:$(openssl rand -base64 32)"`
   Keep the same value across container recreations when reusing a persistent MySQL volume so previously encrypted keys remain readable.

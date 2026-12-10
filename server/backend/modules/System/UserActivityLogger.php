@@ -79,16 +79,10 @@ class UserActivityLogger {
             $this->sensitivePrefixes[] = '/tmp/' . $this->salt;
         }
 
-        $tzName = '';
-        if (is_readable('/etc/timezone')) {
-            $tzName = trim((string) @file_get_contents('/etc/timezone'));
-        }
-        if ($tzName === '') {
-            $tzName = date_default_timezone_get() ?: 'UTC';
-        }
+        $tzName = \PANDORA\Helpers\Helpers::resolveSystemTimezone();
         try {
             $this->localTz = new \DateTimeZone($tzName);
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             $this->localTz = new \DateTimeZone('UTC');
         }
     }

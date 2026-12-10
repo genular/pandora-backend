@@ -108,13 +108,21 @@ Over time, `genular_data_latest` (`/mnt/usrdata`) grows with:
 
 Global Administrators can inspect live disk usage under **Administration → Overview** and reclaim unreferenced artifacts using the **cleanup orphans** action in **Administration → Storage & Datasets** (see [Administration Center](../../../administration/README.md)). Use the container's **Delete** action on retired queues to purge both database entries and saved model objects cleanly.
 
-## Timezone Configuration
+## Timezone Configuration (Sync with Host Clock)
 
-Pass an IANA timezone string via `--env TZ="..."` when creating the container (for example `Europe/London`, `America/New_York`, or `Asia/Tokyo`). Setting `TZ` aligns:
+Docker containers share the host kernel's UTC clock automatically. To match the main host's **local timezone** across Nginx, PHP-FPM, PHP CLI, MariaDB (`default-time-zone = 'SYSTEM'`), PM2 R Plumber workers, and `cron`, mount the host zoneinfo read-only when launching the container (recommended on Linux):
+
+```bash
+--volume /etc/localtime:/etc/localtime:ro \
+--volume /etc/timezone:/etc/timezone:ro
+```
+
+On startup, `configure_runtime_pool.sh` detects the canonical IANA timezone in priority order — explicit `TZ` env var, `/etc/localtime` symlink target, byte-verified `/etc/timezone`, or zoneinfo content match (even when only `/etc/localtime:ro` is mounted as a regular file) — and propagates it without mutating host bind mounts. On Windows/macOS Docker Desktop (or to override the host timezone explicitly), pass `--env TZ="America/New_York"` (or any valid IANA zone). Raw from-source installs follow the host OS `/etc/localtime` dynamically without hardcoding `TZ`. Aligning the timezone keeps:
 
 * Dashboard queue creation timestamps and processing durations.
 * `cron` schedules and `/var/log/pandora-cron.log` entries.
 * Admin audit records written to `server/backend/source/logs/admin_audit.jsonl`.
+* PHP-FPM, PHP CLI, MariaDB, and R Plumber timestamps aligned with the host clock.
 
 ## Health & Resource Verification Commands
 

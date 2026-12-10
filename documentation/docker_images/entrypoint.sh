@@ -95,6 +95,12 @@ if [ ! -x "$POOL_SCRIPT" ] && [ -f "${BACKEND_DIR}/documentation/docker_images/c
 fi
 if [ -f "$POOL_SCRIPT" ]; then
     PANDORA_RUNTIME_PATH="$RUNTIME_DIR" /bin/bash "$POOL_SCRIPT"
+    if [ -r /etc/pandora-pool.env ]; then
+        RESOLVED_POOL_TZ="$(/bin/bash -c '. /etc/pandora-pool.env && printf "%s" "${TZ:-}"' 2>/dev/null || true)"
+        if [ -n "$RESOLVED_POOL_TZ" ]; then
+            export TZ="$RESOLVED_POOL_TZ"
+        fi
+    fi
 fi
 
 # Remove any legacy phpinfo probe or stray public download archives on startup
