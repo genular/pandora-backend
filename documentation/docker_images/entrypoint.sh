@@ -476,10 +476,29 @@ fi
 if [ "$SHOULD_RUN_POST_INSTALL" -eq 1 ]; then
     write_startup_state "config" false false false false
     cd "${BACKEND_DIR}/server/backend/" || exit 1
-    if [ -f /tmp/configuration.json ]; then
-        echo "Running composer post-install with configuration.json..."
-        COMPOSER_ALLOW_SUPERUSER=1 PANDORA_RUNTIME_PATH="$RUNTIME_DIR" /usr/bin/php8.2 /usr/local/bin/composer post-install /tmp/configuration.json
+    MERGED_POST_CFG="$(mktemp /tmp/pandora_post_install.XXXXXX.json 2>/dev/null || echo "")"
+    if [ -n "$MERGED_POST_CFG" ] && /usr/bin/php8.2 -r '
+        $baseFile = $argv[1];
+        $dataDir = rtrim((string) $argv[2], "/");
+        $outFile = $argv[3];
+        $cfg = [];
+        if ($baseFile !== "" && is_readable($baseFile)) {
+            $decoded = json_decode((string) file_get_contents($baseFile), true);
+            if (is_array($decoded)) {
+                $cfg = $decoded;
+            }
+        }
+        if ($dataDir !== "") {
+            $cfg["default"]["storage"]["local"]["data_path"] = $dataDir;
+        }
+        file_put_contents($outFile, json_encode($cfg, JSON_UNESCAPED_SLASHES));
+    ' "/tmp/configuration.json" "$DATA_DIR" "$MERGED_POST_CFG" 2>/dev/null; then
+        chmod 0600 "$MERGED_POST_CFG" 2>/dev/null || true
+        echo "Running composer post-install (data_path=${DATA_DIR})..."
+        COMPOSER_ALLOW_SUPERUSER=1 PANDORA_RUNTIME_PATH="$RUNTIME_DIR" /usr/bin/php8.2 /usr/local/bin/composer post-install "$MERGED_POST_CFG"
+        rm -f "$MERGED_POST_CFG"
     else
+        rm -f "$MERGED_POST_CFG" 2>/dev/null || true
         echo "Running composer post-install with defaults..."
         COMPOSER_ALLOW_SUPERUSER=1 PANDORA_RUNTIME_PATH="$RUNTIME_DIR" /usr/bin/php8.2 /usr/local/bin/composer post-install '{}'
     fi
