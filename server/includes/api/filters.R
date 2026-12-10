@@ -18,7 +18,7 @@ pandora$filter$cors <- function(req, res){
     res$setHeader("Access-Control-Allow-Origin", pandoraConfig$frontend$server$url)
     res$setHeader("Access-Control-Allow-Credentials", "true")
     res$setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD")
-    res$setHeader("Access-Control-Allow-Headers", "DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization,Origin,Accept,Accept-Language,X-Token,X-API-Key,U-Path")
+    res$setHeader("Access-Control-Allow-Headers", "DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization,Origin,Accept,Accept-Language,X-Token,X-API-Key,U-Path,CF-Access-Client-Id,CF-Access-Client-Secret")
     res$setHeader("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Type")
     res$setHeader("Access-Control-Max-Age", "86400")
     

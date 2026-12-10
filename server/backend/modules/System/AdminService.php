@@ -2804,7 +2804,11 @@ class AdminService
         }
 
         if ($action === 'sync_from_r') {
-            $analysisUrl = rtrim((string) $this->Config->get('default.analysis.server.url'), '/');
+            $proxyHost = $this->Config->get('default.analysis.server.proxy_host');
+            $proxyPort = $this->Config->get('default.analysis.server.proxy_port');
+            $analysisUrl = ($proxyHost && $proxyPort)
+                ? "http://{$proxyHost}:{$proxyPort}"
+                : rtrim((string) $this->Config->get('default.analysis.server.url'), '/');
             $ctx = stream_context_create(['http' => ['method' => 'GET', 'timeout' => 15]]);
             $raw = @file_get_contents($analysisUrl . '/analysis/other/get-packages', false, $ctx);
             if ($raw === false) {

@@ -27,7 +27,7 @@ $app->add(function (Request $request, Response $response, $next) use ($container
         'Access-Control-Allow-Credentials' => 'true', // Allows credentials to be included in the requests.
         'Access-Control-Max-Age' => '60', // Indicates how long the results of a preflight request can be cached.
         'Access-Control-Allow-Methods' => 'GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD', // Specifies the methods allowed when accessing the resource.
-        'Access-Control-Allow-Headers' => 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization,Origin,Accept,X-Token,X-API-Key,U-Path', // Specifies the headers allowed in actual requests.
+        'Access-Control-Allow-Headers' => 'DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization,Origin,Accept,X-Token,X-API-Key,U-Path,CF-Access-Client-Id,CF-Access-Client-Secret', // Specifies the headers allowed in actual requests.
         'Access-Control-Expose-Headers' => 'Retry-After, Content-Disposition', // Exposes rate-limit Retry-After and download filename for cross-origin clients.
         'X-Content-Type-Options' => 'nosniff',
         'X-Frame-Options' => 'DENY',
