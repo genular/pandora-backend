@@ -239,6 +239,52 @@ class System {
 	}
 
 	/**
+	 * Normalize caret tuning_parameters serialized either row-wise (Plumber data.frame JSON)
+	 * or column-wise (legacy format) into [{id, class, label}, ...].
+	 */
+	public static function normalizeTuningParameters($raw): array {
+		$out = [];
+		if (!is_array($raw) || empty($raw)) {
+			return $out;
+		}
+		if (array_key_exists('parameter', $raw)) {
+			if (is_array($raw['parameter'])) {
+				foreach ($raw['parameter'] as $t_key => $t_value) {
+					$out[] = [
+						'id' => $t_value,
+						'class' => (isset($raw['class']) && is_array($raw['class'])) ? ($raw['class'][$t_key] ?? null) : null,
+						'label' => (isset($raw['label']) && is_array($raw['label'])) ? ($raw['label'][$t_key] ?? null) : null,
+					];
+				}
+			} elseif ($raw['parameter'] !== null) {
+				$out[] = [
+					'id' => $raw['parameter'],
+					'class' => $raw['class'] ?? null,
+					'label' => $raw['label'] ?? null,
+				];
+			}
+			return $out;
+		}
+		foreach ($raw as $entry) {
+			if (!is_array($entry)) {
+				continue;
+			}
+			$paramId = $entry['parameter'] ?? ($entry['id'] ?? null);
+			$paramClass = $entry['class'] ?? null;
+			$paramLabel = $entry['label'] ?? null;
+			if ($paramId === null && $paramClass === null && $paramLabel === null) {
+				continue;
+			}
+			$out[] = [
+				'id' => $paramId,
+				'class' => $paramClass,
+				'label' => $paramLabel,
+			];
+		}
+		return $out;
+	}
+
+	/**
 	 * [initModelsPacakges description]
 	 * @return [type] [description]
 	 */
@@ -290,31 +336,7 @@ class System {
 		if (count($data) > 0) {
 		    $status = true;
 		    foreach ($data as $package_key => $package_value) {
-		        $tuning_parameters = [];
-				if (isset($package_value["tuning_parameters"]) && is_array($package_value["tuning_parameters"])) {
-				    // Check if 'parameter' exists and is an array
-				    if (isset($package_value["tuning_parameters"]["parameter"]) && is_array($package_value["tuning_parameters"]["parameter"])) {
-				        foreach ($package_value["tuning_parameters"]["parameter"] as $t_key => $t_value) {
-				            // Ensure 'class' and 'label' keys exist and are arrays before accessing them by $t_key
-				            $tuning_parameters[$t_key] = [
-				                "id" => $t_value,
-				                "class" => isset($package_value["tuning_parameters"]["class"]) && is_array($package_value["tuning_parameters"]["class"]) 
-				                           ? $package_value["tuning_parameters"]["class"][$t_key] ?? null 
-				                           : null,
-				                "label" => isset($package_value["tuning_parameters"]["label"]) && is_array($package_value["tuning_parameters"]["label"]) 
-				                           ? $package_value["tuning_parameters"]["label"][$t_key] ?? null 
-				                           : null,
-				            ];
-				        }
-				    } else {
-				        // Handle case where 'parameter' is not an array, assuming it's a single value
-				        $tuning_parameters[] = [
-				            "id" => $package_value["tuning_parameters"]["parameter"] ?? null,
-				            "class" => $package_value["tuning_parameters"]["class"] ?? null,
-				            "label" => $package_value["tuning_parameters"]["label"] ?? null,
-				        ];
-				    }
-				}
+		        $tuning_parameters = self::normalizeTuningParameters($package_value["tuning_parameters"] ?? []);
 
 		        $dependencies = is_array($package_value["dependencies"]) ? $package_value["dependencies"] : [$package_value["dependencies"]];
 		        $tags = is_array($package_value["tags"]) ? $package_value["tags"] : [$package_value["tags"]];

@@ -54,11 +54,8 @@ class FileSystem {
 		$this->targz = $this->Helpers->which_cmd("tar");
 
 		// Check if S3 storage is configured!
-		$s3_configured = true;
-		if ($this->Config->get('default.storage.s3.secret') === null ||
-			$this->Config->get('default.storage.s3.secret') === "PLACEHOLDER") {
-			$s3_configured = false;
-		}
+		$s3Secret = $this->Config->get('default.storage.s3.secret');
+		$s3_configured = is_string($s3Secret) && trim($s3Secret) !== '' && trim($s3Secret) !== 'PLACEHOLDER';
 
 		// If we are inside a DOCKER or there is no Internet available or remote storage is not configured use Local storage
 		if ($this->Config->get('settings')["is_docker"] === true ||
@@ -69,7 +66,7 @@ class FileSystem {
 			$this->storage_type = "local";
 			$adapter = new Local(
 				$this->Config->get('default.storage.local.data_path'),
-				LOCK_SH,
+				LOCK_EX,
 				Local::SKIP_LINKS,
 				[
 					'file' => [
@@ -345,11 +342,15 @@ class FileSystem {
 
 		// Retrieve a read-stream
 		$stream = $this->filesystem->readStream($details["file_path"]);
-		$contents = stream_get_contents($stream, 1000000);
-		if (is_resource($contents)) {
-			fclose($contents);
+		if (!is_resource($stream)) {
+			return false;
 		}
+		$contents = stream_get_contents($stream, 1000000);
+		fclose($stream);
 
+		if ($contents === false) {
+			return false;
+		}
 		$contents = strtok($contents, "\n");
 
 		return $contents;

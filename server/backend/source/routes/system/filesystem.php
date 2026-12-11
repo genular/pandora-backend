@@ -578,6 +578,7 @@ $app->get('/backend/system/filesystem/fetch-download/{token:[a-fA-F0-9]{48,128}}
 		->withHeader('Content-Type', 'application/octet-stream')
 		->withHeader('Content-Disposition', 'attachment; filename="' . $safeName . '"')
 		->withHeader('X-Content-Type-Options', 'nosniff')
+		->withHeader('X-Accel-Buffering', 'no')
 		->withHeader('Cache-Control', 'private, no-store');
 	if (is_int($fileSize) && $fileSize >= 0) {
 		$resp = $resp->withHeader('Content-Length', (string) $fileSize);
@@ -1123,7 +1124,7 @@ $app->get('/backend/system/filesystem/download/{submitData:.*}', function (Reque
 
                 // Remap columns if the file is a CSV and not an RData file
                 if (pathinfo($download_filename, PATHINFO_EXTENSION) === "csv") {
-                    if (in_array($downloadType, ["queue", "models"])) {
+                    if (in_array($downloadType, ["queue", "resample", "models"])) {
                         $fileInput = $UsersFiles->remapColumsToOriginal($fileInput, $queueDetails["selectedOptions"] ?? [], $columnMappings);
                     } elseif ($downloadType === "userFile") {
                         $fileInput = $UsersFiles->remapColumsToOriginal($fileInput, $queueDetails ?? [], false);

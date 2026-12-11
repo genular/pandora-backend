@@ -39,7 +39,7 @@ class DatasetIntersection {
         $this->Config = $Config;
         $this->Helpers = $Helpers;
 
-        $this->temp_dir = "/tmp/" . $this->Config->get('default.salt') . "/uploads";
+        $this->temp_dir = Helpers::resolveRuntimePath($this->Config, 'uploads');
         
         $this->logger->addDebug("==> INFO => PANDORA\Dataset\DatasetIntersection constructed: " . $this->temp_dir);
 

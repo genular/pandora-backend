@@ -134,25 +134,39 @@ $app->get('/backend/dataset/import/public/download/{datasetID:[0-9]+}', function
 		return $response->withJson(['success' => false, 'message' => 'Dataset archive unavailable.'])->withStatus(404);
 	}
 
-	$content = @file_get_contents($csvPath);
+	$fh = @fopen($csvPath, 'rb');
 	$parentDir = dirname($csvPath);
-	@unlink($csvPath);
-	if (strpos(basename($parentDir), 'pandora_pub_') === 0) {
-		@rmdir($parentDir);
-	}
-
-	if ($content === false) {
+	if ($fh === false) {
+		@unlink($csvPath);
+		if (strpos(basename($parentDir), 'pandora_pub_') === 0) {
+			@rmdir($parentDir);
+		}
 		return $response->withJson(['success' => false, 'message' => 'Could not read dataset file.'])->withStatus(500);
 	}
 
+	register_shutdown_function(function () use (&$fh, $csvPath, $parentDir) {
+		if (is_resource($fh)) {
+			@fclose($fh);
+		}
+		@unlink($csvPath);
+		if (strpos(basename($parentDir), 'pandora_pub_') === 0) {
+			@rmdir($parentDir);
+		}
+	});
+
+	$fileSize = @filesize($csvPath);
 	$downloadName = $Helpers->sanitizeFileName((string) ($dataset['title'] ?? ('dataset_' . $datasetID))) . '.csv';
-	$body = $response->getBody();
-	$body->write($content);
-	return $response
+	$stream = new \Slim\Http\Stream($fh);
+	$resp = $response
 		->withHeader('Content-Type', 'text/csv; charset=utf-8')
 		->withHeader('Content-Disposition', 'attachment; filename="' . str_replace('"', '', $downloadName) . '"')
-		->withHeader('Content-Length', (string) strlen($content))
+		->withHeader('X-Content-Type-Options', 'nosniff')
+		->withHeader('X-Accel-Buffering', 'no')
 		->withStatus(200);
+	if (is_int($fileSize) && $fileSize >= 0) {
+		$resp = $resp->withHeader('Content-Length', (string) $fileSize);
+	}
+	return $resp->withBody($stream);
 });
 
 $app->get('/backend/dataset/import/public/import/{submitData:.*}', function (Request $request, Response $response, array $args) {

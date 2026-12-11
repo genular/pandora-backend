@@ -362,8 +362,10 @@ preProcessDataset <- function(dataset) {
             saveDataPaths <- saveAndUploadObject(pca_fit$preProcessMapping, dataset$userID,
                 paste0(JOB_DIR, "/data/", dataset$queueID, "_", dataset$resampleID, "_preProcessMapping.RData"),
                 paste0("analysis/", dataset$queueID, "/", dataset$resampleID, "/data"),
-                "RData")
+                "RData", FALSE)
             preProcessMappingFileID <- db.apps.pandora.saveFileInfo(dataset$userID, saveDataPaths)
+            if (nzchar(saveDataPaths$renamed_path) && file.exists(saveDataPaths$renamed_path)) unlink(saveDataPaths$renamed_path)
+            if (nzchar(saveDataPaths$gzipped_path) && file.exists(saveDataPaths$gzipped_path)) unlink(saveDataPaths$gzipped_path)
         }
     }
 

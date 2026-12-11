@@ -292,7 +292,9 @@ pandora$handle$plots$summary$renderPlot <- expression(
 
                 data$boxplot <- optimizeSVGFile(tmp_path)
                 data$boxplot_png <- convertSVGtoPNG(tmp_path)
+                tmp_png <- sub("\\.svg$", ".png", tmp_path, ignore.case = TRUE)
                 if (file.exists(tmp_path)) unlink(tmp_path)
+                if (!identical(tmp_png, tmp_path) && file.exists(tmp_png)) unlink(tmp_png)
             }
 
             summary_lines <- c(
@@ -573,7 +575,9 @@ pandora$handle$plots$summary$renderPlot <- expression(
 
             data$boxplot <- optimizeSVGFile(tmp_path)
             data$boxplot_png <- convertSVGtoPNG(tmp_path)
+            tmp_png <- sub("\\.svg$", ".png", tmp_path, ignore.case = TRUE)
             if (file.exists(tmp_path)) unlink(tmp_path)
+            if (!identical(tmp_png, tmp_path) && file.exists(tmp_png)) unlink(tmp_png)
         }
 
         ## Raw R console summary & pairwise diff captureOutput (works for binary, multiclass, AND regression!)

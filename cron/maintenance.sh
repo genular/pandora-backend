@@ -208,6 +208,7 @@ reap_orphaned_cron_state() {
         };
 
         // 1. Release dataset_queue leases held by dead supervisor PIDs on this host
+        $pdo = null;
         if ($myHost !== "" && is_readable($configFile) && is_readable($autoloadFile)) {
             require_once $autoloadFile;
             try {
@@ -350,6 +351,136 @@ reap_orphaned_cron_state() {
                 if ($removed > 0) {
                     fwrite(STDOUT, "===> MAINTENANCE " . date("c") . " - Removed " . $removed . " orphaned cron_step scratch director(ies)\n");
                 }
+            }
+        }
+
+        // 4. Prune expired temp_artifacts + unreferenced plots_cache files (> 24h by default)
+        $now = time();
+        $plotsTtlMin = (int) getenv("PANDORA_PLOTS_CACHE_TTL_MIN");
+        if ($plotsTtlMin < 60) {
+            $plotsTtlMin = 1440;
+        }
+        $plotsCacheDir = $runtimeDir . "/plots_cache";
+        if ($pdo instanceof \PDO && $runtimeDir !== "" && is_dir($plotsCacheDir) && !is_link($plotsCacheDir)) {
+            try {
+                $hasTa = $pdo->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '\''temp_artifacts'\''");
+                $activeArtifacts = [];
+                if ($hasTa && (int) $hasTa->fetchColumn() >= 1) {
+                    $pdo->exec("DELETE FROM temp_artifacts WHERE expires_at <= NOW()");
+                    $stAct = $pdo->query("SELECT file_path FROM temp_artifacts WHERE expires_at > NOW()");
+                    if ($stAct) {
+                        while (($fp = $stAct->fetchColumn()) !== false) {
+                            $rp = realpath((string) $fp);
+                            $activeArtifacts[$rp !== false ? $rp : (string) $fp] = true;
+                        }
+                    }
+                }
+                $cutoff = $now - ($plotsTtlMin * 60);
+                $removedPlots = 0;
+                $itPlots = new \RecursiveIteratorIterator(
+                    new \RecursiveDirectoryIterator($plotsCacheDir, \FilesystemIterator::SKIP_DOTS),
+                    \RecursiveIteratorIterator::CHILD_FIRST
+                );
+                foreach ($itPlots as $item) {
+                    $path = $item->getPathname();
+                    $base = $item->getFilename();
+                    if ($base === "index.html" || $base === ".htaccess") {
+                        continue;
+                    }
+                    if ($item->isLink()) {
+                        continue;
+                    }
+                    $mtime = @filemtime($path);
+                    if ($mtime === false || $mtime >= $cutoff) {
+                        continue;
+                    }
+                    if ($item->isFile()) {
+                        $rp = realpath($path);
+                        $key = $rp !== false ? $rp : $path;
+                        if (isset($activeArtifacts[$key])) {
+                            continue;
+                        }
+                        if (@unlink($path)) {
+                            $removedPlots++;
+                        }
+                    } elseif ($item->isDir()) {
+                        @rmdir($path);
+                    }
+                }
+                if ($removedPlots > 0) {
+                    fwrite(STDOUT, "===> MAINTENANCE " . date("c") . " - Removed " . $removedPlots . " expired file(s) from " . $plotsCacheDir . "\n");
+                }
+            } catch (\Throwable $e) {
+                // Skip plots_cache pruning on transient DB/FS error
+            }
+        }
+
+        // 5. Remove stale cron_data/<uid>/<queueID> working dirs for terminal/deleted queues (> 2h idle)
+        if ($pdo instanceof \PDO && $runtimeDir !== "" && is_dir($cronDataDir) && !is_link($cronDataDir)) {
+            try {
+                $uidDirs = @glob($cronDataDir . "/*", GLOB_ONLYDIR);
+                if (is_array($uidDirs)) {
+                    $qStmt = $pdo->prepare("SELECT status FROM dataset_queue WHERE id = ? LIMIT 1");
+                    $removedJobs = 0;
+                    $jobCutoff = $now - 7200;
+                    foreach ($uidDirs as $uidDir) {
+                        if (is_link($uidDir) || !ctype_digit(basename($uidDir))) {
+                            continue;
+                        }
+                        $qDirs = @glob($uidDir . "/*", GLOB_ONLYDIR);
+                        if (!is_array($qDirs)) {
+                            continue;
+                        }
+                        foreach ($qDirs as $qDir) {
+                            $qidStr = basename($qDir);
+                            if (is_link($qDir) || !ctype_digit($qidStr)) {
+                                continue;
+                            }
+                            $activeSteps = @glob($cronDataDir . "/cron_step_q" . $qidStr . "_*", GLOB_ONLYDIR);
+                            if (is_array($activeSteps) && count($activeSteps) > 0) {
+                                continue;
+                            }
+                            $qStmt->execute([(int) $qidStr]);
+                            $qStatus = $qStmt->fetchColumn();
+                            // Terminal statuses per schema.sql: 2 = canceled, 5 = finished success, 6 = finished errors (or deleted row)
+                            if ($qStatus !== false && !in_array((int) $qStatus, [2, 5, 6], true)) {
+                                continue;
+                            }
+                            $newest = @filemtime($qDir) ?: 0;
+                            $itScan = new \RecursiveIteratorIterator(
+                                new \RecursiveDirectoryIterator($qDir, \FilesystemIterator::SKIP_DOTS),
+                                \RecursiveIteratorIterator::CHILD_FIRST
+                            );
+                            $entries = [];
+                            foreach ($itScan as $entry) {
+                                $em = @filemtime($entry->getPathname());
+                                if ($em !== false && $em > $newest) {
+                                    $newest = $em;
+                                }
+                                $entries[] = $entry;
+                            }
+                            if ($newest >= $jobCutoff) {
+                                continue;
+                            }
+                            foreach ($entries as $entry) {
+                                if ($entry->isLink() || $entry->isFile()) {
+                                    @unlink($entry->getPathname());
+                                } elseif ($entry->isDir()) {
+                                    @rmdir($entry->getPathname());
+                                }
+                            }
+                            if (@rmdir($qDir)) {
+                                $removedJobs++;
+                            }
+                        }
+                        @rmdir($uidDir);
+                    }
+                    if ($removedJobs > 0) {
+                        fwrite(STDOUT, "===> MAINTENANCE " . date("c") . " - Removed " . $removedJobs . " stale completed cron_data queue director(ies)\n");
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Skip cron_data job pruning on transient DB/FS error
             }
         }
     ' "$runtime_dir" "$config_file" "$autoload_file" || true

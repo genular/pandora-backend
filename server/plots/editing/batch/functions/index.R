@@ -7,15 +7,18 @@
 # mapped to synthetic safe aliases (.__f1, .__f2, ...) using stats::reformulate().
 
 if (!exists("pandoraBatchAdjustFit", mode = "function")) {
+    .bv_backend_env <- trimws(Sys.getenv("APP_DIR_BACKEND", unset = ""))
     .bv_adjust_candidates <- c(
         "cron/functions/batchAdjust.R",
-        "/mnt/projects/pandora/pandora-backend/cron/functions/batchAdjust.R"
+        "../../cron/functions/batchAdjust.R",
+        "../../../../cron/functions/batchAdjust.R",
+        if (nzchar(.bv_backend_env)) file.path(.bv_backend_env, "cron/functions/batchAdjust.R") else character(0)
     )
     .bv_adjust_path <- .bv_adjust_candidates[file.exists(.bv_adjust_candidates)][1L]
     if (!is.na(.bv_adjust_path) && nzchar(.bv_adjust_path)) {
         source(.bv_adjust_path)
     }
-    rm(.bv_adjust_candidates, .bv_adjust_path)
+    rm(.bv_backend_env, .bv_adjust_candidates, .bv_adjust_path)
 }
 
 .bv_ascii <- function(x) {

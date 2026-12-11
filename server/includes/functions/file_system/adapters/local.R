@@ -84,9 +84,11 @@ downloadFile <- function(file_path_from, file_path_to){
 
     # copy the files to the new folder
     ok <- isTRUE(file.copy(src_safe, file_path_to, overwrite = TRUE))
-    if (ok) {
-        invisible(try(suppressWarnings(Sys.chmod(file_path_to, mode = "0660", use_umask = FALSE)), silent = TRUE))
+    if (!ok) {
+        if (file.exists(file_path_to)) invisible(unlink(file_path_to))
+        return(FALSE)
     }
+    invisible(try(suppressWarnings(Sys.chmod(file_path_to, mode = "0660", use_umask = FALSE)), silent = TRUE))
     return(file_path_to)
 }
 
@@ -133,8 +135,18 @@ uploadFile <- function(user_id, file_from, upload_directory, retry_count = 0){
     local_file_basedir <- dirname(local_file_to)
     create_directory(local_file_basedir)
 
-    file.copy(file_from, local_file_to, overwrite = TRUE)
-    invisible(try(suppressWarnings(Sys.chmod(local_file_to, mode = "0660", use_umask = FALSE)), silent = TRUE))
+    tmp_file_to <- paste0(local_file_to, ".tmp.", Sys.getpid(), ".", sample.int(1e9, 1L))
+    on.exit({
+        if (file.exists(tmp_file_to)) invisible(unlink(tmp_file_to))
+    }, add = TRUE)
+    copied <- isTRUE(file.copy(file_from, tmp_file_to, overwrite = TRUE))
+    if (!copied || !file.exists(tmp_file_to)) {
+        stop(paste0("uploadFile: failed to copy artifact to staging path: ", tmp_file_to))
+    }
+    invisible(try(suppressWarnings(Sys.chmod(tmp_file_to, mode = "0660", use_umask = FALSE)), silent = TRUE))
+    if (!isTRUE(file.rename(tmp_file_to, local_file_to))) {
+        stop(paste0("uploadFile: failed to atomically move artifact into place: ", local_file_to))
+    }
 
     return(file_to)
 }

@@ -16,15 +16,54 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-if [ -n "${PANDORA_RUNTIME_PATH:-}" ]; then
-    RUNTIME_DIR="${PANDORA_RUNTIME_PATH%/}"
-elif mountpoint -q /mnt/usrdata 2>/dev/null && [ -d /mnt/usrdata/runtime ]; then
-    RUNTIME_DIR="/mnt/usrdata/runtime"
-elif [ -d /mnt/runtime ]; then
-    RUNTIME_DIR="/mnt/runtime"
-else
-    RUNTIME_DIR="$(cd "${BACKEND_DIR}/.." && pwd)/runtime"
-fi
+resolve_runtime_dir() {
+    if [ -n "${PANDORA_RUNTIME_PATH:-}" ]; then
+        printf '%s' "${PANDORA_RUNTIME_PATH%/}"
+        return 0
+    fi
+    local config_file="${BACKEND_DIR}/config.yml"
+    local autoload_file="${BACKEND_DIR}/server/backend/vendor/autoload.php"
+    local php_bin=""
+    local resolved=""
+    if command -v php8.2 >/dev/null 2>&1; then
+        php_bin="php8.2"
+    elif command -v php >/dev/null 2>&1; then
+        php_bin="php"
+    fi
+    if [ -r "$config_file" ] && [ -r "$autoload_file" ] && [ -n "$php_bin" ]; then
+        resolved=$("$php_bin" -r '
+            require $argv[1];
+            try {
+                $cfg = (new \Noodlehaus\Config($argv[2]))->all();
+                $storage = $cfg["default"]["storage"] ?? [];
+                $rp = isset($storage["runtime_path"]) && is_string($storage["runtime_path"]) ? trim($storage["runtime_path"]) : "";
+                if ($rp !== "" && stripos($rp, "PLACEHOLDER") !== 0) {
+                    echo rtrim($rp, "/");
+                    exit(0);
+                }
+                $dp = isset($storage["local"]["data_path"]) && is_string($storage["local"]["data_path"]) ? rtrim(trim($storage["local"]["data_path"]), "/") : "";
+                if ($dp !== "" && stripos($dp, "PLACEHOLDER") !== 0) {
+                    $parent = dirname($dp);
+                    if ($parent !== "." && $parent !== "") {
+                        echo ($parent === "/" ? "" : $parent) . "/runtime";
+                    }
+                }
+            } catch (\Throwable $e) {
+            }
+        ' "$autoload_file" "$config_file" 2>/dev/null || true)
+    fi
+    if [ -n "$resolved" ]; then
+        printf '%s' "${resolved%/}"
+    elif mountpoint -q /mnt/usrdata 2>/dev/null && [ -d /mnt/usrdata/runtime ]; then
+        printf '%s' "/mnt/usrdata/runtime"
+    elif [ -d /mnt/runtime ]; then
+        printf '%s' "/mnt/runtime"
+    else
+        printf '%s' "$(cd "${BACKEND_DIR}/.." && pwd)/runtime"
+    fi
+}
+
+RUNTIME_DIR="$(resolve_runtime_dir)"
 
 LOCK_DIR="${RUNTIME_DIR}/locks"
 if [ "$(id -u)" -eq 0 ] && id -u genular >/dev/null 2>&1 && getent group www-data >/dev/null 2>&1; then

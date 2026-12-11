@@ -128,8 +128,10 @@ class DefaultDatasetsSeeder
             return false;
         }
 
+        $settings = $this->Config->get('settings');
         $s3Secret = $this->Config->get('default.storage.s3.secret');
-        $isLocal = ($s3Secret === null || $s3Secret === '' || $s3Secret === 'PLACEHOLDER');
+        $isLocal = (is_array($settings) && (!empty($settings['is_docker']) || (array_key_exists('is_connected', $settings) && $settings['is_connected'] === false)))
+            || !is_string($s3Secret) || trim($s3Secret) === '' || trim($s3Secret) === 'PLACEHOLDER';
         if (!$isLocal) {
             return false;
         }

@@ -1092,7 +1092,7 @@ class AdminService
                 'mem_available_bytes' => $memAvailBytes,
                 'disk_free_bytes' => $diskFree !== false ? (int) $diskFree : null,
                 'disk_total_bytes' => $diskTotal !== false ? (int) $diskTotal : null,
-                'storage_local_enabled' => ($this->Config->get('default.storage.s3.secret') === null || $this->Config->get('default.storage.s3.secret') === 'PLACEHOLDER'),
+                'storage_local_enabled' => $this->isLocalStorageMode(),
             ],
             'workers' => $this->probeWorkerPool(),
             'cron' => [
@@ -2262,7 +2262,7 @@ class AdminService
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
         $localBase = (string) ($this->Config->get('default.storage.local.data_path') ?: '');
-        $isLocal = ($this->Config->get('default.storage.s3.secret') === null || $this->Config->get('default.storage.s3.secret') === 'PLACEHOLDER');
+        $isLocal = $this->isLocalStorageMode();
 
         foreach ($rows as &$r) {
             $r['fileID'] = (int) $r['fileID'];
@@ -2310,7 +2310,7 @@ class AdminService
 
         $missingOnDiskCount = 0;
         $localBase = (string) ($this->Config->get('default.storage.local.data_path') ?: '');
-        $isLocal = ($this->Config->get('default.storage.s3.secret') === null || $this->Config->get('default.storage.s3.secret') === 'PLACEHOLDER');
+        $isLocal = $this->isLocalStorageMode();
         if ($isLocal && $localBase !== '' && is_dir($localBase)) {
             $allPaths = $pdo->query("SELECT id, file_path FROM users_files WHERE COALESCE(item_type, 1) IN (1, 2)")->fetchAll(PDO::FETCH_ASSOC) ?: [];
             foreach ($allPaths as $ap) {
@@ -2500,7 +2500,7 @@ class AdminService
 
         // Also prune DB records pointing to missing local files if running local storage
         $localBase = (string) ($this->Config->get('default.storage.local.data_path') ?: '');
-        $isLocal = ($this->Config->get('default.storage.s3.secret') === null || $this->Config->get('default.storage.s3.secret') === 'PLACEHOLDER');
+        $isLocal = $this->isLocalStorageMode();
         if ($isLocal && $localBase !== '' && is_dir($localBase)) {
             $allPaths = $pdo->query("SELECT id, file_path FROM users_files WHERE COALESCE(item_type, 1) IN (1, 2)")->fetchAll(PDO::FETCH_ASSOC) ?: [];
             $missingIds = [];
@@ -2644,13 +2644,13 @@ class AdminService
             $analysisUrl = ($proxyHost && $proxyPort)
                 ? "http://{$proxyHost}:{$proxyPort}"
                 : rtrim((string) $this->Config->get('default.analysis.server.url'), '/');
-            $ctx = stream_context_create(['http' => ['method' => 'GET', 'timeout' => 15]]);
-            $raw = @file_get_contents($analysisUrl . '/analysis/other/get-packages', false, $ctx);
+            $ctx = stream_context_create(['http' => ['method' => 'GET', 'timeout' => 30]]);
+            $raw = @file_get_contents($analysisUrl . '/analysis/other/available-packages', false, $ctx);
             if ($raw === false) {
                 throw new \RuntimeException('Could not reach R analysis worker pool to synchronize packages.');
             }
             $decoded = json_decode($raw, true);
-            $packages = $decoded['packages'][0] ?? ($decoded['packages'] ?? null);
+            $packages = isset($decoded['data']) && is_array($decoded['data']) ? $decoded['data'] : null;
             if (!is_array($packages)) {
                 throw new \RuntimeException('Unexpected package manifest returned by R analysis worker.');
             }
@@ -2661,38 +2661,59 @@ class AdminService
                 if (!is_string($internalId) || !is_array($pkgData)) {
                     continue;
                 }
-                $cls = isset($pkgData['type']) && is_array($pkgData['type']) && in_array('Classification', $pkgData['type'], true) ? 1 : 0;
-                $reg = isset($pkgData['type']) && is_array($pkgData['type']) && in_array('Regression', $pkgData['type'], true) ? 1 : 0;
-                $surv = isset($pkgData['type']) && is_array($pkgData['type']) && in_array('Survival', $pkgData['type'], true) ? 1 : 0;
-                $label = isset($pkgData['label'][0]) ? (string) $pkgData['label'][0] : $internalId;
-                $inst = !empty($pkgData['installed'][0]) ? 1 : 0;
+                $cls = isset($pkgData['classification']) ? (int) (is_array($pkgData['classification']) ? ($pkgData['classification'][0] ?? 0) : $pkgData['classification']) : 0;
+                $reg = isset($pkgData['regression']) ? (int) (is_array($pkgData['regression']) ? ($pkgData['regression'][0] ?? 0) : $pkgData['regression']) : 0;
+                $hasSurv = array_key_exists('survival', $pkgData);
+                $surv = $hasSurv ? (int) (is_array($pkgData['survival']) ? ($pkgData['survival'][0] ?? 0) : $pkgData['survival']) : 0;
+                $rawLabel = $pkgData['label'] ?? $internalId;
+                $label = is_array($rawLabel) ? (string) ($rawLabel[0] ?? $internalId) : (string) $rawLabel;
+                $rawInst = $pkgData['installed'] ?? 0;
+                $inst = !empty(is_array($rawInst) ? ($rawInst[0] ?? 0) : $rawInst) ? 1 : 0;
+                $rawDeps = $pkgData['dependencies'] ?? [];
+                $deps = is_array($rawDeps) ? array_values($rawDeps) : ($rawDeps !== '' && $rawDeps !== null ? [$rawDeps] : []);
+                $rawTags = $pkgData['tags'] ?? [];
+                $tags = is_array($rawTags) ? array_values($rawTags) : ($rawTags !== '' && $rawTags !== null ? [$rawTags] : []);
+                $tuningParams = \PANDORA\System\System::normalizeTuningParameters($pkgData['tuning_parameters'] ?? []);
+                $rawRVer = $pkgData['r_version'] ?? null;
+                $rVer = is_array($rawRVer) ? (string) ($rawRVer[0] ?? '') : (string) ($rawRVer ?? '');
 
-                $existing = $this->database->get('models_packages', ['id [Int]'], ['internal_id' => $internalId]);
+                $existing = $this->database->get('models_packages', ['id [Int]', 'survival [Int]'], ['internal_id' => $internalId]);
                 if (is_array($existing)) {
-                    $this->database->update('models_packages', [
+                    $updateRow = [
                         'label' => $label,
                         'classification' => $cls,
                         'regression' => $reg,
-                        'survival' => $surv,
-                        'tags' => json_encode($pkgData['tags'] ?? []),
-                        'dependencies' => json_encode($pkgData['library'] ?? []),
-                        'tuning_parameters' => json_encode($pkgData['parameters'] ?? []),
-                    ], ['id' => (int) $existing['id']]);
+                        'survival' => $hasSurv ? $surv : (int) ($existing['survival'] ?? 0),
+                        'tags' => json_encode($tags),
+                        'dependencies' => json_encode($deps),
+                        'tuning_parameters' => json_encode($tuningParams),
+                        'citations' => json_encode($pkgData['citations'] ?? []),
+                        'licenses' => json_encode($pkgData['licenses'] ?? []),
+                    ];
+                    if ($rVer !== '') {
+                        $updateRow['r_version'] = $rVer;
+                    }
+                    $this->database->update('models_packages', $updateRow, ['id' => (int) $existing['id']]);
                     $updated++;
                 } else {
-                    $this->database->insert('models_packages', [
+                    $insertRow = [
                         'internal_id' => $internalId,
                         'label' => $label,
                         'classification' => $cls,
                         'regression' => $reg,
                         'survival' => $surv,
-                        'tags' => json_encode($pkgData['tags'] ?? []),
-                        'dependencies' => json_encode($pkgData['library'] ?? []),
-                        'tuning_parameters' => json_encode($pkgData['parameters'] ?? []),
+                        'tags' => json_encode($tags),
+                        'dependencies' => json_encode($deps),
+                        'tuning_parameters' => json_encode($tuningParams),
                         'citations' => json_encode($pkgData['citations'] ?? []),
+                        'licenses' => json_encode($pkgData['licenses'] ?? []),
                         'installed' => $inst,
                         'created' => Medoo::raw('NOW()'),
-                    ]);
+                    ];
+                    if ($rVer !== '') {
+                        $insertRow['r_version'] = $rVer;
+                    }
+                    $this->database->insert('models_packages', $insertRow);
                     $inserted++;
                 }
             }
@@ -2710,6 +2731,16 @@ class AdminService
         }
 
         throw new \InvalidArgumentException('Unsupported packages action.');
+    }
+
+    private function isLocalStorageMode(): bool
+    {
+        $settings = $this->Config->get('settings');
+        if (is_array($settings) && (!empty($settings['is_docker']) || (array_key_exists('is_connected', $settings) && $settings['is_connected'] === false))) {
+            return true;
+        }
+        $s3Secret = $this->Config->get('default.storage.s3.secret');
+        return !is_string($s3Secret) || trim($s3Secret) === '' || trim($s3Secret) === 'PLACEHOLDER';
     }
 
     public function listPublicDatasets(): array
