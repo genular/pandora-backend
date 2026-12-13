@@ -830,7 +830,42 @@ class AgyApiService
         $result['sandbox_mode'] = isset($probe['sandbox_mode']) && is_string($probe['sandbox_mode']) ? $probe['sandbox_mode'] : '';
         $result['read_only'] = !empty($probe['read_only']);
 
+        // Operator-preferred default model (default.security.agy_api_model / PANDORA_AGY_API_MODEL),
+        // applied only when the running daemon actually advertises it (or exposes no model list).
+        $preferred = self::getConfiguredDefaultModel();
+        if ($preferred !== '') {
+            $advertised = empty($result['models']);
+            foreach ($result['models'] as $entry) {
+                $entryId = is_array($entry) ? (string) ($entry['id'] ?? '') : (is_string($entry) ? $entry : '');
+                if ($entryId === $preferred) {
+                    $advertised = true;
+                    break;
+                }
+            }
+            if ($advertised) {
+                $result['default_model'] = $preferred;
+            }
+        }
+
         return $result;
+    }
+
+    /**
+     * Operator-configured preferred agy-api model (empty when unset or invalid).
+     *
+     * @return string
+     */
+    public static function getConfiguredDefaultModel(): string
+    {
+        $raw = Helpers::getSecurityConfig('agy_api_model', '');
+        if (!is_string($raw)) {
+            return '';
+        }
+        $trimmed = trim($raw);
+        if ($trimmed === '' || preg_match(self::MODEL_NAME_PATTERN, $trimmed) !== 1) {
+            return '';
+        }
+        return $trimmed;
     }
 
     /**

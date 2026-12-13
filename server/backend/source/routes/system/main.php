@@ -1046,6 +1046,15 @@ $app->post('/backend/system/assistant/chat', function (Request $request, Respons
     );
     $orchestrator = new \PANDORA\Helpers\AssistantOrchestrator($toolRegistry);
 
+    $rawLanguage = (isset($post['language']) && is_string($post['language'])) ? trim($post['language']) : '';
+    if ($rawLanguage === '') {
+        $rawLanguage = trim($request->getHeaderLine('Accept-Language'));
+        if ($rawLanguage === '' && !empty($_SERVER['HTTP_ACCEPT_LANGUAGE'])) {
+            $rawLanguage = trim((string) $_SERVER['HTTP_ACCEPT_LANGUAGE']);
+        }
+    }
+    $uiLanguage = \PANDORA\Helpers\AssistantOrchestrator::normalizeLanguageCode($rawLanguage);
+
     $orchParams = [
         'message' => $message,
         'history' => $sanitizedHistory,
@@ -1055,6 +1064,7 @@ $app->post('/backend/system/assistant/chat', function (Request $request, Respons
         'model' => $modelOverride,
         'enable_tools' => $enableTools,
         'stream' => $stream,
+        'language' => $uiLanguage,
     ];
 
     $containerRef = $this;

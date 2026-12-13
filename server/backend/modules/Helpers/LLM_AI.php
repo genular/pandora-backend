@@ -363,6 +363,9 @@ class LLM_AI {
             }
 
             $requestedModel = ($modelOverride !== '') ? $modelOverride : $savedModel;
+            if ($requestedModel === '' && isset($status['default_model']) && is_string($status['default_model']) && self::isValidModelName($status['default_model'])) {
+                $requestedModel = trim($status['default_model']);
+            }
             $payload = [
                 'messages' => $messages,
             ];

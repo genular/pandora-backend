@@ -27,6 +27,7 @@ default:
         agy_api_socket: ""       # Optional Unix domain socket path for agy-api transport
         agy_api_key: ""          # Optional Bearer token if the agy-api daemon enforces auth (never exposed to clients)
         agy_api_access: "all"    # Access policy: "all" (default) | "admin" (Global Admins only) | "disabled"
+        agy_api_model: "claude-opus-5-5-high" # Preferred default model when users have not picked one (ignored if the daemon does not advertise it)
     # API of your sendgrid account, for sending emails
     sendgrid_api: PLACEHOLDER # Example: "SG.jiozGM0FRrmyTddfgfgdzq6dqSNv7j33Y24yadg-INc1dgU"
     sendgrid_templates:

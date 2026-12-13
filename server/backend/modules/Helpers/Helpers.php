@@ -1021,6 +1021,7 @@ class Helpers {
 			'agy_api_socket' => ['PANDORA_AGY_API_SOCKET', 'AGY_API_SOCKET'],
 			'agy_api_key' => ['PANDORA_AGY_API_KEY', 'AGY_API_KEY'],
 			'agy_api_access' => ['PANDORA_AGY_API_ACCESS', 'AGY_API_ACCESS'],
+			'agy_api_model' => ['PANDORA_AGY_API_MODEL', 'AGY_API_MODEL'],
 		];
 
 		if (isset($envMap[$key])) {
