@@ -29,6 +29,14 @@ function readTrimmed(filePath) {
 }
 
 function readEffectiveMemoryBytes() {
+    const detMib = process.env.PANDORA_DETECTED_MEM_MIB;
+    if (typeof detMib === "string" && /^\s*\d+\s*$/.test(detMib) && parseInt(detMib.trim(), 10) >= 1) {
+        return parseInt(detMib.trim(), 10) * 1048576;
+    }
+    const detGib = process.env.PANDORA_DETECTED_MEM_GIB;
+    if (typeof detGib === "string" && /^\s*\d+\s*$/.test(detGib) && parseInt(detGib.trim(), 10) >= 1) {
+        return parseInt(detGib.trim(), 10) * 1073741824;
+    }
     const hostMem = os.totalmem();
     const v2 = readTrimmed("/sys/fs/cgroup/memory.max");
     if (v2 && v2 !== "max" && /^\d+$/.test(v2)) {
@@ -48,6 +56,10 @@ function readEffectiveMemoryBytes() {
 }
 
 function readEffectiveCpus() {
+    const detCpus = process.env.PANDORA_DETECTED_CPUS;
+    if (typeof detCpus === "string" && /^\s*\d+\s*$/.test(detCpus) && parseInt(detCpus.trim(), 10) >= 1) {
+        return parseInt(detCpus.trim(), 10);
+    }
     const hostCpus = Math.max(1, (os.cpus() || []).length || 1);
     const v2 = readTrimmed("/sys/fs/cgroup/cpu.max");
     if (v2) {
@@ -73,43 +85,125 @@ function readEffectiveCpus() {
 }
 
 function computeTierDefaults(memBytes, cpuCount) {
-    const memGiB = memBytes / (1024 * 1024 * 1024);
-    if (memGiB <= 10) {
+    const memMiB = Math.max(1, Math.floor(memBytes / 1048576));
+    if (memMiB <= 6144) {
         return {
+            tierIndex: 0,
+            memMiB: memMiB,
             analysisWorkers: 1,
-            analysisMaxCores: Math.max(1, Math.floor(cpuCount / 2)),
+            analysisMaxCores: 1,
+            plotsFastWorkers: 1,
+            plotsFastMaxCores: 1,
+            plotsHeavyWorkers: 1,
+            plotsHeavyMaxCores: 1,
+            dtThreads: 1,
+            dbPoolMax: 3,
+            lruMaxMb: 128,
+            softMemMb: 1100,
+            maxMemRestart: "1536M",
+            cronSlots: 1,
+            cronMaxCores: 1,
+            cronWorkerMemMb: 1800
+        };
+    }
+    if (memMiB <= 10240) {
+        return {
+            tierIndex: 1,
+            memMiB: memMiB,
+            analysisWorkers: 1,
+            analysisMaxCores: 1,
             plotsFastWorkers: 2,
             plotsFastMaxCores: 1,
             plotsHeavyWorkers: 1,
-            plotsHeavyMaxCores: Math.max(2, Math.floor(cpuCount / 2)),
+            plotsHeavyMaxCores: Math.min(2, Math.max(1, Math.floor(cpuCount / 2))),
+            dtThreads: 1,
             dbPoolMax: 3,
-            lruMaxMb: 256,
-            maxMemRestart: "2G"
+            lruMaxMb: 192,
+            softMemMb: 1400,
+            maxMemRestart: "1920M",
+            cronSlots: 1,
+            cronMaxCores: Math.max(1, Math.min(2, cpuCount - 2)),
+            cronWorkerMemMb: 2600
         };
     }
-    if (memGiB <= 32) {
+    if (memMiB <= 20480) {
         return {
+            tierIndex: 2,
+            memMiB: memMiB,
             analysisWorkers: 2,
-            analysisMaxCores: 4,
+            analysisMaxCores: 2,
+            plotsFastWorkers: 3,
+            plotsFastMaxCores: 1,
+            plotsHeavyWorkers: 2,
+            plotsHeavyMaxCores: 2,
+            dtThreads: 1,
+            dbPoolMax: 4,
+            lruMaxMb: 256,
+            softMemMb: 2000,
+            maxMemRestart: "2816M",
+            cronSlots: 2,
+            cronMaxCores: Math.max(1, Math.min(3, Math.floor((cpuCount * 35) / 100))),
+            cronWorkerMemMb: 3600
+        };
+    }
+    if (memMiB <= 49152) {
+        return {
+            tierIndex: 3,
+            memMiB: memMiB,
+            analysisWorkers: 2,
+            analysisMaxCores: 3,
             plotsFastWorkers: 4,
             plotsFastMaxCores: 2,
             plotsHeavyWorkers: 2,
-            plotsHeavyMaxCores: 4,
+            plotsHeavyMaxCores: Math.min(4, Math.max(2, Math.floor(cpuCount / 4))),
+            dtThreads: 2,
             dbPoolMax: 4,
             lruMaxMb: 384,
-            maxMemRestart: "4G"
+            softMemMb: 3000,
+            maxMemRestart: "4G",
+            cronSlots: 2,
+            cronMaxCores: Math.max(2, Math.min(4, Math.floor((cpuCount * 35) / 100))),
+            cronWorkerMemMb: 7200
         };
     }
+    if (memMiB <= 98304) {
+        return {
+            tierIndex: 4,
+            memMiB: memMiB,
+            analysisWorkers: 3,
+            analysisMaxCores: 4,
+            plotsFastWorkers: 6,
+            plotsFastMaxCores: 2,
+            plotsHeavyWorkers: 3,
+            plotsHeavyMaxCores: 4,
+            dtThreads: 2,
+            dbPoolMax: 4,
+            lruMaxMb: 512,
+            softMemMb: 4500,
+            maxMemRestart: "6G",
+            cronSlots: 3,
+            cronMaxCores: Math.max(2, Math.min(6, Math.floor((cpuCount * 22) / 100))),
+            cronWorkerMemMb: 9500
+        };
+    }
+    const cronSlots = Math.min(6, Math.max(4, Math.floor(cpuCount / 10)));
     return {
+        tierIndex: 5,
+        memMiB: memMiB,
         analysisWorkers: 4,
         analysisMaxCores: 4,
         plotsFastWorkers: 8,
         plotsFastMaxCores: 2,
         plotsHeavyWorkers: 4,
         plotsHeavyMaxCores: 6,
+        dtThreads: 2,
         dbPoolMax: 4,
         lruMaxMb: 512,
-        maxMemRestart: "8G"
+        softMemMb: 6000,
+        maxMemRestart: "8G",
+        cronSlots: cronSlots,
+        cronMaxCores: Math.max(2, Math.min(8, Math.floor((cpuCount * 12) / 100))),
+        cronWorkerMemMb: Math.min(24576, Math.floor((memMiB * 55) / (100 * cronSlots)))
     };
 }
 
@@ -185,12 +279,35 @@ function resolveRuntimePath(rootDir) {
     return path.resolve(rootDir, "..", "runtime");
 }
 
-function writeWorkerPoolManifest(runtimePath, workers) {
+function ensureRuntimeTmpDir(runtimePath) {
+    const tmpDir = path.join(runtimePath, "tmp");
+    try {
+        if (!fs.existsSync(tmpDir)) {
+            fs.mkdirSync(tmpDir, { recursive: true, mode: 0o2770 });
+        }
+        try {
+            fs.chmodSync(tmpDir, 0o2770);
+        } catch (_) {
+            // Keep directory mode if ownership/filesystem rejects chmod
+        }
+    } catch (_) {
+        // Never fail PM2 config loading on a read-only runtime directory
+    }
+    return tmpDir;
+}
+
+function writeWorkerPoolManifest(runtimePath, workers, poolMeta) {
     const targetPath = path.join(runtimePath, "worker_pool.json");
     const tmpPath = path.join(runtimePath, `.worker_pool.json.tmp.${process.pid}.${Date.now()}`);
+    const meta = poolMeta || {};
     const payload = JSON.stringify({
         version: 2,
         updated_at: new Date().toISOString(),
+        cron_slots: meta.cronSlots,
+        cron_max_cores: meta.cronMaxCores,
+        cron_worker_mem_mb: meta.cronWorkerMemMb,
+        soft_mem_mb: meta.softMemMb,
+        dt_threads: meta.dtThreads,
         workers: workers
     }, null, 2) + "\n";
     try {
@@ -218,19 +335,29 @@ function writeWorkerPoolManifest(runtimePath, workers) {
 const effectiveMemBytes = readEffectiveMemoryBytes();
 const effectiveCpus = readEffectiveCpus();
 const defaults = computeTierDefaults(effectiveMemBytes, effectiveCpus);
-const maxCoresCeiling = Math.min(64, Math.max(24, effectiveCpus));
+const maxCoresCeiling = Math.min(256, Math.max(24, effectiveCpus));
 
-const analysisCount = parseIntEnv("PANDORA_ANALYSIS_WORKERS", defaults.analysisWorkers, 1, 24);
-const plotsFastCount = parseIntEnv("PANDORA_PLOTS_FAST_WORKERS", defaults.plotsFastWorkers, 1, 24);
-const plotsHeavyCount = parseIntEnv("PANDORA_PLOTS_HEAVY_WORKERS", defaults.plotsHeavyWorkers, 0, 24);
+const analysisCount = parseIntEnv("PANDORA_ANALYSIS_WORKERS", defaults.analysisWorkers, 1, 64);
+const plotsFastCount = parseIntEnv("PANDORA_PLOTS_FAST_WORKERS", defaults.plotsFastWorkers, 1, 64);
+const plotsHeavyCount = parseIntEnv("PANDORA_PLOTS_HEAVY_WORKERS", defaults.plotsHeavyWorkers, 0, 64);
 
 const analysisMaxCores = parseIntEnv("PANDORA_ANALYSIS_MAX_CORES", defaults.analysisMaxCores, 1, maxCoresCeiling);
 const plotsFastMaxCores = parseIntEnv("PANDORA_PLOTS_FAST_MAX_CORES", defaults.plotsFastMaxCores, 1, maxCoresCeiling);
 const plotsHeavyMaxCores = parseIntEnv("PANDORA_PLOTS_HEAVY_MAX_CORES", defaults.plotsHeavyMaxCores, 1, maxCoresCeiling);
 
-const dbPoolMax = parseIntEnv("PANDORA_R_DB_POOL_MAX", defaults.dbPoolMax, 1, 16);
-const lruMaxMb = parseIntEnv("PANDORA_R_LRU_MAX_MB", defaults.lruMaxMb, 1, 16384);
+const dtThreads = parseIntEnv("R_DATATABLE_NUM_THREADS", defaults.dtThreads, 1, 32);
+const dbPoolMax = parseIntEnv("PANDORA_R_DB_POOL_MAX", defaults.dbPoolMax, 1, 64);
+const lruMaxMb = parseIntEnv("PANDORA_R_LRU_MAX_MB", defaults.lruMaxMb, 32, 65536);
+const softMemMb = parseIntEnv("PANDORA_SOFT_MEM_MB", defaults.softMemMb, 256, 65536);
 const maxMemoryRestart = parseMemoryRestartEnv("PANDORA_R_MAX_MEMORY_RESTART", defaults.maxMemRestart);
+const cronSlots = parseIntEnv("PANDORA_CRON_SLOTS", defaults.cronSlots, 1, 32);
+const cronMaxCores = parseIntEnv("PANDORA_CRON_MAX_CORES", defaults.cronMaxCores, 1, maxCoresCeiling);
+const defCronWorkerMemMb = defaults.tierIndex === 5
+    ? Math.min(24576, Math.floor((defaults.memMiB * 55) / (100 * cronSlots)))
+    : defaults.cronWorkerMemMb;
+const cronWorkerMemMb = typeof process.env.PANDORA_CRON_WORKER_MEM_MB === "string" && /^\s*\d+\s*$/.test(process.env.PANDORA_CRON_WORKER_MEM_MB)
+    ? parseIntEnv("PANDORA_CRON_WORKER_MEM_MB", defCronWorkerMemMb, 256, 1048576)
+    : parseIntEnv("PANDORA_CRON_MAX_MEM_MB", defCronWorkerMemMb, 256, 1048576);
 const watchEnabled = process.env.PANDORA_PM2_WATCH === "true";
 
 const ignoreWatch = [
@@ -299,9 +426,14 @@ function resolveSystemTimezone() {
     return null;
 }
 
+const resolvedRuntimePath = resolveRuntimePath(backendPath);
+const resolvedRuntimeTmpDir = ensureRuntimeTmpDir(resolvedRuntimePath);
+
 const systemTimezone = resolveSystemTimezone();
 const sharedEnv = {
     NODE_ENV: process.env.NODE_ENV || "production",
+    TMPDIR: resolvedRuntimeTmpDir,
+    PANDORA_RUNTIME_PATH: resolvedRuntimePath,
     ...(systemTimezone ? { TZ: systemTimezone } : {})
 };
 
@@ -311,7 +443,7 @@ const threadEnv = {
     MKL_NUM_THREADS: "1",
     BLIS_NUM_THREADS: "1",
     VECLIB_MAXIMUM_THREADS: "1",
-    R_DATATABLE_NUM_THREADS: "2"
+    R_DATATABLE_NUM_THREADS: String(dtThreads)
 };
 
 const analysisSpecs = buildPorts([8181, 8182], 8201, analysisCount).map((port, idx) => ({
@@ -347,7 +479,13 @@ const allSpecs = [
     ...plotsHeavySpecs
 ];
 
-writeWorkerPoolManifest(resolveRuntimePath(backendPath), allSpecs);
+writeWorkerPoolManifest(resolvedRuntimePath, allSpecs, {
+    cronSlots: cronSlots,
+    cronMaxCores: cronMaxCores,
+    cronWorkerMemMb: cronWorkerMemMb,
+    softMemMb: softMemMb,
+    dtThreads: dtThreads
+});
 
 const analysisWatchPaths = ["server/analysis", "server/includes", "cron/functions", "config.yml"];
 const plotsWatchPaths = ["server/plots", "server/includes", "cron/functions", "config.yml"];
@@ -372,7 +510,11 @@ function buildWorkerApp(spec) {
             PANDORA_POOL_TIER: spec.tier,
             PANDORA_MAX_CORES: String(spec.max_cores),
             PANDORA_R_DB_POOL_MAX: String(dbPoolMax),
-            PANDORA_R_LRU_MAX_MB: String(lruMaxMb)
+            PANDORA_R_LRU_MAX_MB: String(lruMaxMb),
+            PANDORA_SOFT_MEM_MB: String(softMemMb),
+            PANDORA_CRON_SLOTS: String(cronSlots),
+            PANDORA_CRON_MAX_CORES: String(cronMaxCores),
+            PANDORA_CRON_WORKER_MEM_MB: String(cronWorkerMemMb)
         }),
         output: `./server/backend/source/logs/${logBase}.log`,
         error: `./server/backend/source/logs/${logBase}-error.log`

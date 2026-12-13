@@ -28,46 +28,37 @@ pandora$handle$plots$distribution$renderPlot <- expression(
             density = digest::digest(paste0(resampleID, "_", remoteDataset, "_density_distribution_v2"), algo="md5", serialize=F), 
             boxplot = digest::digest(paste0(resampleID, "_", remoteDataset, "_boxplot_distribution_v2"), algo="md5", serialize=F)
         )
+        force_refresh <- isTRUE(if ("forceRefresh" %in% names(args)) args$forceRefresh else FALSE) ||
+            identical(tolower(trimws(as.character(if ("forceRefresh" %in% names(args)) args$forceRefresh else "")[1L])), "true")
 
         tmp_dir <- get_plots_cache_dir()
-        tmp_check_count <- 0L
-        for (name in names(plot_unique_hash)) {
-            cachedFiles <- list.files(tmp_dir, full.names = TRUE, pattern = paste0("^", plot_unique_hash[[name]], ".*\\.(svg|png)$"))
-            cachedFiles <- cachedFiles[!grepl("\\.tmp\\.", basename(cachedFiles))]
-            if (length(cachedFiles) == 0L) next
-            exts <- tolower(tools::file_ext(cachedFiles))
-
-            for (cachedFileExtension in unique(exts)) {
-                ext_files <- cachedFiles[exts == cachedFileExtension]
-                if (length(ext_files) > 1L) {
-                    best_idx <- which.max(as.numeric(file.info(ext_files)$mtime))
-                    if (length(best_idx) == 0L || is.na(best_idx)) best_idx <- 1L
-                    cachedFile <- ext_files[best_idx]
-                } else {
-                    cachedFile <- ext_files[1L]
-                }
-
-                if(file.exists(cachedFile)){
-                    fsize <- file.info(cachedFile)$size
-                    if (is.na(fsize) || fsize <= 0 || fsize > 100 * 1024^2) next
-                    raw_file <- readBin(cachedFile, "raw", n = fsize)
-                    encoded_file <- as.character(RCurl::base64Encode(raw_file, "txt"))
-                    attributes(encoded_file) <- NULL
-
-                    if(cachedFileExtension == "svg"){
-                        response_data[[name]] <- encoded_file
-                        tmp_check_count <- tmp_check_count + 1L
-                    }else if(cachedFileExtension == "png"){
-                        response_data[[paste0(name, "_png")]] <- encoded_file
-                        tmp_check_count <- tmp_check_count + 1L
-                    }
-                }
+        try_serve_cached <- function() {
+            resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 6L)
+            if (is.list(resp_check) && isTRUE(resp_check$success)) {
+                return(resp_check)
+            }
+            NULL
+        }
+        if (!isTRUE(force_refresh)) {
+            cached_resp <- try_serve_cached()
+            if (!is.null(cached_resp)) {
+                return(cached_resp)
             }
         }
-        
-        if(tmp_check_count >= 6L && !any(vapply(response_data, is.null, logical(1)))){
-            return (list(success = TRUE, message = response_data))
-        }
+
+        run_dist_cold <- function() {
+            if (isTRUE(force_refresh)) {
+                for (h_val in unlist(plot_unique_hash)) {
+                    old_files <- list.files(tmp_dir, full.names = TRUE, pattern = paste0("^", h_val))
+                    old_files <- old_files[!grepl("\\.tmp\\.", basename(old_files))]
+                    if (length(old_files) > 0L) invisible(unlink(old_files))
+                }
+            } else {
+                cached_resp <- try_serve_cached()
+                if (!is.null(cached_resp)) {
+                    return(cached_resp)
+                }
+            }
 
         resampleDetails <- db.apps.getFeatureSetData(resampleID)
         if (is.null(resampleDetails) || length(resampleDetails) == 0L) {
@@ -169,8 +160,10 @@ pandora$handle$plots$distribution$renderPlot <- expression(
         )
 
         ## 1.1 Overlaid histograms (data-adaptive bins = 30 instead of fixed binwidth = 0.5, free scales)
-        tmp_path <- tempfile(pattern = plot_unique_hash[["histogram"]], tmpdir = get_plots_cache_dir(), fileext = ".svg")
-        pandora_open_svg(tmp_path, width = dist_w, height = dist_h, pointsize = 12, family = "Arial", bg = "white")
+        p_hist_paths <- pandora_alloc_atomic_svg(tmp_dir, plot_unique_hash[["histogram"]])
+        on.exit(unlink(c(p_hist_paths$tmp_svg, p_hist_paths$tmp_png), force = TRUE), add = TRUE)
+        pandora_open_svg(p_hist_paths$tmp_svg, width = dist_w, height = dist_h, pointsize = 12, family = "Arial", bg = "white")
+        svg_dev_hist <- grDevices::dev.cur()
         tryCatch({
             p_hist <- ggplot(data_plot, aes(x = value, fill = .data[[outcome_col]])) +
                       geom_histogram(bins = 30, position = "dodge", na.rm = TRUE) +
@@ -181,15 +174,18 @@ pandora$handle$plots$distribution$renderPlot <- expression(
                       dist_theme
             suppressWarnings(print(p_hist))
         }, finally = {
-            if (grDevices::dev.cur() > 1L) grDevices::dev.off()
+            if (svg_dev_hist > 1L && svg_dev_hist %in% grDevices::dev.list()) grDevices::dev.off(svg_dev_hist)
         })
 
-        response_data$histogram <- optimizeSVGFile(tmp_path)
-        response_data$histogram_png <- convertSVGtoPNG(tmp_path)
+        comm_hist <- pandora_commit_atomic_svg(p_hist_paths, convert_png = TRUE)
+        response_data$histogram <- if (!is.null(comm_hist$final_svg)) optimizeSVGFile(comm_hist$final_svg) else FALSE
+        response_data$histogram_png <- comm_hist$png_b64
 
         ## 1.2 Density plots
-        tmp_path <- tempfile(pattern = plot_unique_hash[["density"]], tmpdir = get_plots_cache_dir(), fileext = ".svg")
-        pandora_open_svg(tmp_path, width = dist_w, height = dist_h, pointsize = 12, family = "Arial", bg = "white")
+        p_dens_paths <- pandora_alloc_atomic_svg(tmp_dir, plot_unique_hash[["density"]])
+        on.exit(unlink(c(p_dens_paths$tmp_svg, p_dens_paths$tmp_png), force = TRUE), add = TRUE)
+        pandora_open_svg(p_dens_paths$tmp_svg, width = dist_w, height = dist_h, pointsize = 12, family = "Arial", bg = "white")
+        svg_dev_dens <- grDevices::dev.cur()
         tryCatch({
             p_dens <- ggplot(data_plot, aes(x = value, colour = .data[[outcome_col]])) +
                       geom_density(na.rm = TRUE) +
@@ -200,15 +196,18 @@ pandora$handle$plots$distribution$renderPlot <- expression(
                       dist_theme
             suppressWarnings(print(p_dens))
         }, finally = {
-            if (grDevices::dev.cur() > 1L) grDevices::dev.off()
+            if (svg_dev_dens > 1L && svg_dev_dens %in% grDevices::dev.list()) grDevices::dev.off(svg_dev_dens)
         })
 
-        response_data$density <- optimizeSVGFile(tmp_path)
-        response_data$density_png <- convertSVGtoPNG(tmp_path)
+        comm_dens <- pandora_commit_atomic_svg(p_dens_paths, convert_png = TRUE)
+        response_data$density <- if (!is.null(comm_dens$final_svg)) optimizeSVGFile(comm_dens$final_svg) else FALSE
+        response_data$density_png <- comm_dens$png_b64
 
         ## 1.3 Boxplot
-        tmp_path <- tempfile(pattern = plot_unique_hash[["boxplot"]], tmpdir = get_plots_cache_dir(), fileext = ".svg")
-        pandora_open_svg(tmp_path, width = dist_w, height = dist_h, pointsize = 12, family = "Arial", bg = "white")
+        p_box_paths <- pandora_alloc_atomic_svg(tmp_dir, plot_unique_hash[["boxplot"]])
+        on.exit(unlink(c(p_box_paths$tmp_svg, p_box_paths$tmp_png), force = TRUE), add = TRUE)
+        pandora_open_svg(p_box_paths$tmp_svg, width = dist_w, height = dist_h, pointsize = 12, family = "Arial", bg = "white")
+        svg_dev_box <- grDevices::dev.cur()
         tryCatch({
             p_box <- ggplot(data_plot, aes(x = .data[[outcome_col]], y = value, fill = .data[[outcome_col]])) +
                       geom_boxplot(na.rm = TRUE) +
@@ -221,12 +220,16 @@ pandora$handle$plots$distribution$renderPlot <- expression(
                             axis.ticks.x = element_blank())
             suppressWarnings(print(p_box))
         }, finally = {
-            if (grDevices::dev.cur() > 1L) grDevices::dev.off()
+            if (svg_dev_box > 1L && svg_dev_box %in% grDevices::dev.list()) grDevices::dev.off(svg_dev_box)
         })
 
-        response_data$boxplot <- optimizeSVGFile(tmp_path)
-        response_data$boxplot_png <- convertSVGtoPNG(tmp_path)
+        comm_box <- pandora_commit_atomic_svg(p_box_paths, convert_png = TRUE)
+        response_data$boxplot <- if (!is.null(comm_box$final_svg)) optimizeSVGFile(comm_box$final_svg) else FALSE
+        response_data$boxplot_png <- comm_box$png_b64
 
         return (list(success = TRUE, message = response_data))
+        }
+
+        return(pandora_with_cache_lock(paste0("distribution:", req$uid, ":", plot_unique_hash$histogram), run_dist_cold()))
     }
 )

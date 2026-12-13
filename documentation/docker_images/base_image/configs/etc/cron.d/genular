@@ -2,6 +2,7 @@
 # Regenerated dynamically for 1..PANDORA_CRON_SLOTS on container boot by /usr/local/bin/configure_runtime_pool.sh
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+TMPDIR=/mnt/runtime/tmp
 OPENBLAS_NUM_THREADS=1
 OMP_NUM_THREADS=1
 MKL_NUM_THREADS=1
@@ -10,7 +11,9 @@ VECLIB_MAXIMUM_THREADS=1
 R_DATATABLE_NUM_THREADS=1
 PANDORA_RUNTIME_PATH=/mnt/runtime
 PANDORA_CRON_SLOTS=1
+PANDORA_CRON_WORKER_MEM_MB=2600
+PANDORA_SOFT_MEM_MB=1400
 
 # Look for new analysis and try to process them
-* * * * * root install -d -m 2770 -o genular -g www-data "/mnt/runtime/locks" && /usr/bin/env PANDORA_CRON_SLOT=1 /usr/bin/bash /var/www/genular/pandora-backend/cron/run_slot.sh 1 >> /var/log/pandora-cron.log 2>&1
+* * * * * root install -d -m 2770 -o genular -g www-data "/mnt/runtime/locks" "/mnt/runtime/tmp" && /usr/bin/env PANDORA_CRON_SLOT=1 /usr/bin/bash /var/www/genular/pandora-backend/cron/run_slot.sh 1 >> /var/log/pandora-cron.log 2>&1
 * * * * * root /usr/bin/bash /var/www/genular/pandora-backend/cron/maintenance.sh >> /var/log/pandora-cron.log 2>&1

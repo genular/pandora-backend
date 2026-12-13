@@ -47,17 +47,23 @@ if(is.na(SERVER_NAME) || is.null(SERVER_NAME) || grepl("^--slot=[0-9]+$", SERVER
     SERVER_NAME <- "cron_analysis"
 }
 
-if (requireNamespace("data.table", quietly = TRUE)) {
-    .dt_env <- trimws(Sys.getenv("R_DATATABLE_NUM_THREADS", unset = ""))
-    if (!nzchar(.dt_env)) {
-        .dt_env <- trimws(Sys.getenv("PANDORA_DT_THREADS", unset = ""))
-    }
-    .dt_default <- if (identical(SERVER_NAME, "cron_analysis")) 1L else 2L
-    .dt_parsed <- suppressWarnings(as.integer(.dt_env))
-    .dt_threads <- if (length(.dt_parsed) == 1L && !is.na(.dt_parsed) && .dt_parsed >= 1L) .dt_parsed else .dt_default
-    data.table::setDTthreads(.dt_threads)
-    rm(.dt_env, .dt_default, .dt_parsed, .dt_threads)
+.dt_env <- trimws(Sys.getenv("R_DATATABLE_NUM_THREADS", unset = ""))
+if (!nzchar(.dt_env)) {
+    .dt_env <- trimws(Sys.getenv("PANDORA_R_DATATABLE_NUM_THREADS", unset = ""))
 }
+if (!nzchar(.dt_env)) {
+    .dt_env <- trimws(Sys.getenv("PANDORA_DT_THREADS", unset = ""))
+}
+.dt_default <- if (identical(SERVER_NAME, "cron_analysis")) 1L else 2L
+.dt_parsed <- suppressWarnings(as.integer(.dt_env))
+.dt_threads <- if (length(.dt_parsed) == 1L && !is.na(.dt_parsed) && .dt_parsed >= 1L) .dt_parsed else .dt_default
+if (!nzchar(trimws(Sys.getenv("R_DATATABLE_NUM_THREADS", unset = "")))) {
+    Sys.setenv(R_DATATABLE_NUM_THREADS = as.character(.dt_threads))
+}
+if (requireNamespace("data.table", quietly = TRUE)) {
+    data.table::setDTthreads(.dt_threads)
+}
+rm(.dt_env, .dt_default, .dt_parsed, .dt_threads)
 
 pandoraConfig <- config::get(file = "config.yml")
 
@@ -143,6 +149,7 @@ pandora_cache_secret <- function() {
 }
 
 TEMP_DIR <- pandora_resolve_runtime_dir()
+dir.create(file.path(TEMP_DIR, "tmp"), recursive = TRUE, mode = "0770", showWarnings = FALSE)
 PLOTS_CACHE_DIR <- file.path(TEMP_DIR, "plots_cache")
 UPTIME_PID <- file.path(TEMP_DIR, paste0("uptime_", SERVER_NAME, ".pid"))
 if (identical(SERVER_NAME, "cron_analysis")) {
@@ -233,7 +240,8 @@ source("server/includes/functions/database.R")
 source("server/includes/functions/user_logger.R")
 
 create_directory(TEMP_DIR)
-for (.rt_sub in c("downloads", "plots_cache", "locks", "cron_data", "extract")) {
+dir.create(file.path(TEMP_DIR, "tmp"), recursive = TRUE, mode = "0770", showWarnings = FALSE)
+for (.rt_sub in c("tmp", "downloads", "plots_cache", "locks", "cron_data", "extract")) {
     pandora_ensure_private_dir(file.path(TEMP_DIR, .rt_sub), mode = "2770", fallback_mode = "0770")
 }
 rm(.rt_sub)

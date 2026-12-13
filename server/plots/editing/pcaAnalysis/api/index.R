@@ -364,11 +364,35 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
 
         pca_cache_hash <- digest::digest(cache_key_base, algo = "md5", serialize = FALSE)
         resp_cache_path <- file.path(cache_dir, paste0("pca_resp_v3_", pca_cache_hash, ".rds"))
-        if (isTRUE(force_refresh)) {
-            if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
-        } else if (file.exists(resp_cache_path)) {
+        try_serve_cached_pca <- function() {
+            if (!file.exists(resp_cache_path)) {
+                return(NULL)
+            }
             resp_check <- tryCatch(readRDS(resp_cache_path), error = function(e) NULL)
             if (is.list(resp_check) && isTRUE(resp_check$success)) {
+                if (is.list(resp_check$message)) {
+                    soh <- resp_check$message$saveObjectHash
+                    if (is.character(soh) && length(soh) == 1L && !is.na(soh) && nzchar(soh)) {
+                        rdata_p <- file.path(cache_dir, paste0(soh, ".Rdata"))
+                        if (file.exists(rdata_p)) {
+                            try(pandora_register_temp_artifact(req$uid, rdata_p, "application/octet-stream", soh), silent = TRUE)
+                        }
+                    }
+                    sdh <- resp_check$message$saveDatasetHash
+                    if (is.character(sdh) && length(sdh) == 1L && !is.na(sdh) && nzchar(sdh)) {
+                        csv_p <- file.path(cache_dir, paste0(sdh, ".csv"))
+                        if (file.exists(csv_p)) {
+                            try(pandora_register_temp_artifact(req$uid, csv_p, "text/csv; charset=utf-8", sdh), silent = TRUE)
+                        }
+                    }
+                }
+                return(resp_check)
+            }
+            NULL
+        }
+        if (!isTRUE(force_refresh)) {
+            resp_check <- try_serve_cached_pca()
+            if (!is.null(resp_check)) {
                 print("==> Serving request response from cache")
                 return(resp_check)
             }
@@ -376,9 +400,11 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
 
         pca_lock_key <- paste0("pca_resp_v3_", pca_cache_hash)
         run_pca_cold <- function() {
-            if (!isTRUE(force_refresh) && file.exists(resp_cache_path)) {
-                resp_check <- tryCatch(readRDS(resp_cache_path), error = function(e) NULL)
-                if (is.list(resp_check) && isTRUE(resp_check$success)) {
+            if (isTRUE(force_refresh)) {
+                if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
+            } else {
+                resp_check <- try_serve_cached_pca()
+                if (!is.null(resp_check)) {
                     print("==> Serving request response from cache (post-lock)")
                     return(resp_check)
                 }
@@ -1065,7 +1091,7 @@ pandora$handle$plots$editing$pcaAnalysis$renderPlot <- expression(
         }
 
         if (exists("pandora_with_cache_lock", mode = "function")) {
-            return(pandora_with_cache_lock(lock_key = pca_lock_key, expr = run_pca_cold(), timeout_ms = 60000L))
+            return(pandora_with_cache_lock(lock_key = pca_lock_key, expr = run_pca_cold(), timeout_ms = 180000L))
         }
         return(run_pca_cold())
     }

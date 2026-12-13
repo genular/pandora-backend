@@ -18,7 +18,8 @@ ensure_runtime_tree() {
 		"${base_dir}/php_sessions" \
 		"${base_dir}/uploads" \
 		"${base_dir}/locks" \
-		"${base_dir}/extract"
+		"${base_dir}/extract" \
+		"${base_dir}/tmp"
 	sudo chown -R genular:www-data "${base_dir}"
 	sudo chmod 2770 \
 		"${base_dir}" \
@@ -28,7 +29,8 @@ ensure_runtime_tree() {
 		"${base_dir}/php_sessions" \
 		"${base_dir}/uploads" \
 		"${base_dir}/locks" \
-		"${base_dir}/extract"
+		"${base_dir}/extract" \
+		"${base_dir}/tmp"
 }
 
 needs_storage_post_install() {
@@ -223,9 +225,9 @@ if [ -f "$CONFIG_FILE" ]; then
 	sudo chown genular:www-data "$CONFIG_FILE"
 	sudo chmod 0640 "$CONFIG_FILE"
 fi
-sudo rm -f "${BACKEND_DIR}/server/backend/public/downloads/"*.tar.gz
+sudo rm -f "${BACKEND_DIR}/server/backend/public/downloads/"*.tar.gz "${BACKEND_DIR}/Rplots.pdf"
 
-# Refresh dynamic runtime pool outputs when /mnt/usrdata shifts RUNTIME_DIR (or pool env is missing/stale)
+# Refresh dynamic runtime pool outputs when /mnt/usrdata shifts RUNTIME_DIR (or pool env/manifest is missing/stale)
 CURRENT_POOL_RUNTIME=""
 if [ -f /etc/pandora-pool.env ]; then
 	CURRENT_POOL_RUNTIME="$(sed -n "s/^export PANDORA_RUNTIME_PATH='\(.*\)'$/\1/p" /etc/pandora-pool.env | head -n 1)"
@@ -234,7 +236,7 @@ POOL_SCRIPT="/usr/local/bin/configure_runtime_pool.sh"
 if [ ! -x "$POOL_SCRIPT" ] && [ -f "${BACKEND_DIR}/documentation/docker_images/configure_runtime_pool.sh" ]; then
 	POOL_SCRIPT="${BACKEND_DIR}/documentation/docker_images/configure_runtime_pool.sh"
 fi
-if [ -f "$POOL_SCRIPT" ] && { [ "$CURRENT_POOL_RUNTIME" != "$RUNTIME_DIR" ] || [ ! -f "${RUNTIME_DIR}/worker_pool.json" ]; }; then
+if [ -f "$POOL_SCRIPT" ] && { [ "$CURRENT_POOL_RUNTIME" != "$RUNTIME_DIR" ] || [ ! -f "${RUNTIME_DIR}/worker_pool.json" ] || ! grep -q '"cron_slots"' "${RUNTIME_DIR}/worker_pool.json" 2>/dev/null; }; then
 	if [ "$(id -u)" -eq 0 ]; then
 		PANDORA_RUNTIME_PATH="$RUNTIME_DIR" /bin/bash "$POOL_SCRIPT"
 	else

@@ -139,27 +139,37 @@ $app->add(function (Request $request, Response $response, callable $next) use ($
 	}
 
 	$clientIp = AuthSecurityService::resolveClientIp();
-	$recordInvalidToken = static function () use ($container, $clientIp): void {
+	$rejectInvalidToken = static function (string $message) use ($container, $response, $unauthorized, $clientIp, $token): Response {
 		try {
 			$sec = new AuthSecurityService($container->get('Medoo\Medoo'));
-			$sec->consumeRateLimit('auth_bad_token', $clientIp, 60, 300);
+			$normIp = AuthSecurityService::normalizeIp($clientIp) ?: '0.0.0.0';
+			$tokenDigestPrefix = substr(hash('sha256', (string) $token), 0, 12);
+			$perTokenState = $sec->consumeAccountRateLimit('auth_bad_token', $normIp . '|' . $tokenDigestPrefix, 30, 300);
+			if (empty($perTokenState['allowed'])) {
+				$retryAfter = max(1, (int) ($perTokenState['retry_after'] ?? 60));
+				return $response->withHeader('Retry-After', (string) $retryAfter)->withJson([
+					'error' => [
+						'message' => 'Too many invalid authentication attempts. Please wait and try again.',
+						'status' => 429,
+						'error' => true,
+					],
+				], 429);
+			}
+			$ipState = $sec->consumeRateLimit('auth_bad_token_ip', $normIp, 600, 300);
+			if (empty($ipState['allowed'])) {
+				$retryAfter = max(1, (int) ($ipState['retry_after'] ?? 60));
+				return $response->withHeader('Retry-After', (string) $retryAfter)->withJson([
+					'error' => [
+						'message' => 'Too many invalid authentication attempts. Please wait and try again.',
+						'status' => 429,
+						'error' => true,
+					],
+				], 429);
+			}
 		} catch (\Throwable $ignored) {
 		}
+		return $unauthorized($message);
 	};
-	try {
-		$secCheck = new AuthSecurityService($container->get('Medoo\Medoo'));
-		$badState = $secCheck->peekRateLimit('auth_bad_token', $clientIp, 60, 300);
-		if (!$badState['allowed']) {
-			return $response->withHeader('Retry-After', (string) $badState['retry_after'])->withJson([
-				'error' => [
-					'message' => 'Too many invalid authentication attempts. Please wait and try again.',
-					'status' => 429,
-					'error' => true,
-				],
-			], 429);
-		}
-	} catch (\Throwable $ignored) {
-	}
 
 	$start = microtime(true);
 
@@ -180,8 +190,7 @@ $app->add(function (Request $request, Response $response, callable $next) use ($
 			]);
 			return $next($request, $response);
 		}
-		$recordInvalidToken();
-		return $unauthorized('Invalid Authentication');
+		return $rejectInvalidToken('Invalid Authentication');
 	}
 
 	if (ApiKeyService::isSessionTokenFormat($token)) {
@@ -198,10 +207,8 @@ $app->add(function (Request $request, Response $response, callable $next) use ($
 			]);
 			return $next($request, $response);
 		}
-		$recordInvalidToken();
-		return $unauthorized('Invalid Authentication');
+		return $rejectInvalidToken('Invalid Authentication');
 	}
 
-	$recordInvalidToken();
-	return $unauthorized('Invalid Token');
+	return $rejectInvalidToken('Invalid Token');
 });

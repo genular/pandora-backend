@@ -41,7 +41,7 @@ $app->get('/backend/system/validation/database/{validationTable:.*}/{validationF
 	$isKeyField = ($validationField === 'registration_key' || $validationField === 'invite_code');
 	$limit = $isKeyField
 		? $security->consumeRateLimit('validation_key_ip', $ip, 10, 300)
-		: $security->consumeRateLimit('validation_ip', $ip, 30, 60);
+		: $security->consumeRateLimit('validation_ip', $ip, 240, 60);
 	if (empty($limit['allowed'])) {
 		$retryAfter = isset($limit['retry_after']) ? max(1, (int) $limit['retry_after']) : ($isKeyField ? 300 : 60);
 		return $response

@@ -4,7 +4,7 @@
 # Invoked exclusively by cron/main.R via cron/functions/supervisor.R.
 # Args: <in_rds> <out_rds> <stage_file>
 
-for (.thr_var in c("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")) {
+for (.thr_var in c("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "R_DATATABLE_NUM_THREADS")) {
     .thr_val <- list("1")
     names(.thr_val) <- .thr_var
     do.call(Sys.setenv, .thr_val)
@@ -232,6 +232,25 @@ if (identical(chosen_backend, "domc")) {
 } else if (identical(chosen_backend, "psock") && requireNamespace("doParallel", quietly = TRUE)) {
     psock_cl <- parallel::makePSOCKcluster(min(cores, 4L))
     on.exit(try(parallel::stopCluster(psock_cl), silent = TRUE), add = TRUE)
+    parallel::clusterEvalQ(psock_cl, {
+        Sys.setenv(
+            OMP_NUM_THREADS = "1",
+            OPENBLAS_NUM_THREADS = "1",
+            MKL_NUM_THREADS = "1",
+            BLIS_NUM_THREADS = "1",
+            VECLIB_MAXIMUM_THREADS = "1",
+            R_DATATABLE_NUM_THREADS = "1"
+        )
+        if (requireNamespace("data.table", quietly = TRUE)) {
+            try(data.table::setDTthreads(1L), silent = TRUE)
+        }
+        options(device = function(...) {
+            dots <- list(...)
+            dots$file <- NULL
+            do.call(grDevices::pdf, c(list(file = NULL), dots))
+        })
+        invisible(TRUE)
+    })
     doParallel::registerDoParallel(psock_cl)
 } else {
     if (requireNamespace("foreach", quietly = TRUE)) {

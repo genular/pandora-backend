@@ -66,9 +66,9 @@ CREATE TABLE `dataset_queue` (
   `lease_expires_at` datetime DEFAULT NULL COMMENT 'Lease expiry after which another cron slot may reclaim',
   `servers_total` int(11) DEFAULT 0 COMMENT 'Total number of created cloud servers that needs to do processing',
   `created` datetime DEFAULT NULL COMMENT 'Initial Created time',
-  `created_ip_address` varchar(15) DEFAULT NULL,
+  `created_ip_address` varchar(45) DEFAULT NULL,
   `updated` datetime DEFAULT NULL COMMENT 'Updated time',
-  `updated_ip_address` varchar(15) DEFAULT NULL
+  `updated_ip_address` varchar(45) DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci COMMENT='Main Model Processing JOB/task queue';
 
 -- --------------------------------------------------------

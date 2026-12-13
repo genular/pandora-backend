@@ -600,20 +600,40 @@ caretTrainModel <- function(data, model_details, problemType, outcomeColumn, pre
             model_specific_args$importance <- "impurity"
         }
     }
-    # Avoid nested multi-core thread pools when parallel CV folds are active
-    active_cores <- if (exists("CORES", inherits = TRUE)) suppressWarnings(as.integer(base::get("CORES", inherits = TRUE))[1L]) else NA_integer_
+    # Pin internal C++/std::thread counts in BOTH parallel CV and sequential (cores == 1) modes
+    active_cores <- if (exists("cores", inherits = TRUE)) {
+        suppressWarnings(as.integer(base::get("cores", inherits = TRUE))[1L])
+    } else if (exists("CORES", inherits = TRUE)) {
+        suppressWarnings(as.integer(base::get("CORES", inherits = TRUE))[1L])
+    } else {
+        NA_integer_
+    }
     if (is.na(active_cores) || active_cores < 1L) {
         active_cores <- if (requireNamespace("foreach", quietly = TRUE)) suppressWarnings(as.integer(foreach::getDoParWorkers())[1L]) else 1L
     }
-    if (isTRUE(tc_parallel) && !is.na(active_cores) && active_cores > 1L &&
-        is.character(model_details$internal_id) && length(model_details$internal_id) == 1L) {
-        if (identical(model_details$internal_id, "ranger") &&
+    if (is.na(active_cores) || active_cores < 1L) {
+        active_cores <- 1L
+    }
+    inner_threads <- if (isTRUE(tc_parallel) && active_cores > 1L) 1L else max(1L, as.integer(active_cores))
+    if (is.character(model_details$internal_id) && length(model_details$internal_id) == 1L) {
+        mid_id <- model_details$internal_id
+        if (identical(mid_id, "ranger") &&
             is.null(model_specific_args[["num.threads"]]) && !("num.threads" %in% names(tuneList))) {
-            model_specific_args[["num.threads"]] <- 1L
-        } else if (model_details$internal_id %in% c("xgbTree", "xgbLinear", "xgbDART") &&
+            model_specific_args[["num.threads"]] <- inner_threads
+        } else if (mid_id %in% c("xgbTree", "xgbLinear", "xgbDART") &&
             is.null(model_specific_args[["nthread"]]) && !("nthread" %in% names(tuneList)) &&
             (!is.list(model_specific_args[["params"]]) || is.null(model_specific_args[["params"]][["nthread"]]))) {
-            model_specific_args[["nthread"]] <- 1L
+            model_specific_args[["nthread"]] <- inner_threads
+        } else if (identical(mid_id, "Rborist") &&
+            is.null(model_specific_args[["nThread"]]) && !("nThread" %in% names(tuneList))) {
+            model_specific_args[["nThread"]] <- inner_threads
+        } else if (identical(mid_id, "catboost.caret") &&
+            is.null(model_specific_args[["thread_count"]]) && !("thread_count" %in% names(tuneList))) {
+            model_specific_args[["thread_count"]] <- inner_threads
+        } else if (identical(mid_id, "lightgbm") &&
+            is.null(model_specific_args[["num_threads"]]) && !("num_threads" %in% names(tuneList)) &&
+            (!is.list(model_specific_args[["params"]]) || is.null(model_specific_args[["params"]][["num_threads"]]))) {
+            model_specific_args[["num_threads"]] <- inner_threads
         }
     }
 

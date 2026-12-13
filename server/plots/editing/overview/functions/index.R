@@ -30,7 +30,13 @@ plot_tableplot = function(dataset, settings, fileHeader){
 
 save_tableplot = function(plot_data, path, settings){
     old_warn <- getOption("warn")
-    on.exit(options(warn = old_warn), add = TRUE)
+    prev_dev <- grDevices::dev.cur()
+    on.exit({
+        while (grDevices::dev.cur() > prev_dev && grDevices::dev.cur() > 1L) {
+            try(grDevices::dev.off(), silent = TRUE)
+        }
+        options(warn = old_warn)
+    }, add = TRUE)
 
     results <- list(status = FALSE, data = NULL)
     input_args <- list(plot_data, filename = path, width = 12 * settings$aspect_ratio, height = 12, onePage = TRUE)
@@ -41,8 +47,12 @@ save_tableplot = function(plot_data, path, settings){
         ),
         error = function(e) { return(e) }
     )
+    while (grDevices::dev.cur() > prev_dev && grDevices::dev.cur() > 1L) {
+        try(grDevices::dev.off(), silent = TRUE)
+    }
     options(warn = -1)
-    if (!inherits(model.execution, "error") && !inherits(results$data, "try-error")) {
+    if (!inherits(model.execution, "error") && !inherits(results$data, "try-error") &&
+        file.exists(path) && !is.na(file.info(path)$size) && file.info(path)$size > 0) {
         results$status <- TRUE
     } else {
         if (inherits(results$data, "try-error")) {

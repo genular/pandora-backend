@@ -66,25 +66,36 @@ pandora$handle$plots$correlation$renderPlot <- expression(
         }
 
         plotUniqueHash <-  digest::digest(plotUniqueHash, algo="md5", serialize=F)
+        force_refresh <- isTRUE(if (is.list(settings)) settings$forceRefresh else FALSE) ||
+            isTRUE(if ("forceRefresh" %in% names(args)) args$forceRefresh else FALSE) ||
+            identical(tolower(trimws(as.character(if ("forceRefresh" %in% names(args)) args$forceRefresh else "")[1L])), "true")
 
         tmp_dir <- get_plots_cache_dir()
-        cachedFiles <- list.files(tmp_dir, full.names = TRUE, pattern = paste0("^", plotUniqueHash, ".*\\.svg$"))
-        cachedFiles <- cachedFiles[!grepl("\\.tmp\\.", basename(cachedFiles))]
-        ## Check if some files were found in cache dir that match our unique hash
-        if (length(cachedFiles) > 0L) {
-            best_idx <- if (length(cachedFiles) > 1L) which.max(as.numeric(file.info(cachedFiles)$mtime)) else 1L
-            if (length(best_idx) == 0L || is.na(best_idx)) best_idx <- 1L
-            cachedFile <- cachedFiles[best_idx]
-            fsize <- if (file.exists(cachedFile)) file.info(cachedFile)$size else NA_real_
-            cachedFile_png <- sub("\\.svg$", ".png", cachedFile, ignore.case = TRUE)
-            png_size <- if (file.exists(cachedFile_png)) file.info(cachedFile_png)$size else NA_real_
-            if (!is.na(fsize) && fsize > 0 && fsize <= 100 * 1024^2 && !is.na(png_size) && png_size > 0 && png_size <= 100 * 1024^2) {
-                results$status <- TRUE
-                results$image <- as.character(RCurl::base64Encode(readBin(cachedFile, "raw", n = fsize), "txt"))
-                results$image_png <- as.character(RCurl::base64Encode(readBin(cachedFile_png, "raw", n = png_size), "txt"))
-                return(list(status = results$status, image = results$image, image_png = results$image_png))
+        try_serve_cached <- function() {
+            cached_hit <- getPreviouslySavedResponse(list(image = plotUniqueHash), list(image = NULL, image_png = NULL), 2L)
+            if (is.list(cached_hit) && isTRUE(cached_hit$success)) {
+                return(list(status = TRUE, image = cached_hit$message$image, image_png = cached_hit$message$image_png))
+            }
+            NULL
+        }
+        if (!isTRUE(force_refresh)) {
+            cached_resp <- try_serve_cached()
+            if (!is.null(cached_resp)) {
+                return(cached_resp)
             }
         }
+
+        run_corr_cold <- function() {
+            if (isTRUE(force_refresh)) {
+                old_files <- list.files(tmp_dir, full.names = TRUE, pattern = paste0("^", plotUniqueHash))
+                old_files <- old_files[!grepl("\\.tmp\\.", basename(old_files))]
+                if (length(old_files) > 0L) invisible(unlink(old_files))
+            } else {
+                cached_resp <- try_serve_cached()
+                if (!is.null(cached_resp)) {
+                    return(cached_resp)
+                }
+            }
 
         ## 1st - Get JOB and his Info from database
         resampleDetails <- db.apps.getFeatureSetData(resampleID)
@@ -206,9 +217,11 @@ pandora$handle$plots$correlation$renderPlot <- expression(
             }
         }
 
-        tmp_path <- tempfile(pattern = plotUniqueHash, tmpdir = get_plots_cache_dir(), fileext = ".svg")
-        pandora_open_svg(tmp_path, width = 8, height = 8, pointsize = 12, family = "Arial", bg = "white")
-        on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+        p_svg <- pandora_alloc_atomic_svg(tmp_dir, plotUniqueHash)
+        on.exit(unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE), add = TRUE)
+        pandora_open_svg(p_svg$tmp_svg, width = 8, height = 8, pointsize = 12, family = "Arial", bg = "white")
+        svg_dev <- grDevices::dev.cur()
+        on.exit(if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE), add = TRUE)
 
         process.execution <- tryCatch(
             garbage <- R.utils::captureOutput(
@@ -216,16 +229,23 @@ pandora$handle$plots$correlation$renderPlot <- expression(
             ),
             error = function(e) { return(e) }
         )
-        grDevices::dev.off()
+        if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-        if (inherits(process.execution, "error") || !file.exists(tmp_path)) {
+        if (inherits(process.execution, "error") || !file.exists(p_svg$tmp_svg)) {
             return(list(status = FALSE, image = NULL, image_png = NULL))
         }
 
-        results$image <- optimizeSVGFile(tmp_path)
-        results$image_png <- convertSVGtoPNG(tmp_path)
+        committed <- pandora_commit_atomic_svg(p_svg, convert_png = TRUE)
+        if (is.null(committed$final_svg) || !file.exists(committed$final_svg)) {
+            return(list(status = FALSE, image = NULL, image_png = NULL))
+        }
+        results$image <- optimizeSVGFile(committed$final_svg)
+        results$image_png <- committed$png_b64
         results$status <- !isFALSE(results$image)
 
         return(list(status = results$status, image = results$image, image_png = results$image_png))
+        }
+
+        return(pandora_with_cache_lock(paste0("corr:", req$uid, ":", plotUniqueHash), run_corr_cold()))
     }
 )

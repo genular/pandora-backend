@@ -120,12 +120,7 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
             interactiveData = pandora_make_scoped_hash(paste0(selectedFileID, "_", file_identity, "_", settings_hash_str, "_editing_clustering_interactive_v3"), uid = req$uid, hex_len = 40L)
         )
 
-        if (isTRUE(force_refresh)) {
-            for (h_val in unlist(plot_unique_hash)) {
-                old_files <- list.files(cache_dir, full.names = TRUE, pattern = paste0("^", h_val))
-                if (length(old_files) > 0L) invisible(unlink(old_files))
-            }
-        } else {
+        try_serve_cached <- function() {
             resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 4L)
             if (is.list(resp_check)) {
                 cached_soh <- resp_check$message$saveObjectHash
@@ -135,7 +130,29 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
                 print("==> Serving request response from cache")
                 return(resp_check)
             }
+            NULL
         }
+
+        if (!isTRUE(force_refresh)) {
+            cached_hit <- try_serve_cached()
+            if (!is.null(cached_hit)) {
+                return(cached_hit)
+            }
+        }
+
+        run_edit_hm_cold <- function() {
+            if (isTRUE(force_refresh)) {
+                for (h_val in unlist(plot_unique_hash)) {
+                    old_files <- list.files(cache_dir, full.names = TRUE, pattern = paste0("^", h_val))
+                    old_files <- old_files[!grepl("\\.tmp\\.", basename(old_files))]
+                    if (length(old_files) > 0L) invisible(unlink(old_files))
+                }
+            } else {
+                cached_hit <- try_serve_cached()
+                if (!is.null(cached_hit)) {
+                    return(cached_hit)
+                }
+            }
 
         selectedFilePath <- downloadDataset(selectedFileDetails[1,]$file_path)
         if (isFALSE(selectedFilePath) || is.na(selectedFilePath)) {
@@ -285,17 +302,22 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
             svg_width <- min(16, max(8, raw_w_cm / 2.54))
             svg_height <- min(16, max(6, svg_width * raw_ratio))
 
-            tmp_path <- tempfile(pattern = plot_unique_hash[["clustering_plot"]], tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-            pandora_open_svg(tmp_path, width = svg_width, height = svg_height, pointsize = 12, family = "Arial", bg = "white")
-            on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+            p_svg <- pandora_alloc_atomic_svg(cache_dir, plot_unique_hash[["clustering_plot"]])
+            on.exit(unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE), add = TRUE)
+            pandora_open_svg(p_svg$tmp_svg, width = svg_width, height = svg_height, pointsize = 12, family = "Arial", bg = "white")
+            svg_dev <- grDevices::dev.cur()
+            on.exit(if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE), add = TRUE)
             grid::grid.newpage()
             grid::pushViewport(grid::viewport(width = 0.96, height = 0.96))
             grid::grid.draw(clustering_out$gtable)
             grid::popViewport()
-            grDevices::dev.off()
+            if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-            response_data$clustering_plot <- optimizeSVGFile(tmp_path)
-            response_data$clustering_plot_png <- convertSVGtoPNG(tmp_path)
+            committed <- pandora_commit_atomic_svg(p_svg, convert_png = TRUE)
+            if (!is.null(committed$final_svg) && file.exists(committed$final_svg)) {
+                response_data$clustering_plot <- optimizeSVGFile(committed$final_svg)
+                response_data$clustering_plot_png <- committed$png_b64
+            }
         }else{
             print("===> Error while plot.heatmap")
             print("=============> Columns used in clustering")
@@ -561,6 +583,9 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
         try(pandora_register_temp_artifact(req$uid, tmp_path, "application/octet-stream", response_data$saveObjectHash), silent = TRUE)
 
         return (list(success = TRUE, message = response_data))
+        }
+
+        return(pandora_with_cache_lock(paste0("edit_hm:", plot_unique_hash$clustering_plot), run_edit_hm_cold()))
     }
 )
 

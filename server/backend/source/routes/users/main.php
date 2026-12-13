@@ -352,7 +352,7 @@ $app->get('/backend/user/captcha', function (Request $request, Response $respons
 
     $security = new \PANDORA\System\AuthSecurityService($this->get('Medoo\Medoo'));
     $ip = \PANDORA\System\AuthSecurityService::resolveClientIp();
-    $limit = $security->consumeRateLimit('captcha_ip', $ip, 30, 60);
+    $limit = $security->consumeRateLimit('captcha_ip', $ip, 180, 60);
     if (empty($limit['allowed'])) {
         $retryAfter = isset($limit['retry_after']) ? max(1, (int) $limit['retry_after']) : 60;
         return $response
@@ -796,8 +796,21 @@ $app->post('/backend/user/register', function (Request $request, Response $respo
 		$captcha = $parseCaptcha($post['user']);
 	}
 
+	/** @var \PANDORA\System\AdminService $AdminService */
+	$AdminService = $this->get('PANDORA\System\AdminService');
+	$totalUsersRegistered = $users->countTotalUsers();
+
+	$preSubmittedKey = (isset($post['user']) && is_array($post['user']) && isset($post['user']['registration_key']) && is_scalar($post['user']['registration_key']))
+		? trim((string) $post['user']['registration_key'])
+		: '';
+	$hasPrevalidatedInviteCode = false;
+	if ($preSubmittedKey !== '' && (int) $totalUsersRegistered >= 1) {
+		$preInviteEval = $AdminService->evaluateRegistrationCode($preSubmittedKey, (int) $totalUsersRegistered);
+		$hasPrevalidatedInviteCode = ($preInviteEval['valid'] === true && !empty($preInviteEval['invite_id']));
+	}
+
 	$ip = \PANDORA\System\AuthSecurityService::resolveClientIp();
-	$state = $security->checkState('register', $ip);
+	$state = $security->checkState('register', $ip, '', $hasPrevalidatedInviteCode);
 
 	if (!empty($state['locked'])) {
 		$retryAfter = isset($state['retry_after']) ? max(1, (int) $state['retry_after']) : 60;
@@ -873,10 +886,8 @@ $app->post('/backend/user/register', function (Request $request, Response $respo
 	$validation_hash = null;
 	$issuedRecoveryKey = null;
 	$assignedAccountType = null;
-	/** @var \PANDORA\System\AdminService $AdminService */
-	$AdminService = $this->get('PANDORA\System\AdminService');
+	$usedInviteCode = false;
 
-	$totalUsersRegistered = $users->countTotalUsers();
 	$this->get('Monolog\Logger')->info("PANDORA '/backend/user/register' Total registered users: " . $totalUsersRegistered);
 
 	if (isset($post['user']) && is_array($post['user'])) {
@@ -1007,6 +1018,7 @@ $app->post('/backend/user/register', function (Request $request, Response $respo
 									$user_id = $createdUid;
 									$issuedRecoveryKey = $users->getLastIssuedRecoveryKey();
 									$assignedAccountType = $account_type;
+									$usedInviteCode = !empty($codeEval['invite_id']);
 									$post["user"]["user_id"] = $user_id;
 								}
 							}
@@ -1066,7 +1078,7 @@ $app->post('/backend/user/register', function (Request $request, Response $respo
 	}
 
 	$security->clearAccountIpFailures('register', $ip);
-	$security->recordRegistrationSuccess($ip);
+	$security->recordRegistrationSuccess($ip, $usedInviteCode);
 
 	return $response->withJson([
 		"success" => true,
@@ -1093,7 +1105,7 @@ $app->post('/backend/user/register', function (Request $request, Response $respo
 $app->get('/backend/user/verify/{validation_hash:.*}', function (Request $request, Response $response, array $args) {
     $security = new \PANDORA\System\AuthSecurityService($this->get('Medoo\Medoo'));
     $ip = \PANDORA\System\AuthSecurityService::resolveClientIp();
-    $lim = $security->consumeRateLimit('email_verify_ip', $ip, 20, 900);
+    $lim = $security->consumeRateLimit('email_verify_ip', $ip, 120, 900);
     if (empty($lim['allowed'])) {
         return $response
             ->withHeader('Retry-After', (string) max(1, (int) ($lim['retry_after'] ?? 60)))

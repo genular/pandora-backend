@@ -24,16 +24,20 @@ min_int() {
     fi
 }
 
-detect_mem_gib() {
+detect_mem_mib() {
+    if [ -n "${PANDORA_DETECTED_MEM_MIB:-}" ] && [[ "${PANDORA_DETECTED_MEM_MIB}" =~ ^[0-9]+$ ]] && [ "$((10#${PANDORA_DETECTED_MEM_MIB}))" -ge 1 ]; then
+        printf '%d' "$((10#${PANDORA_DETECTED_MEM_MIB}))"
+        return 0
+    fi
     if [ -n "${PANDORA_DETECTED_MEM_GIB:-}" ] && [[ "${PANDORA_DETECTED_MEM_GIB}" =~ ^[0-9]+$ ]] && [ "$((10#${PANDORA_DETECTED_MEM_GIB}))" -ge 1 ]; then
-        printf '%d' "$((10#${PANDORA_DETECTED_MEM_GIB}))"
+        printf '%d' "$(( (10#${PANDORA_DETECTED_MEM_GIB}) * 1024 ))"
         return 0
     fi
 
     local host_kb host_bytes cg_raw eff_bytes
     host_kb="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || true)"
     if [ -z "$host_kb" ] || ! [[ "$host_kb" =~ ^[0-9]+$ ]]; then
-        printf '8'
+        printf '8192'
         return 0
     fi
     host_bytes="$(awk -v kb="$host_kb" 'BEGIN { printf "%.0f", kb * 1024 }')"
@@ -51,7 +55,7 @@ detect_mem_gib() {
         fi
     fi
 
-    awk -v b="$eff_bytes" 'BEGIN { g = int(b / 1073741824); if (g < 1) g = 1; printf "%d", g }'
+    awk -v b="$eff_bytes" 'BEGIN { m = int(b / 1048576); if (m < 1) m = 1; printf "%d", m }'
 }
 
 detect_cpus() {
@@ -357,60 +361,147 @@ if [ -z "$RUNTIME_DIR" ]; then
     RUNTIME_DIR="/mnt/runtime"
 fi
 
-MEM_GIB="$(detect_mem_gib)"
+RUNTIME_TMP_DIR="${RUNTIME_DIR}/tmp"
+mkdir -p "${OUT_ROOT}${RUNTIME_TMP_DIR}" "${OUT_ROOT}${RUNTIME_DIR}/locks"
+chmod 2770 "${OUT_ROOT}${RUNTIME_TMP_DIR}" "${OUT_ROOT}${RUNTIME_DIR}/locks" 2>/dev/null || true
+if [ -z "$OUT_ROOT" ] && [ "$(id -u)" -eq 0 ] && id -u genular >/dev/null 2>&1 && getent group www-data >/dev/null 2>&1; then
+    chown genular:www-data "${OUT_ROOT}${RUNTIME_TMP_DIR}" "${OUT_ROOT}${RUNTIME_DIR}/locks" 2>/dev/null || true
+fi
+
+MEM_MIB="$(detect_mem_mib)"
+MEM_GIB="$(( (MEM_MIB + 512) / 1024 ))"
+if [ "$MEM_GIB" -lt 1 ]; then
+    MEM_GIB=1
+fi
 CPU_COUNT="$(detect_cpus)"
 
-if [ "$MEM_GIB" -le 10 ]; then
+# Unified 6-tier hardware & cgroup v1/v2 resource calculator (shared byte-for-byte with ecosystem.config(.example).js)
+if [ "$MEM_MIB" -le 6144 ]; then
+    # Tier 0 (<= 6 GiB)
+    POOL_TIER_INDEX=0
     DEF_ANALYSIS_WORKERS=1
-    DEF_PLOTS_FAST_WORKERS=2
-    DEF_PLOTS_HEAVY_WORKERS=1
-    DEF_ANALYSIS_MAX_CORES="$(max_int 1 $((CPU_COUNT / 2)))"
+    DEF_ANALYSIS_MAX_CORES=1
+    DEF_PLOTS_FAST_WORKERS=1
     DEF_PLOTS_FAST_MAX_CORES=1
-    DEF_PLOTS_HEAVY_MAX_CORES="$(max_int 2 $((CPU_COUNT / 2)))"
+    DEF_PLOTS_HEAVY_WORKERS=1
+    DEF_PLOTS_HEAVY_MAX_CORES=1
+    DEF_DT_THREADS=1
     DEF_R_DB_POOL_MAX=3
-    DEF_R_LRU_MAX_MB=256
-    DEF_R_MAX_MEMORY_RESTART="2G"
+    DEF_R_LRU_MAX_MB=128
+    DEF_SOFT_MEM_MB=1100
+    DEF_R_MAX_MEMORY_RESTART="1536M"
     DEF_CRON_SLOTS=1
-    DEF_CRON_MAX_CORES="$(max_int 1 $((CPU_COUNT / 2)))"
-    DEF_CRON_MAX_MEM_MB=4096
-    DEF_PHP_FPM_MAX_CHILDREN=16
-    DEF_PHP_MEMORY_LIMIT="1G"
+    DEF_CRON_MAX_CORES=1
+    DEF_CRON_WORKER_MEM_MB=1800
+    DEF_PHP_FPM_MAX_CHILDREN=10
+    DEF_PHP_MEMORY_LIMIT="512M"
+    DEF_MARIADB_INNODB_BUFFER_POOL_SIZE="256M"
+    DEF_MARIADB_MAX_CONNECTIONS=100
+elif [ "$MEM_MIB" -le 10240 ]; then
+    # Tier 1 (6..10 GiB, e.g. 4c/8GB lab PC)
+    POOL_TIER_INDEX=1
+    DEF_ANALYSIS_WORKERS=1
+    DEF_ANALYSIS_MAX_CORES=1
+    DEF_PLOTS_FAST_WORKERS=2
+    DEF_PLOTS_FAST_MAX_CORES=1
+    DEF_PLOTS_HEAVY_WORKERS=1
+    DEF_PLOTS_HEAVY_MAX_CORES="$(min_int 2 "$(max_int 1 $((CPU_COUNT / 2)))")"
+    DEF_DT_THREADS=1
+    DEF_R_DB_POOL_MAX=3
+    DEF_R_LRU_MAX_MB=192
+    DEF_SOFT_MEM_MB=1400
+    DEF_R_MAX_MEMORY_RESTART="1920M"
+    DEF_CRON_SLOTS=1
+    DEF_CRON_MAX_CORES="$(max_int 1 "$(min_int 2 $((CPU_COUNT - 2)))")"
+    DEF_CRON_WORKER_MEM_MB=2600
+    DEF_PHP_FPM_MAX_CHILDREN=14
+    DEF_PHP_MEMORY_LIMIT="512M"
     DEF_MARIADB_INNODB_BUFFER_POOL_SIZE="512M"
-    DEF_MARIADB_MAX_CONNECTIONS=150
-elif [ "$MEM_GIB" -le 32 ]; then
+    DEF_MARIADB_MAX_CONNECTIONS=140
+elif [ "$MEM_MIB" -le 20480 ]; then
+    # Tier 2 (10..20 GiB, e.g. 8c/16GB lab PC)
+    POOL_TIER_INDEX=2
     DEF_ANALYSIS_WORKERS=2
-    DEF_PLOTS_FAST_WORKERS=4
+    DEF_ANALYSIS_MAX_CORES=2
+    DEF_PLOTS_FAST_WORKERS=3
+    DEF_PLOTS_FAST_MAX_CORES=1
     DEF_PLOTS_HEAVY_WORKERS=2
-    DEF_ANALYSIS_MAX_CORES=4
+    DEF_PLOTS_HEAVY_MAX_CORES=2
+    DEF_DT_THREADS=1
+    DEF_R_DB_POOL_MAX=4
+    DEF_R_LRU_MAX_MB=256
+    DEF_SOFT_MEM_MB=2000
+    DEF_R_MAX_MEMORY_RESTART="2816M"
+    DEF_CRON_SLOTS=2
+    DEF_CRON_MAX_CORES="$(max_int 1 "$(min_int 3 $(( (CPU_COUNT * 35) / 100 )))")"
+    DEF_CRON_WORKER_MEM_MB=3600
+    DEF_PHP_FPM_MAX_CHILDREN=20
+    DEF_PHP_MEMORY_LIMIT="768M"
+    DEF_MARIADB_INNODB_BUFFER_POOL_SIZE="1G"
+    DEF_MARIADB_MAX_CONNECTIONS=200
+elif [ "$MEM_MIB" -le 49152 ]; then
+    # Tier 3 (20..48 GiB, e.g. 16c/32GB PC)
+    POOL_TIER_INDEX=3
+    DEF_ANALYSIS_WORKERS=2
+    DEF_ANALYSIS_MAX_CORES=3
+    DEF_PLOTS_FAST_WORKERS=4
     DEF_PLOTS_FAST_MAX_CORES=2
-    DEF_PLOTS_HEAVY_MAX_CORES=4
+    DEF_PLOTS_HEAVY_WORKERS=2
+    DEF_PLOTS_HEAVY_MAX_CORES="$(min_int 4 "$(max_int 2 $((CPU_COUNT / 4)))")"
+    DEF_DT_THREADS=2
     DEF_R_DB_POOL_MAX=4
     DEF_R_LRU_MAX_MB=384
+    DEF_SOFT_MEM_MB=3000
     DEF_R_MAX_MEMORY_RESTART="4G"
     DEF_CRON_SLOTS=2
-    DEF_CRON_MAX_CORES=4
-    DEF_CRON_MAX_MEM_MB=12288
-    DEF_PHP_FPM_MAX_CHILDREN=24
+    DEF_CRON_MAX_CORES="$(max_int 2 "$(min_int 4 $(( (CPU_COUNT * 35) / 100 )))")"
+    DEF_CRON_WORKER_MEM_MB=7200
+    DEF_PHP_FPM_MAX_CHILDREN=28
     DEF_PHP_MEMORY_LIMIT="1G"
-    DEF_MARIADB_INNODB_BUFFER_POOL_SIZE="1G"
-    DEF_MARIADB_MAX_CONNECTIONS=250
-else
-    DEF_ANALYSIS_WORKERS=4
-    DEF_PLOTS_FAST_WORKERS=8
-    DEF_PLOTS_HEAVY_WORKERS=4
+    DEF_MARIADB_INNODB_BUFFER_POOL_SIZE="2G"
+    DEF_MARIADB_MAX_CONNECTIONS=260
+elif [ "$MEM_MIB" -le 98304 ]; then
+    # Tier 4 (48..96 GiB, e.g. 32c/64GB workstation)
+    POOL_TIER_INDEX=4
+    DEF_ANALYSIS_WORKERS=3
     DEF_ANALYSIS_MAX_CORES=4
+    DEF_PLOTS_FAST_WORKERS=6
     DEF_PLOTS_FAST_MAX_CORES=2
-    DEF_PLOTS_HEAVY_MAX_CORES=6
+    DEF_PLOTS_HEAVY_WORKERS=3
+    DEF_PLOTS_HEAVY_MAX_CORES=4
+    DEF_DT_THREADS=2
     DEF_R_DB_POOL_MAX=4
     DEF_R_LRU_MAX_MB=512
+    DEF_SOFT_MEM_MB=4500
+    DEF_R_MAX_MEMORY_RESTART="6G"
+    DEF_CRON_SLOTS=3
+    DEF_CRON_MAX_CORES="$(max_int 2 "$(min_int 6 $(( (CPU_COUNT * 22) / 100 )))")"
+    DEF_CRON_WORKER_MEM_MB=9500
+    DEF_PHP_FPM_MAX_CHILDREN=36
+    DEF_PHP_MEMORY_LIMIT="1536M"
+    DEF_MARIADB_INNODB_BUFFER_POOL_SIZE="4G"
+    DEF_MARIADB_MAX_CONNECTIONS=350
+else
+    # Tier 5 (> 96 GiB, e.g. 64c+/128GB+ server)
+    POOL_TIER_INDEX=5
+    DEF_ANALYSIS_WORKERS=4
+    DEF_ANALYSIS_MAX_CORES=4
+    DEF_PLOTS_FAST_WORKERS=8
+    DEF_PLOTS_FAST_MAX_CORES=2
+    DEF_PLOTS_HEAVY_WORKERS=4
+    DEF_PLOTS_HEAVY_MAX_CORES=6
+    DEF_DT_THREADS=2
+    DEF_R_DB_POOL_MAX=4
+    DEF_R_LRU_MAX_MB=512
+    DEF_SOFT_MEM_MB=6000
     DEF_R_MAX_MEMORY_RESTART="8G"
-    DEF_CRON_SLOTS="$(min_int 4 "$(max_int 2 $((CPU_COUNT / 12)))")"
-    DEF_CRON_MAX_CORES=8
-    DEF_CRON_MAX_MEM_MB=32768
+    DEF_CRON_SLOTS="$(min_int 6 "$(max_int 4 $((CPU_COUNT / 10)))")"
+    DEF_CRON_MAX_CORES="$(max_int 2 "$(min_int 8 $(( (CPU_COUNT * 12) / 100 )))")"
+    DEF_CRON_WORKER_MEM_MB=0
     DEF_PHP_FPM_MAX_CHILDREN=48
     DEF_PHP_MEMORY_LIMIT="2G"
-    DEF_MARIADB_INNODB_BUFFER_POOL_SIZE="4G"
-    DEF_MARIADB_MAX_CONNECTIONS=400
+    DEF_MARIADB_INNODB_BUFFER_POOL_SIZE="6G"
+    DEF_MARIADB_MAX_CONNECTIONS=450
 fi
 
 ANALYSIS_WORKERS="$(resolve_int PANDORA_ANALYSIS_WORKERS "$DEF_ANALYSIS_WORKERS" 1 64)"
@@ -419,12 +510,24 @@ PLOTS_HEAVY_WORKERS="$(resolve_int PANDORA_PLOTS_HEAVY_WORKERS "$DEF_PLOTS_HEAVY
 ANALYSIS_MAX_CORES="$(resolve_int PANDORA_ANALYSIS_MAX_CORES "$DEF_ANALYSIS_MAX_CORES" 1 256)"
 PLOTS_FAST_MAX_CORES="$(resolve_int PANDORA_PLOTS_FAST_MAX_CORES "$DEF_PLOTS_FAST_MAX_CORES" 1 256)"
 PLOTS_HEAVY_MAX_CORES="$(resolve_int PANDORA_PLOTS_HEAVY_MAX_CORES "$DEF_PLOTS_HEAVY_MAX_CORES" 1 256)"
+DT_THREADS="$(resolve_int R_DATATABLE_NUM_THREADS "$DEF_DT_THREADS" 1 32)"
 R_DB_POOL_MAX="$(resolve_int PANDORA_R_DB_POOL_MAX "$DEF_R_DB_POOL_MAX" 1 64)"
 R_LRU_MAX_MB="$(resolve_int PANDORA_R_LRU_MAX_MB "$DEF_R_LRU_MAX_MB" 32 65536)"
+SOFT_MEM_MB="$(resolve_int PANDORA_SOFT_MEM_MB "$DEF_SOFT_MEM_MB" 256 65536)"
 R_MAX_MEMORY_RESTART="$(resolve_size PANDORA_R_MAX_MEMORY_RESTART "$DEF_R_MAX_MEMORY_RESTART")"
 CRON_SLOTS="$(resolve_int PANDORA_CRON_SLOTS "$DEF_CRON_SLOTS" 1 32)"
+if [ "$POOL_TIER_INDEX" -eq 5 ]; then
+    DEF_CRON_WORKER_MEM_MB="$(min_int 24576 $(( (MEM_MIB * 55) / (100 * CRON_SLOTS) )))"
+fi
 CRON_MAX_CORES="$(resolve_int PANDORA_CRON_MAX_CORES "$DEF_CRON_MAX_CORES" 1 256)"
-CRON_MAX_MEM_MB="$(resolve_int PANDORA_CRON_MAX_MEM_MB "$DEF_CRON_MAX_MEM_MB" 256 1048576)"
+if [ -n "${PANDORA_CRON_WORKER_MEM_MB:-}" ]; then
+    CRON_WORKER_MEM_MB="$(resolve_int PANDORA_CRON_WORKER_MEM_MB "$DEF_CRON_WORKER_MEM_MB" 256 1048576)"
+elif [ -n "${PANDORA_CRON_MAX_MEM_MB:-}" ]; then
+    CRON_WORKER_MEM_MB="$(resolve_int PANDORA_CRON_MAX_MEM_MB "$DEF_CRON_WORKER_MEM_MB" 256 1048576)"
+else
+    CRON_WORKER_MEM_MB="$DEF_CRON_WORKER_MEM_MB"
+fi
+CRON_MAX_MEM_MB="$CRON_WORKER_MEM_MB"
 PM2_WATCH="$(resolve_bool PANDORA_PM2_WATCH "false")"
 FPM_MAX_CHILDREN="$(resolve_int PHP_FPM_MAX_CHILDREN "$DEF_PHP_FPM_MAX_CHILDREN" 2 512)"
 FPM_MEMORY_LIMIT="$(resolve_size PHP_MEMORY_LIMIT "$DEF_PHP_MEMORY_LIMIT")"
@@ -469,7 +572,7 @@ fi
 
 # 1. /etc/nginx/conf.d/pandora-upstreams.conf
 {
-    printf '# Managed by configure_runtime_pool.sh (detected: %s GiB RAM, %s CPUs)\n' "$MEM_GIB" "$CPU_COUNT"
+    printf '# Managed by configure_runtime_pool.sh (detected: %s MiB RAM [tier %s], %s CPUs)\n' "$MEM_MIB" "$POOL_TIER_INDEX" "$CPU_COUNT"
     printf 'upstream pandora_analysis_pool {\n'
     printf '    random two least_conn;\n'
     for port in "${ANALYSIS_PORTS[@]}"; do
@@ -504,7 +607,7 @@ fi
 
 # 2. /etc/php/8.2/fpm/pool.d/zz-pandora.conf
 {
-    printf '; Managed by configure_runtime_pool.sh (detected: %s GiB RAM, %s CPUs)\n' "$MEM_GIB" "$CPU_COUNT"
+    printf '; Managed by configure_runtime_pool.sh (detected: %s MiB RAM [tier %s], %s CPUs)\n' "$MEM_MIB" "$POOL_TIER_INDEX" "$CPU_COUNT"
     printf '[www]\n'
     printf 'pm = dynamic\n'
     printf 'pm.max_children = %s\n' "$FPM_MAX_CHILDREN"
@@ -515,10 +618,16 @@ fi
     printf 'request_terminate_timeout = 600s\n'
     printf 'clear_env = yes\n'
     printf 'env[IS_DOCKER] = "true"\n'
+    printf 'env[TMPDIR] = "%s"\n' "$(sanitize_fpm_value "$RUNTIME_TMP_DIR")"
     printf 'env[PANDORA_RUNTIME_PATH] = "%s"\n' "$(sanitize_fpm_value "$RUNTIME_DIR")"
     printf 'env[PANDORA_ANALYSIS_WORKERS] = "%s"\n' "$ANALYSIS_WORKERS"
     printf 'env[PANDORA_PLOTS_FAST_WORKERS] = "%s"\n' "$PLOTS_FAST_WORKERS"
     printf 'env[PANDORA_PLOTS_HEAVY_WORKERS] = "%s"\n' "$PLOTS_HEAVY_WORKERS"
+    printf 'env[PANDORA_CRON_SLOTS] = "%s"\n' "$CRON_SLOTS"
+    printf 'env[PANDORA_CRON_MAX_CORES] = "%s"\n' "$CRON_MAX_CORES"
+    printf 'env[PANDORA_CRON_WORKER_MEM_MB] = "%s"\n' "$CRON_WORKER_MEM_MB"
+    printf 'env[PANDORA_SOFT_MEM_MB] = "%s"\n' "$SOFT_MEM_MB"
+    printf 'env[R_DATATABLE_NUM_THREADS] = "%s"\n' "$DT_THREADS"
 
     for opt_var in \
         PANDORA_APP_KEY \
@@ -538,7 +647,7 @@ fi
 
 # 3. /etc/php/8.2/fpm/conf.d/99-pandora.ini (and PHP CLI timezone drop-in)
 cat <<__PHP_INI__ | write_atomic "${OUT_ROOT}/etc/php/8.2/fpm/conf.d/99-pandora.ini" 0644 "root:root"
-; Managed by configure_runtime_pool.sh (detected: ${MEM_GIB} GiB RAM, ${CPU_COUNT} CPUs, TZ=${RESOLVED_TZ})
+; Managed by configure_runtime_pool.sh (detected: ${MEM_MIB} MiB RAM [tier ${POOL_TIER_INDEX}], ${CPU_COUNT} CPUs, TZ=${RESOLVED_TZ})
 ; PANDORA hardened PHP-FPM defaults & OPcache tuning
 date.timezone = "$(sanitize_fpm_value "$RESOLVED_TZ")"
 display_errors = Off
@@ -574,7 +683,7 @@ fi
 
 # 4. /etc/mysql/mariadb.conf.d/99-pandora-tuning.cnf
 cat <<__MYSQL_CNF__ | write_atomic "${OUT_ROOT}/etc/mysql/mariadb.conf.d/99-pandora-tuning.cnf" 0644 "root:root"
-# Managed by configure_runtime_pool.sh (detected: ${MEM_GIB} GiB RAM, ${CPU_COUNT} CPUs, TZ=${RESOLVED_TZ})
+# Managed by configure_runtime_pool.sh (detected: ${MEM_MIB} MiB RAM [tier ${POOL_TIER_INDEX}], ${CPU_COUNT} CPUs, TZ=${RESOLVED_TZ})
 [mysqld]
 bind-address = 127.0.0.1
 default-time-zone = 'SYSTEM'
@@ -591,11 +700,12 @@ __MYSQL_CNF__
 
 # 5. /etc/cron.d/genular
 {
-    printf '# Managed by configure_runtime_pool.sh (detected: %s GiB RAM, %s CPUs, TZ=%s)\n' "$MEM_GIB" "$CPU_COUNT" "$RESOLVED_TZ"
+    printf '# Managed by configure_runtime_pool.sh (detected: %s MiB RAM [tier %s], %s CPUs, TZ=%s)\n' "$MEM_MIB" "$POOL_TIER_INDEX" "$CPU_COUNT" "$RESOLVED_TZ"
     printf '# /etc/cron.d/genular: multi-slot crontab fragment for genular\n'
     printf 'SHELL=/bin/bash\n'
     printf 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n'
     printf 'TZ=%s\n' "$RESOLVED_TZ"
+    printf 'TMPDIR=%s\n' "$RUNTIME_TMP_DIR"
     printf 'OPENBLAS_NUM_THREADS=1\n'
     printf 'OMP_NUM_THREADS=1\n'
     printf 'MKL_NUM_THREADS=1\n'
@@ -604,13 +714,16 @@ __MYSQL_CNF__
     printf 'R_DATATABLE_NUM_THREADS=1\n'
     printf 'PANDORA_RUNTIME_PATH=%s\n' "$RUNTIME_DIR"
     printf 'PANDORA_CRON_SLOTS=%s\n' "$CRON_SLOTS"
+    printf 'PANDORA_CRON_MAX_CORES=%s\n' "$CRON_MAX_CORES"
+    printf 'PANDORA_CRON_WORKER_MEM_MB=%s\n' "$CRON_WORKER_MEM_MB"
+    printf 'PANDORA_SOFT_MEM_MB=%s\n' "$SOFT_MEM_MB"
     printf 'PANDORA_MAX_CORES=%s\n' "$CRON_MAX_CORES"
     printf 'PANDORA_MAX_MEM_MB=%s\n' "$CRON_MAX_MEM_MB"
     printf 'PANDORA_R_DB_POOL_MAX=%s\n\n' "$R_DB_POOL_MAX"
 
     for ((slot = 1; slot <= CRON_SLOTS; slot++)); do
-        printf '* * * * * root install -d -m 2770 -o genular -g www-data "%s/locks" && /usr/bin/env PANDORA_CRON_SLOT=%d /usr/bin/bash /var/www/genular/pandora-backend/cron/run_slot.sh %d >> /var/log/pandora-cron.log 2>&1\n' \
-            "$RUNTIME_DIR" "$slot" "$slot"
+        printf '* * * * * root install -d -m 2770 -o genular -g www-data "%s/locks" "%s/tmp" && /usr/bin/env PANDORA_CRON_SLOT=%d /usr/bin/bash /var/www/genular/pandora-backend/cron/run_slot.sh %d >> /var/log/pandora-cron.log 2>&1\n' \
+            "$RUNTIME_DIR" "$RUNTIME_DIR" "$slot" "$slot"
     done
     printf '* * * * * root /usr/bin/bash /var/www/genular/pandora-backend/cron/maintenance.sh >> /var/log/pandora-cron.log 2>&1\n'
 } | write_atomic "${OUT_ROOT}/etc/cron.d/genular" 0644 "root:root"
@@ -621,6 +734,11 @@ UPDATED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
     printf '{\n'
     printf '  "version": 2,\n'
     printf '  "updated_at": "%s",\n' "$UPDATED_AT"
+    printf '  "cron_slots": %d,\n' "$CRON_SLOTS"
+    printf '  "cron_max_cores": %d,\n' "$CRON_MAX_CORES"
+    printf '  "cron_worker_mem_mb": %d,\n' "$CRON_WORKER_MEM_MB"
+    printf '  "soft_mem_mb": %d,\n' "$SOFT_MEM_MB"
+    printf '  "dt_threads": %d,\n' "$DT_THREADS"
     printf '  "workers": [\n'
     first_entry=1
     idx=0
@@ -653,9 +771,10 @@ UPDATED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
 # 7. /etc/pandora-pool.env
 {
-    printf '# Managed by configure_runtime_pool.sh (detected: %s GiB RAM, %s CPUs)\n' "$MEM_GIB" "$CPU_COUNT"
+    printf '# Managed by configure_runtime_pool.sh (detected: %s MiB RAM [tier %s], %s CPUs)\n' "$MEM_MIB" "$POOL_TIER_INDEX" "$CPU_COUNT"
     printf "export NODE_ENV='production'\n"
     printf "export TZ='%s'\n" "$(sq_escape "$RESOLVED_TZ")"
+    printf "export TMPDIR='%s'\n" "$(sq_escape "$RUNTIME_TMP_DIR")"
     printf "export PANDORA_RUNTIME_PATH='%s'\n" "$(sq_escape "$RUNTIME_DIR")"
     printf "export PANDORA_ANALYSIS_WORKERS='%s'\n" "$ANALYSIS_WORKERS"
     printf "export PANDORA_PLOTS_FAST_WORKERS='%s'\n" "$PLOTS_FAST_WORKERS"
@@ -665,9 +784,11 @@ UPDATED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
     printf "export PANDORA_PLOTS_HEAVY_MAX_CORES='%s'\n" "$PLOTS_HEAVY_MAX_CORES"
     printf "export PANDORA_R_DB_POOL_MAX='%s'\n" "$R_DB_POOL_MAX"
     printf "export PANDORA_R_LRU_MAX_MB='%s'\n" "$R_LRU_MAX_MB"
+    printf "export PANDORA_SOFT_MEM_MB='%s'\n" "$SOFT_MEM_MB"
     printf "export PANDORA_R_MAX_MEMORY_RESTART='%s'\n" "$R_MAX_MEMORY_RESTART"
     printf "export PANDORA_CRON_SLOTS='%s'\n" "$CRON_SLOTS"
     printf "export PANDORA_CRON_MAX_CORES='%s'\n" "$CRON_MAX_CORES"
+    printf "export PANDORA_CRON_WORKER_MEM_MB='%s'\n" "$CRON_WORKER_MEM_MB"
     printf "export PANDORA_CRON_MAX_MEM_MB='%s'\n" "$CRON_MAX_MEM_MB"
     printf "export PANDORA_PM2_WATCH='%s'\n" "$PM2_WATCH"
     printf "export PHP_FPM_MAX_CHILDREN='%s'\n" "$FPM_MAX_CHILDREN"
@@ -679,7 +800,7 @@ UPDATED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
     printf "export MKL_NUM_THREADS='1'\n"
     printf "export BLIS_NUM_THREADS='1'\n"
     printf "export VECLIB_MAXIMUM_THREADS='1'\n"
-    printf "export R_DATATABLE_NUM_THREADS='2'\n"
+    printf "export R_DATATABLE_NUM_THREADS='%s'\n" "$DT_THREADS"
 } | write_atomic "${OUT_ROOT}/etc/pandora-pool.env" 0644 "root:root"
 
-echo "[configure_runtime_pool] tz=${RESOLVED_TZ} mem=${MEM_GIB}GiB cpus=${CPU_COUNT} runtime=${RUNTIME_DIR} analysis=${ANALYSIS_WORKERS} plots_fast=${PLOTS_FAST_WORKERS} plots_heavy=${PLOTS_HEAVY_WORKERS} cron_slots=${CRON_SLOTS} php_fpm=${FPM_MAX_CHILDREN} (${FPM_MEMORY_LIMIT}) mariadb_pool=${DB_BUFFER_POOL_SIZE} max_conn=${DB_MAX_CONNECTIONS}"
+echo "[configure_runtime_pool] tz=${RESOLVED_TZ} tier=${POOL_TIER_INDEX} mem=${MEM_MIB}MiB (~${MEM_GIB}GiB) cpus=${CPU_COUNT} runtime=${RUNTIME_DIR} analysis=${ANALYSIS_WORKERS}x${ANALYSIS_MAX_CORES}c plots_fast=${PLOTS_FAST_WORKERS}x${PLOTS_FAST_MAX_CORES}c plots_heavy=${PLOTS_HEAVY_WORKERS}x${PLOTS_HEAVY_MAX_CORES}c soft_mem=${SOFT_MEM_MB}MB cron_slots=${CRON_SLOTS}x${CRON_MAX_CORES}c (${CRON_WORKER_MEM_MB}MB) php_fpm=${FPM_MAX_CHILDREN} (${FPM_MEMORY_LIMIT}) mariadb_pool=${DB_BUFFER_POOL_SIZE} max_conn=${DB_MAX_CONNECTIONS}"

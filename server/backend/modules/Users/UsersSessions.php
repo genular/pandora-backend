@@ -133,6 +133,9 @@ class UsersSessions {
 		]);
 
 		try {
+			$rawMaxSessions = \PANDORA\Helpers\Helpers::getSecurityConfig('max_sessions_per_user', 50);
+			$maxSessions = is_numeric($rawMaxSessions) ? max(5, min(500, (int) $rawMaxSessions)) : 50;
+
 			$delExpired = $this->database->pdo->prepare("
 				DELETE FROM users_sessions
 				WHERE uid = :uid
@@ -150,7 +153,7 @@ class UsersSessions {
 				          FROM users_sessions
 				          WHERE uid = :uid2
 				          ORDER BY created DESC, id DESC
-				          LIMIT 10
+				          LIMIT {$maxSessions}
 				      ) AS keep_sessions
 				  )
 			");

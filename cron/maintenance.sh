@@ -32,7 +32,7 @@ if [ ! -d "$APP_DIR_FRONTEND" ]; then
     fi
 fi
 
-# Remove hs_err files from backend directory if it exists
+# Remove hs_err files and stray Rplots.pdf from backend directory if it exists
 if [ -d "$APP_DIR_BACKEND" ]; then
     # Find files and count them
     file_count=$(find "$APP_DIR_BACKEND" -maxdepth 1 -name 'hs_err_pid*.log' | wc -l)
@@ -44,6 +44,11 @@ if [ -d "$APP_DIR_BACKEND" ]; then
 
         # Echo statement confirming deletion
         echo "===> MAINTENANCE $(date) - Removed $file_count Java error logs from backend directory"
+    fi
+
+    if [ -f "$APP_DIR_BACKEND/Rplots.pdf" ] && [ ! -L "$APP_DIR_BACKEND/Rplots.pdf" ]; then
+        rm -f "$APP_DIR_BACKEND/Rplots.pdf" 2>/dev/null && \
+            echo "===> MAINTENANCE $(date) - Removed stray Rplots.pdf from $APP_DIR_BACKEND"
     fi
 fi
 
@@ -481,6 +486,273 @@ reap_orphaned_cron_state() {
                 }
             } catch (\Throwable $e) {
                 // Skip cron_data job pruning on transient DB/FS error
+            }
+        }
+
+        // 6 & 7. Prune stale worker_p* / Rtmp* inside $RUNTIME_DIR/tmp (dead PID or > 60m)
+        //        and stale /tmp/Rtmp* owned by current UID (> 120m, zero open FDs / live processes)
+        $isLivePid = static function (int $pid): bool {
+            if ($pid <= 1) {
+                return false;
+            }
+            $dir = "/proc/" . $pid;
+            if (!is_dir($dir)) {
+                return false;
+            }
+            $stat = @file_get_contents($dir . "/stat");
+            if (!is_string($stat) || $stat === "") {
+                return false;
+            }
+            $after = preg_replace("/^.*\)\s*/", "", $stat);
+            if ($after !== null && isset($after[0]) && $after[0] === "Z") {
+                return false;
+            }
+            return true;
+        };
+
+        $btime = 0;
+        $procStatRaw = @file_get_contents("/proc/stat");
+        if (is_string($procStatRaw) && preg_match("/^btime\s+(\d+)/m", $procStatRaw, $bm)) {
+            $btime = (int) $bm[1];
+        }
+
+        $referencedPaths = [];
+        $liveRStarts = [];
+        $addRefPath = static function (string $p) use (&$referencedPaths): void {
+            $p = rtrim(trim($p), "/");
+            if ($p === "" || $p === "/" || $p === "/tmp") {
+                return;
+            }
+            $referencedPaths[$p] = true;
+            $rp = @realpath($p);
+            if (is_string($rp) && $rp !== "" && $rp !== "/" && $rp !== "/tmp") {
+                $referencedPaths[rtrim($rp, "/")] = true;
+            }
+        };
+
+        $procEntries = @scandir("/proc");
+        if (is_array($procEntries)) {
+            foreach ($procEntries as $pe) {
+                if (!ctype_digit($pe)) {
+                    continue;
+                }
+                $p = (int) $pe;
+                if ($p <= 1 || !$isLivePid($p)) {
+                    continue;
+                }
+                $pDir = "/proc/" . $p;
+                $cwdLink = @readlink($pDir . "/cwd");
+                if (is_string($cwdLink) && (strpos($cwdLink, "Rtmp") !== false || strpos($cwdLink, "worker_p") !== false)) {
+                    $addRefPath($cwdLink);
+                }
+                $fds = @scandir($pDir . "/fd");
+                if (is_array($fds)) {
+                    foreach ($fds as $fdName) {
+                        if (!ctype_digit($fdName)) {
+                            continue;
+                        }
+                        $target = @readlink($pDir . "/fd/" . $fdName);
+                        if (is_string($target) && (strpos($target, "Rtmp") !== false || strpos($target, "worker_p") !== false)) {
+                            $cleanTarget = preg_replace("/\s+\(deleted\)$/", "", $target);
+                            if (is_string($cleanTarget)) {
+                                $addRefPath($cleanTarget);
+                            }
+                        }
+                    }
+                }
+                $envRaw = @file_get_contents($pDir . "/environ");
+                if (is_string($envRaw) && (strpos($envRaw, "TMPDIR=") !== false || strpos($envRaw, "R_SESSION_TMPDIR=") !== false)) {
+                    foreach (explode("\0", $envRaw) as $pair) {
+                        if (strpos($pair, "TMPDIR=") === 0) {
+                            $addRefPath(substr($pair, 7));
+                        } elseif (strpos($pair, "R_SESSION_TMPDIR=") === 0) {
+                            $addRefPath(substr($pair, 17));
+                        }
+                    }
+                }
+                $mapsRaw = @file_get_contents($pDir . "/maps");
+                if (is_string($mapsRaw) && (strpos($mapsRaw, "/Rtmp") !== false || strpos($mapsRaw, "/worker_p") !== false)) {
+                    if (preg_match_all("#(/[^\s]+/(?:Rtmp|worker_p)[^\s/]+)#", $mapsRaw, $mm)) {
+                        foreach ($mm[1] as $mp) {
+                            $addRefPath($mp);
+                        }
+                    }
+                }
+                if ($btime > 0) {
+                    $cmdRaw = @file_get_contents($pDir . "/cmdline");
+                    $cmdStr = is_string($cmdRaw) ? str_replace("\0", " ", $cmdRaw) : "";
+                    if ($cmdStr !== "" && preg_match("#(?:^|/|\s)(?:R|Rscript)(?:\s|$)#", $cmdStr)) {
+                        $stRaw = @file_get_contents($pDir . "/stat");
+                        if (is_string($stRaw) && $stRaw !== "") {
+                            $afterComm = preg_replace("/^.*\)\s*/", "", $stRaw);
+                            $stParts = is_string($afterComm) ? preg_split("/\s+/", trim($afterComm)) : [];
+                            if (is_array($stParts) && isset($stParts[19]) && ctype_digit($stParts[19])) {
+                                $liveRStarts[] = $btime + intdiv((int) $stParts[19], 100);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        $isDirReferenced = static function (string $dir) use (&$referencedPaths): bool {
+            $cands = [rtrim($dir, "/")];
+            $rp = @realpath($dir);
+            if (is_string($rp) && $rp !== "") {
+                $cands[] = rtrim($rp, "/");
+            }
+            foreach (array_unique($cands) as $cand) {
+                if ($cand === "") {
+                    continue;
+                }
+                if (isset($referencedPaths[$cand])) {
+                    return true;
+                }
+                $prefix = $cand . "/";
+                $plen = strlen($prefix);
+                foreach ($referencedPaths as $ref => $_) {
+                    if (strncmp($ref, $prefix, $plen) === 0) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        $matchesLiveRSession = static function (string $dir) use (&$liveRStarts): bool {
+            if (empty($liveRStarts)) {
+                return false;
+            }
+            $ct = @filectime($dir);
+            $mt = @filemtime($dir);
+            foreach ($liveRStarts as $rStart) {
+                if ($ct !== false && $ct >= ($rStart - 3) && $ct <= ($rStart + 15)) {
+                    return true;
+                }
+                if ($mt !== false && $mt >= ($rStart - 3) && $mt <= ($rStart + 15)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        $dirNewestMtime = static function (string $dir): int {
+            $newest = (int) (@filemtime($dir) ?: 0);
+            try {
+                $it = new \RecursiveIteratorIterator(
+                    new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS),
+                    \RecursiveIteratorIterator::SELF_FIRST
+                );
+                foreach ($it as $entry) {
+                    if ($entry->isLink()) {
+                        continue;
+                    }
+                    $em = @filemtime($entry->getPathname());
+                    if ($em !== false && $em > $newest) {
+                        $newest = (int) $em;
+                    }
+                }
+            } catch (\Throwable $e) {
+            }
+            return $newest;
+        };
+
+        $removeDirTree = static function (string $dir): bool {
+            if (is_link($dir) || !is_dir($dir)) {
+                return false;
+            }
+            try {
+                $it = new \RecursiveIteratorIterator(
+                    new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS),
+                    \RecursiveIteratorIterator::CHILD_FIRST
+                );
+                foreach ($it as $entry) {
+                    $ep = $entry->getPathname();
+                    if ($entry->isLink() || $entry->isFile()) {
+                        @unlink($ep);
+                    } elseif ($entry->isDir()) {
+                        @rmdir($ep);
+                    }
+                }
+                return @rmdir($dir);
+            } catch (\Throwable $e) {
+                return false;
+            }
+        };
+
+        // 6. Prune stale worker_p* / Rtmp* inside $RUNTIME_DIR/tmp (dead PID or > 60m)
+        $runtimeTmpDir = $runtimeDir . "/tmp";
+        if ($runtimeDir !== "" && is_dir($runtimeTmpDir) && !is_link($runtimeTmpDir)) {
+            $rtEntries = @scandir($runtimeTmpDir);
+            if (is_array($rtEntries)) {
+                $removedRtTmp = 0;
+                foreach ($rtEntries as $rtName) {
+                    if ($rtName === "." || $rtName === "..") {
+                        continue;
+                    }
+                    $rtPath = $runtimeTmpDir . "/" . $rtName;
+                    if (is_link($rtPath) || !is_dir($rtPath)) {
+                        continue;
+                    }
+                    if (preg_match("/^worker_p([0-9]+)_/", $rtName, $wm)) {
+                        $wPid = (int) $wm[1];
+                        $pidDead = !$isLivePid($wPid);
+                        $newest = $dirNewestMtime($rtPath);
+                        if (($pidDead || ($now - $newest) > 3600) && !$isDirReferenced($rtPath)) {
+                            if ($removeDirTree($rtPath)) {
+                                $removedRtTmp++;
+                            }
+                        }
+                    } elseif (strpos($rtName, "Rtmp") === 0) {
+                        $newest = $dirNewestMtime($rtPath);
+                        if (($now - $newest) > 3600 && !$isDirReferenced($rtPath) && !$matchesLiveRSession($rtPath)) {
+                            if ($removeDirTree($rtPath)) {
+                                $removedRtTmp++;
+                            }
+                        }
+                    }
+                }
+                if ($removedRtTmp > 0) {
+                    fwrite(STDOUT, "===> MAINTENANCE " . date("c") . " - Removed " . $removedRtTmp . " stale scratch director(ies) from " . $runtimeTmpDir . "\n");
+                }
+            }
+        }
+
+        // 7. Prune stale /tmp/Rtmp* owned by current UID older than 120 minutes with zero open FDs/processes
+        $myUid = function_exists("posix_geteuid") ? (int) posix_geteuid() : (int) (@fileowner("/proc/self") ?: -1);
+        if ($myUid >= 0 && is_dir("/tmp") && !is_link("/tmp")) {
+            $allowedUids = [$myUid => true];
+            if ($myUid === 0 && (is_file("/.dockerenv") || getenv("IS_DOCKER") === "true") && function_exists("posix_getpwnam")) {
+                $gpw = @posix_getpwnam("genular");
+                if (is_array($gpw) && isset($gpw["uid"])) {
+                    $allowedUids[(int) $gpw["uid"]] = true;
+                }
+            }
+            $sysRtmps = @glob("/tmp/Rtmp*", GLOB_ONLYDIR);
+            if (is_array($sysRtmps)) {
+                $removedSysTmp = 0;
+                foreach ($sysRtmps as $sysDir) {
+                    if (is_link($sysDir) || !is_dir($sysDir)) {
+                        continue;
+                    }
+                    $ownerUid = @fileowner($sysDir);
+                    if ($ownerUid === false || !isset($allowedUids[(int) $ownerUid])) {
+                        continue;
+                    }
+                    $newest = $dirNewestMtime($sysDir);
+                    if (($now - $newest) <= 7200) {
+                        continue;
+                    }
+                    if ($isDirReferenced($sysDir) || $matchesLiveRSession($sysDir)) {
+                        continue;
+                    }
+                    if ($removeDirTree($sysDir)) {
+                        $removedSysTmp++;
+                    }
+                }
+                if ($removedSysTmp > 0) {
+                    fwrite(STDOUT, "===> MAINTENANCE " . date("c") . " - Removed " . $removedSysTmp . " stale /tmp/Rtmp* director(ies)\n");
+                }
             }
         }
     ' "$runtime_dir" "$config_file" "$autoload_file" || true

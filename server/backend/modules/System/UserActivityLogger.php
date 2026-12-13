@@ -450,7 +450,9 @@ class UserActivityLogger {
 
     protected function ensureUserLogDir(int $uid): ?string {
         if (!is_dir($this->usersLogsDir)) {
-            @mkdir($this->usersLogsDir, 02770, true);
+            if (!is_dir($this->usersLogsDir) && !@mkdir($this->usersLogsDir, 02770, true) && !is_dir($this->usersLogsDir)) {
+                return null;
+            }
             @chmod($this->usersLogsDir, 02770);
         }
 

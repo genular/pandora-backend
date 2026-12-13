@@ -3424,76 +3424,114 @@ class AssistantToolRegistry
             return ['ok' => false, 'code' => 'auth_unavailable', 'error' => 'Caller authentication credential is required to invoke analytics engine.', 'data' => []];
         }
 
-        $baseUrl = $this->resolveLoopbackPlotsBaseUrl();
         $cleanPath = '/' . ltrim($path, '/');
         if (strpos($cleanPath, '..') !== false || strpos($cleanPath, "\0") !== false) {
             return ['ok' => false, 'code' => 'invalid_path', 'error' => 'Invalid internal analytics path.', 'data' => []];
         }
-        $url = $baseUrl . $cleanPath;
 
         $encoded = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         if (!is_string($encoded)) {
             return ['ok' => false, 'code' => 'encode_error', 'error' => 'Failed to encode analytics request payload.', 'data' => []];
         }
 
-        $ch = curl_init();
-        if ($ch === false) {
-            return ['ok' => false, 'code' => 'curl_error', 'error' => 'Unable to initialize analytics request.', 'data' => []];
-        }
+        $targets = $this->resolveLoopbackPlotsTargets();
+        $targetCount = count($targets);
+        $maxWallSec = max(3, min(45, $timeoutSec));
+        $deadline = microtime(true) + $maxWallSec;
 
-        $aborted = false;
-        $opts = [
-            CURLOPT_URL => $url,
-            CURLOPT_CUSTOMREQUEST => strtoupper($method),
-            CURLOPT_POSTFIELDS => $encoded,
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER => [
+        $raw = false;
+        $errno = 0;
+        $status = 0;
+        $decoded = null;
+        $lastWasTimeout = false;
+
+        foreach ($targets as $tIdx => $target) {
+            $hasNext = ($tIdx < $targetCount - 1);
+            $remainingSec = (int) ceil($deadline - microtime(true));
+            $attemptTimeoutSec = $hasNext
+                ? max(3, min($maxWallSec, $remainingSec))
+                : max(3, $remainingSec);
+
+            $ch = curl_init();
+            if ($ch === false) {
+                return ['ok' => false, 'code' => 'curl_error', 'error' => 'Unable to initialize analytics request.', 'data' => []];
+            }
+
+            $headers = [
                 'Content-Type: application/json',
                 'Accept: application/json',
                 $headerName . ': ' . $headerVal,
-            ],
-            CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
-            CURLOPT_FOLLOWLOCATION => false,
-            CURLOPT_MAXREDIRS => 0,
-            CURLOPT_CONNECTTIMEOUT_MS => 1500,
-            CURLOPT_TIMEOUT => max(3, min(45, $timeoutSec)),
-            CURLOPT_NOSIGNAL => true,
-            CURLOPT_NOPROGRESS => false,
-            CURLOPT_PROGRESSFUNCTION => function ($h, $dlt, $dln, $ult, $uln) use (&$aborted) {
-                if (function_exists('connection_aborted') && connection_aborted()) {
-                    $aborted = true;
-                    return 1;
-                }
-                return 0;
-            },
-        ];
-        if (defined('CURLOPT_PROTOCOLS_STR')) {
-            $opts[CURLOPT_PROTOCOLS_STR] = 'http';
-        } else {
-            $opts[CURLOPT_PROTOCOLS] = CURLPROTO_HTTP;
-            $opts[CURLOPT_REDIR_PROTOCOLS] = 0;
-        }
-
-        curl_setopt_array($ch, $opts);
-        $raw = curl_exec($ch);
-        $errno = curl_errno($ch);
-        $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
-
-        if ($aborted || $errno === 42 || (defined('CURLE_ABORTED_BY_CALLBACK') && $errno === CURLE_ABORTED_BY_CALLBACK)) {
-            return ['ok' => false, 'code' => 'request_cancelled', 'error' => 'Analytics request was cancelled.', 'data' => []];
-        }
-        if ($raw === false || $errno !== 0) {
-            $isTimeout = ($errno === 28 || (defined('CURLE_OPERATION_TIMEDOUT') && $errno === CURLE_OPERATION_TIMEDOUT));
-            return [
-                'ok' => false,
-                'code' => $isTimeout ? 'analytics_timeout' : 'analytics_unavailable',
-                'error' => $isTimeout ? 'Analytics engine timed out computing this request.' : 'Analytics engine is temporarily unavailable.',
-                'data' => [],
             ];
+            if (!empty($target['host_header']) && is_string($target['host_header'])) {
+                $headers[] = 'Host: ' . $target['host_header'];
+            }
+
+            $aborted = false;
+            $opts = [
+                CURLOPT_URL => $target['base_url'] . $cleanPath,
+                CURLOPT_CUSTOMREQUEST => strtoupper($method),
+                CURLOPT_POSTFIELDS => $encoded,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_HTTPHEADER => $headers,
+                CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
+                CURLOPT_FOLLOWLOCATION => false,
+                CURLOPT_MAXREDIRS => 0,
+                CURLOPT_CONNECTTIMEOUT_MS => 1500,
+                CURLOPT_TIMEOUT => $attemptTimeoutSec,
+                CURLOPT_NOSIGNAL => true,
+                CURLOPT_NOPROGRESS => false,
+                CURLOPT_PROGRESSFUNCTION => function ($h, $dlt, $dln, $ult, $uln) use (&$aborted) {
+                    if (function_exists('connection_aborted') && connection_aborted()) {
+                        $aborted = true;
+                        return 1;
+                    }
+                    return 0;
+                },
+            ];
+            if (defined('CURLOPT_PROTOCOLS_STR')) {
+                $opts[CURLOPT_PROTOCOLS_STR] = 'http';
+            } else {
+                $opts[CURLOPT_PROTOCOLS] = CURLPROTO_HTTP;
+                $opts[CURLOPT_REDIR_PROTOCOLS] = 0;
+            }
+
+            curl_setopt_array($ch, $opts);
+            $raw = curl_exec($ch);
+            $errno = curl_errno($ch);
+            $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+
+            if ($aborted || $errno === 42 || (defined('CURLE_ABORTED_BY_CALLBACK') && $errno === CURLE_ABORTED_BY_CALLBACK)) {
+                return ['ok' => false, 'code' => 'request_cancelled', 'error' => 'Analytics request was cancelled.', 'data' => []];
+            }
+
+            if ($raw === false || $errno !== 0) {
+                $lastWasTimeout = ($errno === 28 || (defined('CURLE_OPERATION_TIMEDOUT') && $errno === CURLE_OPERATION_TIMEDOUT));
+                if ($hasNext) {
+                    continue;
+                }
+                return [
+                    'ok' => false,
+                    'code' => $lastWasTimeout ? 'analytics_timeout' : 'analytics_unavailable',
+                    'error' => $lastWasTimeout ? 'Analytics engine timed out computing this request.' : 'Analytics engine is temporarily unavailable.',
+                    'data' => [],
+                ];
+            }
+
+            $decoded = is_string($raw) ? json_decode($raw, true) : null;
+            if (!empty($target['is_proxy']) && (in_array($status, [502, 503, 504], true) || !is_array($decoded))) {
+                // Local Nginx proxy either does not serve /plots/ on this vhost or returned a transient upstream gateway error;
+                // fall back cleanly to probed worker_pool.json Plumber ports.
+                if ($hasNext) {
+                    continue;
+                }
+            }
+            if (!is_array($decoded) && $hasNext && in_array($status, [502, 503, 504], true)) {
+                continue;
+            }
+            break;
         }
 
-        $decoded = is_string($raw) ? json_decode($raw, true) : null;
         if (!is_array($decoded)) {
             return ['ok' => false, 'code' => 'invalid_response', 'error' => 'Analytics engine returned an unexpected response.', 'data' => []];
         }
@@ -3523,11 +3561,40 @@ class AssistantToolRegistry
     }
 
     /**
-     * Resolve the internal R Plumber loopback URL, refusing any non-loopback hostname.
-     *
-     * @return string
+     * Quick non-blocking/bounded loopback TCP reachability check (<= 50ms).
      */
-    private function resolveLoopbackPlotsBaseUrl(): string
+    private static function isLoopbackPortListening(string $host, int $port, float $timeoutSec = 0.05): bool
+    {
+        if ($port < 1 || $port > 65535) {
+            return false;
+        }
+        $targetHost = ($host === '::1') ? '[::1]' : $host;
+        $errno = 0;
+        $errstr = '';
+        $sock = @stream_socket_client(
+            'tcp://' . $targetHost . ':' . $port,
+            $errno,
+            $errstr,
+            $timeoutSec,
+            STREAM_CLIENT_CONNECT
+        );
+        if (!is_resource($sock)) {
+            return false;
+        }
+        $peer = @stream_socket_get_name($sock, true);
+        @fclose($sock);
+        return ($peer !== false && $peer !== '');
+    }
+
+    /**
+     * Build prioritized loopback HTTP targets for /plots/assistant/analyze:
+     * 1. Explicit PANDORA_PLOTS_INTERNAL_URL loopback override (when set)
+     * 2. Local loopback Nginx `least_conn` proxy (proxy_host/proxy_port or 127.0.0.1 with configured plots/frontend Host header)
+     * 3. Up to 2 probed & shuffled fast Plumber worker ports from worker_pool.json (retrying a 2nd port on connect/timeout error)
+     *
+     * @return array<int, array{base_url: string, host_header: ?string, is_proxy: bool}>
+     */
+    private function resolveLoopbackPlotsTargets(): array
     {
         $envUrl = getenv('PANDORA_PLOTS_INTERNAL_URL');
         if (is_string($envUrl) && trim($envUrl) !== '') {
@@ -3538,13 +3605,16 @@ class AssistantToolRegistry
                 $port = isset($parts['port']) ? (int) $parts['port'] : 80;
                 if ($scheme === 'http' && in_array($host, ['127.0.0.1', 'localhost', '::1'], true) && $port >= 1 && $port <= 65535) {
                     $fmtHost = ($host === '::1') ? '[::1]' : $host;
-                    return 'http://' . $fmtHost . ':' . $port;
+                    return [
+                        ['base_url' => 'http://' . $fmtHost . ':' . $port, 'host_header' => null, 'is_proxy' => false],
+                    ];
                 }
             }
         }
 
         $cfgForRuntime = ($this->config instanceof \Noodlehaus\Config) ? $this->config : null;
         $manifestWorkers = Helpers::readWorkerPoolManifest($cfgForRuntime);
+        $fastWorkers = [];
         $fastPorts = [];
         foreach ($manifestWorkers as $worker) {
             if (
@@ -3555,43 +3625,174 @@ class AssistantToolRegistry
                 && $worker['port'] >= 1024
                 && $worker['port'] <= 65535
             ) {
+                $fastWorkers[] = $worker;
                 $fastPorts[] = (int) $worker['port'];
             }
         }
-        $fastCount = count($fastPorts);
-        if ($fastCount > 0) {
-            $pick = 0;
-            if ($fastCount > 1) {
-                try {
-                    $pick = random_int(0, $fastCount - 1);
-                } catch (\Throwable $e) {
-                    $pick = mt_rand(0, $fastCount - 1);
-                }
-            }
-            return 'http://127.0.0.1:' . $fastPorts[$pick];
-        }
 
-        $host = '127.0.0.1';
-        $port = 8184;
+        $cfgHost = '127.0.0.1';
+        $cfgPort = 8184;
+        $plotsUrlRaw = '';
+        $frontendUrlRaw = '';
         if (is_object($this->config) && method_exists($this->config, 'get')) {
-            $cfgHost = $this->config->get('default.plots.server.proxy_host', '127.0.0.1');
-            if (is_string($cfgHost)) {
-                $normHost = strtolower(trim($cfgHost, " \t\n\r\0\x0B[]"));
+            $rawProxyHost = $this->config->get('default.plots.server.proxy_host', '127.0.0.1');
+            if (is_string($rawProxyHost)) {
+                $normHost = strtolower(trim($rawProxyHost, " \t\n\r\0\x0B[]"));
                 if (in_array($normHost, ['127.0.0.1', 'localhost', '::1'], true)) {
-                    $host = $normHost;
+                    $cfgHost = $normHost;
                 }
             }
-            $cfgPort = $this->config->get('default.plots.server.proxy_port', 8184);
-            if (is_numeric($cfgPort)) {
-                $p = (int) $cfgPort;
+            $rawProxyPort = $this->config->get('default.plots.server.proxy_port', 8184);
+            if (is_numeric($rawProxyPort)) {
+                $p = (int) $rawProxyPort;
                 if ($p >= 1 && $p <= 65535) {
-                    $port = $p;
+                    $cfgPort = $p;
+                }
+            }
+            $rawPlotsUrl = $this->config->get('default.plots.server.url', '');
+            if (is_string($rawPlotsUrl)) {
+                $plotsUrlRaw = trim($rawPlotsUrl);
+            }
+            $rawFrontUrl = $this->config->get('default.frontend.server.url', '');
+            if (is_string($rawFrontUrl)) {
+                $frontendUrlRaw = trim($rawFrontUrl);
+            }
+        }
+
+        $targets = [];
+        $seenKeys = [];
+        $pushTarget = static function (string $baseUrl, ?string $hostHeader, bool $isProxy) use (&$targets, &$seenKeys): void {
+            $key = $baseUrl . '|' . ($hostHeader ?? '');
+            if (!isset($seenKeys[$key])) {
+                $seenKeys[$key] = true;
+                $targets[] = [
+                    'base_url' => $baseUrl,
+                    'host_header' => $hostHeader,
+                    'is_proxy' => $isProxy,
+                ];
+            }
+        };
+
+        $parseSafeUrlHost = static function (string $rawUrl): ?array {
+            if ($rawUrl === '' || stripos($rawUrl, 'PLACEHOLDER') !== false) {
+                return null;
+            }
+            $parts = parse_url($rawUrl);
+            if (!is_array($parts) || empty($parts['host'])) {
+                return null;
+            }
+            $host = trim((string) $parts['host'], '[]');
+            if ($host === '' || stripos($host, 'PLACEHOLDER') !== false || !preg_match('/\A[A-Za-z0-9.:-]{1,253}\z/', $host)) {
+                return null;
+            }
+            $port = isset($parts['port']) ? (int) $parts['port'] : null;
+            if ($port !== null && ($port < 1 || $port > 65535)) {
+                $port = null;
+            }
+            return [
+                'host' => (strpos($host, ':') !== false) ? ('[' . $host . ']') : $host,
+                'port' => $port,
+            ];
+        };
+
+        $parsedPlots = $parseSafeUrlHost($plotsUrlRaw);
+        $parsedFront = $parseSafeUrlHost($frontendUrlRaw);
+
+        // 1a. Dedicated loopback proxy_port (when not pointing at a single raw Plumber worker port)
+        $legacyRawFastPorts = [8184, 8185, 8186, 8187];
+        if (!in_array($cfgPort, $fastPorts, true) && !in_array($cfgPort, $legacyRawFastPorts, true)) {
+            if (self::isLoopbackPortListening($cfgHost, $cfgPort)) {
+                $fmtCfgHost = ($cfgHost === '::1') ? '[::1]' : $cfgHost;
+                $proxyHostHdr = $parsedPlots !== null ? $parsedPlots['host'] : ($parsedFront !== null ? $parsedFront['host'] : null);
+                $pushTarget('http://' . $fmtCfgHost . ':' . $cfgPort, $proxyHostHdr, true);
+            }
+        }
+
+        // 1b. Local loopback Nginx proxy serving /plots/ via pandora_plots_fast_pool (least_conn)
+        foreach ([$parsedPlots, $parsedFront] as $parsedCandidate) {
+            if ($parsedCandidate === null) {
+                continue;
+            }
+            $candHost = $parsedCandidate['host'];
+            $candPort = $parsedCandidate['port'];
+            if ($candPort !== null) {
+                // Docker / explicit-port plots vhost (e.g. http://localhost:3013 -> 127.0.0.1:3013)
+                // Skip pure SPA frontend port when plots has its own distinct port
+                if ($parsedCandidate === $parsedFront && $parsedPlots !== null && $parsedPlots['port'] !== null && $parsedPlots['port'] !== $candPort) {
+                    continue;
+                }
+                if (!in_array($candPort, $fastPorts, true) && self::isLoopbackPortListening('127.0.0.1', $candPort)) {
+                    $pushTarget('http://127.0.0.1:' . $candPort, $candHost . ':' . $candPort, true);
+                    break;
+                }
+            } else {
+                // Edge-terminated HTTPS/HTTP domain forwarding to local Nginx on 127.0.0.1:80 or 127.0.0.1:8080
+                foreach ([80, 8080] as $localHttpPort) {
+                    if (self::isLoopbackPortListening('127.0.0.1', $localHttpPort)) {
+                        $pushTarget('http://127.0.0.1:' . $localHttpPort, $candHost, true);
+                        break 2;
+                    }
                 }
             }
         }
 
-        $fmtHost = ($host === '::1') ? '[::1]' : $host;
-        return 'http://' . $fmtHost . ':' . $port;
+        // 2. Probed & shuffled worker_pool.json fast Plumber ports (up to 2 ports for connect/timeout failover)
+        if (count($fastWorkers) > 0) {
+            $candidatePorts = [];
+            try {
+                $probe = Helpers::probeWorkerTargets($fastWorkers, 0.08);
+                foreach ($probe['nodes'] as $node) {
+                    if (!empty($node['online']) && isset($node['port'])) {
+                        $candidatePorts[] = (int) $node['port'];
+                    }
+                }
+            } catch (\Throwable $ignored) {
+            }
+            if (count($candidatePorts) === 0) {
+                $candidatePorts = $fastPorts;
+            }
+
+            // CSPRNG Fisher-Yates shuffle across online fast worker ports
+            $n = count($candidatePorts);
+            for ($i = $n - 1; $i > 0; $i--) {
+                try {
+                    $j = random_int(0, $i);
+                } catch (\Throwable $e) {
+                    $j = mt_rand(0, $i);
+                }
+                $tmp = $candidatePorts[$i];
+                $candidatePorts[$i] = $candidatePorts[$j];
+                $candidatePorts[$j] = $tmp;
+            }
+
+            $addedDirect = 0;
+            foreach ($candidatePorts as $p) {
+                $pushTarget('http://127.0.0.1:' . $p, null, false);
+                $addedDirect++;
+                if ($addedDirect >= 2) {
+                    break;
+                }
+            }
+        } else {
+            $fmtHost = ($cfgHost === '::1') ? '[::1]' : $cfgHost;
+            $pushTarget('http://' . $fmtHost . ':' . $cfgPort, null, false);
+        }
+
+        return $targets;
+    }
+
+    /**
+     * Resolve the primary internal R Plumber loopback URL, refusing any non-loopback hostname.
+     *
+     * @return string
+     */
+    private function resolveLoopbackPlotsBaseUrl(): string
+    {
+        $targets = $this->resolveLoopbackPlotsTargets();
+        if (count($targets) > 0 && isset($targets[0]['base_url'])) {
+            return $targets[0]['base_url'];
+        }
+        return 'http://127.0.0.1:8184';
     }
 
     /**

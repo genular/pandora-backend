@@ -249,9 +249,7 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
             NULL
         }
 
-        if (isTRUE(force_refresh)) {
-            if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
-        } else {
+        if (!isTRUE(force_refresh)) {
             cached_hit <- try_serve_cached_interp()
             if (!is.null(cached_hit)) {
                 return(cached_hit)
@@ -260,7 +258,9 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
 
         interp_lock_key <- paste0("model_interp_resp_v5_", scoped_base_hash)
         run_interp_cold <- function() {
-            if (!isTRUE(force_refresh)) {
+            if (isTRUE(force_refresh)) {
+                if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
+            } else {
                 cached_hit <- try_serve_cached_interp()
                 if (!is.null(cached_hit)) {
                     return(cached_hit)
@@ -553,11 +553,8 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
                     png_b64 = convertSVGtoPNG(svg_p)
                 )
             }
-            rendered_list <- if (length(render_tasks) > 1L && exists("pandora_interp_lapply", mode = "function")) {
-                pandora_interp_lapply(render_tasks, run_render_task, fork_safe = TRUE)
-            } else {
-                lapply(render_tasks, run_render_task)
-            }
+            # Run ggplot2/svglite rendering sequentially inside the Plumber worker (never fork after ggplot2/svglite/databasePool init)
+            rendered_list <- lapply(render_tasks, run_render_task)
             for (rr in rendered_list) {
                 if (is.null(rr)) next
                 for (sl in rr$slots) {
@@ -609,7 +606,7 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
         }
 
         if (exists("pandora_with_cache_lock", mode = "function")) {
-            return(pandora_with_cache_lock(lock_key = interp_lock_key, expr = run_interp_cold(), timeout_ms = 60000L))
+            return(pandora_with_cache_lock(lock_key = interp_lock_key, expr = run_interp_cold(), timeout_ms = 180000L))
         }
         return(run_interp_cold())
     }

@@ -141,26 +141,55 @@ class DefaultDatasetsSeeder
             return false;
         }
 
+        $cleanHash = strtolower(trim($hash));
         $dstDir = rtrim($localBase, '/') . '/datasets';
         if (!is_dir($dstDir)) {
-            if (!@mkdir($dstDir, 02770, true) && !is_dir($dstDir)) {
+            if (!is_dir($dstDir) && !@mkdir($dstDir, 02770, true) && !is_dir($dstDir)) {
                 return false;
             }
             @chmod($dstDir, 02770);
         }
 
-        $dstPath = $dstDir . '/' . strtolower($hash) . '.csv.tar.gz';
+        $dstPath = $dstDir . '/' . $cleanHash . '.csv.tar.gz';
         $srcSize = @filesize($bundled);
-        if (is_file($dstPath) && $srcSize !== false && @filesize($dstPath) === $srcSize) {
+        clearstatcache(true, $dstPath);
+        if (!is_link($dstPath) && is_file($dstPath) && $srcSize !== false && @filesize($dstPath) === $srcSize) {
             return false;
         }
 
-        if (@copy($bundled, $dstPath)) {
+        $locksDir = \PANDORA\Helpers\Helpers::resolveRuntimePath($this->Config, 'locks');
+        $lockPath = $locksDir . '/seed_' . $cleanHash . '.lock';
+        $lockFh = @fopen($lockPath, 'c');
+        if ($lockFh === false) {
+            return false;
+        }
+        @chmod($lockPath, 0660);
+
+        try {
+            if (!@flock($lockFh, LOCK_EX)) {
+                return false;
+            }
+            clearstatcache(true, $dstPath);
+            if (!is_link($dstPath) && is_file($dstPath) && $srcSize !== false && @filesize($dstPath) === $srcSize) {
+                return false;
+            }
+
+            $tmpPath = $dstPath . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
+            if (!@copy($bundled, $tmpPath)) {
+                @unlink($tmpPath);
+                return false;
+            }
+            @chmod($tmpPath, 0660);
+            if (!@rename($tmpPath, $dstPath)) {
+                @unlink($tmpPath);
+                return false;
+            }
             @chmod($dstPath, 0660);
             return true;
+        } finally {
+            @flock($lockFh, LOCK_UN);
+            @fclose($lockFh);
         }
-
-        return false;
     }
 
     /**

@@ -451,62 +451,106 @@ class FileSystem {
 			return false;
 		}
 
-		$cacheKey = hash('sha256', $remotePath);
 		$baseName = self::sanitizeDownloadFilename((new \SplFileInfo($remotePath))->getBasename('.tar.gz'), 'dataset.csv');
-		$itemDir = Helpers::resolveRuntimePath($this->Config, 'extract/' . $cacheKey);
 		$targetName = ($new_file_name !== false) ? self::sanitizeDownloadFilename((string) $new_file_name, $baseName) : $baseName;
+		$maxArchiveBytes = 1073741824; // 1 GB
+
+		$extractToPath = function (string $workDir, string $destPath) use ($remotePath, $baseName, $maxArchiveBytes): bool {
+			$stream = $this->filesystem->readStream($remotePath);
+			if (!is_resource($stream)) {
+				return false;
+			}
+			$tmpArchive = $workDir . DIRECTORY_SEPARATOR . 'arc_' . getmypid() . '_' . bin2hex(random_bytes(8)) . '.tar.gz';
+			$out = @fopen($tmpArchive, 'wb');
+			if ($out === false) {
+				@fclose($stream);
+				return false;
+			}
+			$copied = stream_copy_to_stream($stream, $out, $maxArchiveBytes + 1);
+			@fclose($stream);
+			@fclose($out);
+			if ($copied === false || $copied > $maxArchiveBytes) {
+				@unlink($tmpArchive);
+				return false;
+			}
+
+			$stageExtract = $workDir . DIRECTORY_SEPARATOR . 'ext_' . getmypid() . '_' . bin2hex(random_bytes(8));
+			$tmpFinal = $destPath . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
+			try {
+				$ext = Helpers::safeExtractTar((string) $this->targz, $tmpArchive, $stageExtract);
+				if (!$ext['ok'] || count($ext['files']) === 0) {
+					$this->logger->addWarning('==> WARN: FileSystem::downloadFile rejected archive: ' . $ext['error']);
+					return false;
+				}
+				$chosen = $ext['files'][0];
+				foreach ($ext['files'] as $cand) {
+					if (basename($cand) === $baseName) {
+						$chosen = $cand;
+						break;
+					}
+				}
+				if (!@rename($chosen, $tmpFinal)) {
+					@unlink($tmpFinal);
+					return false;
+				}
+				@chmod($tmpFinal, 0640);
+				if (!@rename($tmpFinal, $destPath)) {
+					@unlink($tmpFinal);
+					return false;
+				}
+				@chmod($destPath, 0640);
+				return !is_link($destPath) && is_file($destPath);
+			} finally {
+				@unlink($tmpArchive);
+				if (file_exists($tmpFinal)) {
+					@unlink($tmpFinal);
+				}
+				if (is_dir($stageExtract)) {
+					$this->Helpers->rrmdir($stageExtract);
+				}
+			}
+		};
+
+		if ($cache === false) {
+			$isolatedDir = Helpers::resolveRuntimePath($this->Config, 'extract/req_' . getmypid() . '_' . bin2hex(random_bytes(8)));
+			$finalPath = $isolatedDir . DIRECTORY_SEPARATOR . $targetName;
+			if ($extractToPath($isolatedDir, $finalPath)) {
+				return $finalPath;
+			}
+			if (is_dir($isolatedDir)) {
+				$this->Helpers->rrmdir($isolatedDir);
+			}
+			return false;
+		}
+
+		$cacheKey = hash('sha256', $remotePath);
+		$itemDir = Helpers::resolveRuntimePath($this->Config, 'extract/' . $cacheKey);
 		$finalPath = $itemDir . DIRECTORY_SEPARATOR . $targetName;
 
-		if ($cache === true && $new_file_name === false && !is_link($finalPath) && is_file($finalPath)) {
+		if (!is_link($finalPath) && is_file($finalPath)) {
 			return $finalPath;
 		}
 
-		$stream = $this->filesystem->readStream($remotePath);
-		if (!is_resource($stream)) {
+		$locksDir = Helpers::resolveRuntimePath($this->Config, 'locks');
+		$lockPath = $locksDir . DIRECTORY_SEPARATOR . 'php_dl_' . $cacheKey . '.lock';
+		$lockFh = @fopen($lockPath, 'c');
+		if ($lockFh === false) {
 			return false;
 		}
-		$maxArchiveBytes = 1073741824; // 1 GB
-		$tmpArchive = $itemDir . DIRECTORY_SEPARATOR . 'arc_' . bin2hex(random_bytes(8)) . '.tar.gz';
-		$out = @fopen($tmpArchive, 'wb');
-		if ($out === false) {
-			@fclose($stream);
-			return false;
-		}
-		$copied = stream_copy_to_stream($stream, $out, $maxArchiveBytes + 1);
-		@fclose($stream);
-		@fclose($out);
-		if ($copied === false || $copied > $maxArchiveBytes) {
-			@unlink($tmpArchive);
-			return false;
-		}
+		@chmod($lockPath, 0660);
 
-		$stageExtract = $itemDir . DIRECTORY_SEPARATOR . 'ext_' . bin2hex(random_bytes(8));
 		try {
-			$ext = Helpers::safeExtractTar((string) $this->targz, $tmpArchive, $stageExtract);
-			if (!$ext['ok'] || count($ext['files']) === 0) {
-				$this->logger->addWarning('==> WARN: FileSystem::downloadFile rejected archive: ' . $ext['error']);
+			if (!@flock($lockFh, LOCK_EX)) {
 				return false;
 			}
-			$chosen = $ext['files'][0];
-			foreach ($ext['files'] as $cand) {
-				if (basename($cand) === $baseName) {
-					$chosen = $cand;
-					break;
-				}
+			clearstatcache(true, $finalPath);
+			if (!is_link($finalPath) && is_file($finalPath)) {
+				return $finalPath;
 			}
-			if (is_file($finalPath) || is_link($finalPath)) {
-				@unlink($finalPath);
-			}
-			if (!@rename($chosen, $finalPath)) {
-				return false;
-			}
-			@chmod($finalPath, 0640);
-			return (!is_link($finalPath) && is_file($finalPath)) ? $finalPath : false;
+			return $extractToPath($itemDir, $finalPath) ? $finalPath : false;
 		} finally {
-			@unlink($tmpArchive);
-			if (is_dir($stageExtract)) {
-				$this->Helpers->rrmdir($stageExtract);
-			}
+			@flock($lockFh, LOCK_UN);
+			@fclose($lockFh);
 		}
 	}
 

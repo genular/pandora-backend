@@ -139,6 +139,19 @@ umap_resolve_group_col <- function(groupingVariable, fileHeader, orig_by_remappe
     list(remapped = gv_chr, canonical = gv_chr, label = gv_chr)
 }
 
+umap_resolve_cpu_cores <- function() {
+    detected_cores <- parallel::detectCores(logical = FALSE)
+    if (is.na(detected_cores) || detected_cores < 1L) detected_cores <- 1L
+    env_max_cores <- suppressWarnings(as.integer(Sys.getenv("PANDORA_MAX_CORES", unset = "")))
+    if (!is.na(env_max_cores) && env_max_cores >= 1L) {
+        as.integer(min(detected_cores, env_max_cores))
+    } else if (exists("pandora_max_psock_cores", mode = "function")) {
+        as.integer(min(detected_cores, pandora_max_psock_cores()))
+    } else {
+        as.integer(min(detected_cores, 4L))
+    }
+}
+
 calculate_umap <- function(dataset, groupingVariable = NULL, settings, fileHeader){
 
     seed_val <- suppressWarnings(as.integer(settings$seed))
@@ -146,10 +159,7 @@ calculate_umap <- function(dataset, groupingVariable = NULL, settings, fileHeade
     set.seed(seed_val)
 
     # Detect CPU cores for parallel processing while respecting PANDORA_MAX_CORES cap
-    detected_cores <- parallel::detectCores(logical = FALSE)
-    if (is.na(detected_cores) || detected_cores < 1L) detected_cores <- 1L
-    env_max_cores <- suppressWarnings(as.integer(Sys.getenv("PANDORA_MAX_CORES", unset = "")))
-    cpu_cores <- if (!is.na(env_max_cores) && env_max_cores >= 1L) min(detected_cores, env_max_cores) else detected_cores
+    cpu_cores <- umap_resolve_cpu_cores()
     message(paste("==> Using CPU cores:", cpu_cores))
 
     orig_by_remapped <- umap_build_orig_by_remapped(fileHeader, names(dataset))
@@ -316,7 +326,7 @@ calculate_umap <- function(dataset, groupingVariable = NULL, settings, fileHeade
             pca = NULL,
             batch = TRUE,
             n_threads = cpu_cores,
-            n_sgd_threads = "auto",
+            n_sgd_threads = 1L,
             verbose = TRUE
         ),
         elapsed = 120,
@@ -412,11 +422,12 @@ transform_umap_test <- function(umap_data, pca_result = NULL, umap_dataset, grou
         data_input_test <- ds %>% dplyr::select(where(is.numeric))
     }
 
+    cpu_cores <- umap_resolve_cpu_cores()
     if (!is.null(pca_result)) {
         pca_test_result <- stats::predict(pca_result, newdata = data_input_test)
-        emb <- as.data.frame(uwot::umap_transform(pca_test_result, umap_data))
+        emb <- as.data.frame(uwot::umap_transform(pca_test_result, umap_data, n_threads = cpu_cores, n_sgd_threads = 1L))
     } else {
-        reduced_umap <- uwot::umap_transform(data_input_test, umap_data)
+        reduced_umap <- uwot::umap_transform(data_input_test, umap_data, n_threads = cpu_cores, n_sgd_threads = 1L)
         emb <- as.data.frame(reduced_umap)
     }
     colnames(emb)[1:2] <- c("V1", "V2")
@@ -515,12 +526,15 @@ plot_umap <- function(umap_data, pca_result = NULL, umap_dataset, type = "train"
                     )
     }
 
-    # Save plot to SVG
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    # Save plot to SVG atomically
+    p_svg <- pandora_alloc_atomic_svg(resolve_plots_cache_dir(), tmp_hash)
+    on.exit(unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE), add = TRUE)
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    svg_dev <- grDevices::dev.cur()
+    on.exit(if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE), add = TRUE)
     print(plotData)
-    grDevices::dev.off()
+    if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-    return(tmp_path) 
+    committed <- pandora_commit_atomic_svg(p_svg, convert_png = FALSE)
+    return(committed$final_svg) 
 }

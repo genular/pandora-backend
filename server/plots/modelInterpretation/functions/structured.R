@@ -8,15 +8,24 @@
 #   - Searchable Holdout Sample Directory & Neutralized CSV Export
 # ==============================================================================
 
-pandora_interp_lapply <- function(items, fn, fork_safe = TRUE) {
+pandora_interp_lapply <- function(items, fn, fork_safe = TRUE, is_render = FALSE) {
     n_items <- length(items)
     if (n_items == 0L) {
         return(list())
     }
-    env_cores <- suppressWarnings(as.integer(Sys.getenv("PANDORA_MAX_CORES", "2"))[1L])
+    if (isTRUE(is_render) || !isTRUE(fork_safe)) {
+        return(lapply(items, fn))
+    }
+    raw_env_cores <- trimws(Sys.getenv("PANDORA_MAX_CORES", unset = ""))
+    env_cores <- if (nzchar(raw_env_cores)) suppressWarnings(as.integer(raw_env_cores)[1L]) else 1L
     if (is.na(env_cores) || env_cores < 1L) env_cores <- 1L
-    max_c <- min(n_items, 4L, env_cores)
-    if (isTRUE(fork_safe) && !is.na(max_c) && max_c > 1L && n_items > 1L && identical(.Platform$OS.type, "unix")) {
+    if (exists("pandora_max_psock_cores", mode = "function")) {
+        env_cores <- min(env_cores, pandora_max_psock_cores())
+    } else {
+        env_cores <- min(env_cores, 4L)
+    }
+    max_c <- min(n_items, env_cores)
+    if (!is.na(max_c) && max_c > 1L && n_items > 1L && identical(.Platform$OS.type, "unix")) {
         res <- suppressWarnings(parallel::mclapply(
             items,
             function(it) {
@@ -182,7 +191,7 @@ pandora_write_interp_csv_artifact <- function(df, hash_seed, uid, cache_dir) {
     }
     csv_path <- file.path(cache_dir, paste0(csv_hash, ".csv"))
     tryCatch({
-        utils::write.csv(clean_df, file = csv_path, row.names = FALSE, na = "")
+        atomicWriteCSV(clean_df, csv_path, row.names = FALSE)
         if (exists("pandora_register_temp_artifact", mode = "function")) {
             try(pandora_register_temp_artifact(uid, csv_path, "text/csv; charset=utf-8", csv_hash), silent = TRUE)
         }

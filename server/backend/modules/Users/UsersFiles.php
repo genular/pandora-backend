@@ -154,9 +154,13 @@ class UsersFiles {
 	        VALUES (:uid, :ufsid, :item_type, :file_path, :filename, :display_filename, :size, :extension, :mime_type, :details, :file_hash, NOW(), NOW())
 	    ";
 
-	    // Mutex lock for sequential execution stored in private runtime directory (SEC-13)
-	    $lockPath = \PANDORA\Helpers\Helpers::resolveRuntimePath(null, 'locks') . '/db_insert.lock';
-	    $file = fopen($lockPath, 'c');
+	    // Initialize variable to hold the insert ID before acquiring lock
+	    $insert_id = false;
+	    $safeUid = max(0, (int) $user_id);
+
+	    // Per-user mutex lock for sequential execution stored in private runtime directory (SEC-13)
+	    $lockPath = \PANDORA\Helpers\Helpers::resolveRuntimePath($this->Config, 'locks') . '/db_insert_u' . $safeUid . '.lock';
+	    $file = @fopen($lockPath, 'c');
 	    if ($file) {
 	        @chmod($lockPath, 0660);
 	    }
@@ -177,9 +181,6 @@ class UsersFiles {
 	        $stmt->bindParam(':details', $insert_data['details'], PDO::PARAM_STR);
 	        $stmt->bindParam(':file_hash', $insert_data['file_hash'], PDO::PARAM_STR);
 
-	        // Initialize variable to hold the insert ID
-	        $insert_id = false;
-
 	        try {
 	            // Attempt to execute and commit the transaction
 	            $stmt->execute();
@@ -191,22 +192,30 @@ class UsersFiles {
 	            } else {
 	                $last_error = $this->database->error();
 	                $this->logger->addError("==> ERROR: No insert ID returned. Last SQL error: " . json_encode($last_error));
-	                $this->database->pdo->rollBack(); // Rollback transaction
+	                if ($this->database->pdo->inTransaction()) {
+	                    $this->database->pdo->rollBack(); // Rollback transaction
+	                }
 	            }
-	        } catch (PDOException $pdoException) {
+	        } catch (\PDOException $pdoException) {
 	            // Check for duplicate key error and log it specifically
 	            if ($pdoException->getCode() === '23000') { // SQLSTATE code for integrity constraint violation
 	                $this->logger->addError("==> ERROR: Duplicate entry detected. " . $pdoException->getMessage());
 	            } else {
 	                $this->logger->addError("==> PDOException encountered during insertion: " . $pdoException->getMessage());
 	            }
-	            $this->database->pdo->rollBack(); // Rollback transaction
-	        } catch (Exception $e) {
+	            if ($this->database->pdo->inTransaction()) {
+	                $this->database->pdo->rollBack(); // Rollback transaction
+	            }
+	        } catch (\Exception $e) {
 	            $this->logger->addError("==> General Exception encountered during insertion: " . $e->getMessage());
-	            $this->database->pdo->rollBack(); // Rollback transaction
-	        } catch (Throwable $t) {
+	            if ($this->database->pdo->inTransaction()) {
+	                $this->database->pdo->rollBack(); // Rollback transaction
+	            }
+	        } catch (\Throwable $t) {
 	            $this->logger->addError("==> Throwable caught during insertion: " . $t->getMessage());
-	            $this->database->pdo->rollBack(); // Rollback transaction
+	            if ($this->database->pdo->inTransaction()) {
+	                $this->database->pdo->rollBack(); // Rollback transaction
+	            }
 	        } finally {
 	            $this->logger->addDebug("==> INFO: Finally block reached; releasing lock.");
 	            

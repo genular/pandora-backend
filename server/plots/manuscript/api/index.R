@@ -114,7 +114,10 @@ pandora$handle$plots$exploration$manuscriptReport <- expression(
         cache_dir <- get_plots_cache_dir(uid = req_uid)
         rds_path <- file.path(cache_dir, paste0("manuscript_report_v2_", cache_key, ".rds"))
 
-        if (!force_refresh && file.exists(rds_path)) {
+        try_serve_cached_manuscript <- function() {
+            if (!file.exists(rds_path)) {
+                return(NULL)
+            }
             cached <- tryCatch(readRDS(rds_path), error = function(e) NULL)
             if (is.list(cached) && !is.null(cached$starMethods) && !is.null(cached$htmlReport)) {
                 if (is.list(cached$artifactHashes)) {
@@ -125,7 +128,25 @@ pandora$handle$plots$exploration$manuscriptReport <- expression(
                 }
                 return(list(success = TRUE, message = cached))
             }
+            NULL
         }
+
+        if (!isTRUE(force_refresh)) {
+            cached_hit <- try_serve_cached_manuscript()
+            if (!is.null(cached_hit)) {
+                return(cached_hit)
+            }
+        }
+
+        run_manuscript_cold <- function() {
+            if (isTRUE(force_refresh)) {
+                if (file.exists(rds_path)) invisible(unlink(rds_path))
+            } else {
+                cached_hit <- try_serve_cached_manuscript()
+                if (!is.null(cached_hit)) {
+                    return(cached_hit)
+                }
+            }
 
         q_opts <- tryCatch(jsonlite::fromJSON(as.character(q_df$selectedOptions[1])), error = function(e) list())
         q_pkgs <- tryCatch(jsonlite::fromJSON(as.character(q_df$packages[1])), error = function(e) list())
@@ -522,5 +543,8 @@ pandora$handle$plots$exploration$manuscriptReport <- expression(
         )
         req$.pandora_logged_custom <- TRUE
         list(success = TRUE, message = resp_obj)
+        }
+
+        return(pandora_with_cache_lock(paste0("manuscript_report:", cache_key), run_manuscript_cold()))
     }
 )

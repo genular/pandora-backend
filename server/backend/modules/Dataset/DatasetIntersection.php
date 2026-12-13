@@ -87,6 +87,10 @@ class DatasetIntersection {
      */
     public function generateResamples($queueID, $tempFilePath, $queuesGenerated, $allOtherSelections) {
         $datasets = array();
+        $queueStageDir = rtrim((string) $this->temp_dir, '/') . '/queue_stage_' . (int) $queueID . '_' . bin2hex(random_bytes(6));
+        if (!is_dir($queueStageDir) && !@mkdir($queueStageDir, 0770, true) && !is_dir($queueStageDir)) {
+            $queueStageDir = rtrim((string) $this->temp_dir, '/');
+        }
 
         $reader = Reader::createFromPath($tempFilePath, 'r');
         $reader->setHeaderOffset(0);
@@ -109,7 +113,7 @@ class DatasetIntersection {
                     $datasetWriterKey = $queueKey . '_' . $resampleGroupDataKey;
                     if (!isset($datasets[$datasetWriterKey])) {
                         $filename = 'genSysFile_queue_' . $queueID . '_group_' . $queueKey . '_resample_' . $resampleGroupDataKey . '.csv';
-                        $queuesGenerated[$queueKey]["data"][$resampleGroupDataKey]["resamplePath"] = $this->temp_dir . '/' . $filename;
+                        $queuesGenerated[$queueKey]["data"][$resampleGroupDataKey]["resamplePath"] = $queueStageDir . '/' . $filename;
 
                         $datasets[$datasetWriterKey] = array(
                             "header" => false,

@@ -221,13 +221,38 @@ close_cron_pool_and_quit <- function(status = 0L) {
     quit(save = "no", status = status)
 }
 
+quit_with_drain_check <- function() {
+    has_more <- if (exists("isStandAlone", inherits = TRUE) && isTRUE(base::get("isStandAlone", inherits = TRUE))) {
+        isTRUE(tryCatch(db.apps.hasMoreClaimableQueues(), error = function(e) FALSE))
+    } else {
+        FALSE
+    }
+    close_cron_pool_and_quit(if (has_more) 20L else 0L)
+}
+
+verify_active_ownership <- function() {
+    if (isTRUE(isStandAlone)) {
+        return(isTRUE(db.apps.verifyActiveQueueOwnership(serverData$queueID, WORKER_ID)))
+    }
+    isTRUE(db.apps.checkIfQueueExsist(serverData$queueID))
+}
+
+abort_on_lost_ownership <- function(mid = NULL, path_details_obj = NULL, cleanup_fn = NULL) {
+    if (is.function(cleanup_fn)) {
+        try(cleanup_fn(mid, path_details_obj), silent = TRUE)
+    }
+    cat(paste0(slot_prefix(), "===> INFO: Active queue ownership lost (paused/canceled/deleted/reclaimed); stopping slot cleanly\r\n"))
+    claimed_queue_id <<- NULL
+    quit_with_drain_check()
+}
+
 ensure_queue_lease_or_exit <- function(ttl = DEFAULT_LEASE_TTL_SEC) {
     if (isTRUE(isStandAlone) && !is.null(claimed_queue_id)) {
         res <- db.apps.renewQueueLeaseDetailed(claimed_queue_id, WORKER_ID, lease_sec = ttl)
-        if (identical(res$state, "lost")) {
+        if (identical(res$state, "lost") || !verify_active_ownership()) {
             cat(paste0(slot_prefix(), "Lease lost or queue paused/canceled; stopping slot cleanly\r\n"))
             claimed_queue_id <<- NULL
-            close_cron_pool_and_quit(0L)
+            quit_with_drain_check()
         }
     }
     invisible(TRUE)
@@ -306,14 +331,11 @@ options(max.print = 1000000)
 options(stringsAsFactors = FALSE)
 
 worker_mem_limit_mb <- pandora_resolve_worker_mem_limit_mb(max_mem_env_mb = if (is.finite(max_mem_env) && max_mem_env > 0) max_mem_env else NULL)
-java_child_mem_mb <- as.integer(max(256L, min(maximum_memory, if (worker_mem_limit_mb > 0L) floor(worker_mem_limit_mb * 0.75) else maximum_memory)))
+java_child_mem_mb <- as.integer(max(256L, min(maximum_memory, if (worker_mem_limit_mb > 0L) floor(worker_mem_limit_mb * 0.55) else maximum_memory)))
 
 ghost_process <- FALSE
 
-cpu_cores <- parallel::detectCores(logical = FALSE)
-if (is.na(cpu_cores) || cpu_cores < 1) {
-    cpu_cores <- parallel::detectCores(logical = TRUE)
-}
+cpu_cores <- pandora_detect_effective_cpus()
 cpu_cores <- max(1L, as.integer(cpu_cores))
 
 if (cpu_cores > 1L && cpu_cores <= 5L) {
@@ -321,10 +343,24 @@ if (cpu_cores > 1L && cpu_cores <= 5L) {
 } else {
     CORES <- cpu_cores
 }
-max_cores_env <- suppressWarnings(as.numeric(Sys.getenv("PANDORA_MAX_CORES", "")))
-if (!is.na(max_cores_env) && max_cores_env >= 1) {
-    CORES <- min(CORES, as.integer(max_cores_env))
+for (cores_env_var in c("PANDORA_CRON_MAX_CORES", "PANDORA_MAX_CORES")) {
+    max_cores_env <- suppressWarnings(as.numeric(trimws(Sys.getenv(cores_env_var, "")))[1L])
+    if (!is.na(max_cores_env) && max_cores_env >= 1) {
+        CORES <- min(CORES, as.integer(max_cores_env))
+    }
 }
+CORES <- max(1L, as.integer(CORES))
+
+fair_quantum_models <- suppressWarnings(as.integer(trimws(Sys.getenv("PANDORA_CRON_FAIR_QUANTUM_MODELS", "2")))[1L])
+if (is.na(fair_quantum_models) || fair_quantum_models < 1L) {
+    fair_quantum_models <- 2L
+}
+fair_quantum_sec <- suppressWarnings(as.numeric(trimws(Sys.getenv("PANDORA_CRON_FAIR_QUANTUM_SEC", "120")))[1L])
+if (is.na(fair_quantum_sec) || !is.finite(fair_quantum_sec) || fair_quantum_sec <= 0) {
+    fair_quantum_sec <- 120
+}
+quantum_models_done <- 0L
+quantum_start_sec <- as.numeric(proc.time()[["elapsed"]])
 
 cat(paste0(
     slot_prefix(),
@@ -388,13 +424,30 @@ queue_status <- 3
 if (isTRUE(isStandAlone) && !is.null(claimed_queue_id)) {
     if (!db.apps.updateQueueStatusIfOwned(serverData$queueID, WORKER_ID, queue_status, require_active = TRUE)) {
         cat(paste0(slot_prefix(), "Lease lost or queue paused/canceled; stopping slot cleanly\r\n"))
-        close_cron_pool_and_quit(0L)
+        claimed_queue_id <- NULL
+        quit_with_drain_check()
     }
 } else {
     updateDatabaseField("dataset_queue", "status", queue_status, "id", serverData$queueID)
 }
 db.apps.pandora.recoverOrphanedRunningResamples(serverData$queueID, max_attempts = MAX_INTERRUPTED_ATTEMPTS)
 db.apps.pandora.recoverOrphanedRunningModels(serverData$queueID, max_attempts = MAX_INTERRUPTED_ATTEMPTS)
+
+revert_preprocess_resample_if_exists <- function(rid_val) {
+    if (!isTRUE(db.apps.checkIfQueueExsist(serverData$queueID))) {
+        return(invisible(FALSE))
+    }
+    try(dbExecute(databasePool, sqlInterpolate(
+        databasePool,
+        if (isTRUE(.pandora_cron_db_state$attempt_cols_enabled)) {
+            "UPDATE `dataset_resamples` SET `status` = 2, `attempt_count` = GREATEST(0, `attempt_count` - 1), `updated` = NOW() WHERE `id` = ?rid AND `ufid_train` IS NULL;"
+        } else {
+            "UPDATE `dataset_resamples` SET `status` = 2, `updated` = NOW() WHERE `id` = ?rid AND `ufid_train` IS NULL;"
+        },
+        rid = as.integer(rid_val)
+    )), silent = TRUE)
+    invisible(TRUE)
+}
 
 ## If more than 1 server is started for specific dataset one must wait while 
 ## 1st one makes train and test partitions and save them into database, 
@@ -407,7 +460,14 @@ generateData <- function(serverData, failed_ids = integer(0), max_wait_retries =
 
         if(length(datasets) < 1){
             cat(paste0(slot_prefix(), "===> INFO: Nothing to analyze! No datasets found in database for queueID: ", serverData$queueID, " \r\n"))
-            close_cron_pool_and_quit(0L)
+            if (!is.null(claimed_queue_id)) {
+                if (db.apps.verifyActiveQueueOwnership(claimed_queue_id, WORKER_ID)) {
+                    db.apps.updateQueueStatusIfOwned(claimed_queue_id, WORKER_ID, 6L, require_active = TRUE)
+                }
+                db.apps.releaseQueueLease(claimed_queue_id, WORKER_ID)
+                claimed_queue_id <<- NULL
+            }
+            quit_with_drain_check()
         }else{
             cat(paste0(slot_prefix(), "===> INFO: generateData Found ", length(datasets), " resamples for queueID: ", serverData$queueID, " \r\n"))
         }
@@ -448,10 +508,37 @@ generateData <- function(serverData, failed_ids = integer(0), max_wait_retries =
                     close_cron_pool_and_quit(0L)
                 }
                 if (isTRUE(isStandAlone) && file.exists(queue_stop_flag_file)) {
-                    cat(paste0(slot_prefix(), "===> INFO: Stop flag detected before preprocessing Split #", rid, "; pausing cleanly.\r\n"))
-                    db.apps.updateQueueStatusIfOwned(serverData$queueID, WORKER_ID, 7L, require_active = TRUE)
-                    invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
-                    close_cron_pool_and_quit(0L)
+                    lchk <- check_active_queue_lease()
+                    if (isTRUE(lchk$deleted)) {
+                        cat(paste0(slot_prefix(), "===> INFO: Queue deleted before preprocessing Split #", rid, "; exiting cleanly.\r\n"))
+                        invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
+                        claimed_queue_id <<- NULL
+                        quit_with_drain_check()
+                    } else if (!is.na(lchk$queue_status) && as.integer(lchk$queue_status) == 2L) {
+                        cat(paste0(slot_prefix(), "===> INFO: Queue canceled before preprocessing Split #", rid, "; releasing slot cleanly.\r\n"))
+                        invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
+                        if (!is.null(claimed_queue_id)) {
+                            db.apps.releaseQueueLease(claimed_queue_id, WORKER_ID)
+                            claimed_queue_id <<- NULL
+                        }
+                        quit_with_drain_check()
+                    } else if (identical(lchk$state, "lost")) {
+                        cat(paste0(slot_prefix(), "===> INFO: Queue lease lost before preprocessing Split #", rid, "; exiting cleanly.\r\n"))
+                        if (!is.na(lchk$queue_status) && as.integer(lchk$queue_status) == 7L) {
+                            invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
+                        }
+                        claimed_queue_id <<- NULL
+                        quit_with_drain_check()
+                    } else {
+                        cat(paste0(slot_prefix(), "===> INFO: Stop flag detected before preprocessing Split #", rid, "; pausing cleanly.\r\n"))
+                        db.apps.updateQueueStatusIfOwned(serverData$queueID, WORKER_ID, 7L, require_active = TRUE)
+                        invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
+                        if (!is.null(claimed_queue_id)) {
+                            db.apps.releaseQueueLease(claimed_queue_id, WORKER_ID)
+                            claimed_queue_id <<- NULL
+                        }
+                        quit_with_drain_check()
+                    }
                 }
                 pp_raw_to <- suppressWarnings(as.integer(datasets[[d]]$modelProcessingTimeLimit %||% 300L)[1L])
                 if (is.na(pp_raw_to) || pp_raw_to <= 0L) pp_raw_to <- 300L
@@ -492,6 +579,9 @@ generateData <- function(serverData, failed_ids = integer(0), max_wait_retries =
                     stop_flag_file = if (isTRUE(isStandAlone)) queue_stop_flag_file else NULL,
                     check_lease_fn = check_active_queue_lease,
                     on_progress_fn = function(info) {
+                        if (!verify_active_ownership()) {
+                            return(invisible(FALSE))
+                        }
                         now_iso <- format(as.POSIXct(Sys.time(), tz = "UTC"), "%Y-%m-%dT%H:%M:%SZ")
                         db.apps.pandora.updateQueueProgress(serverData$queueID, list(
                             queueID = as.integer(serverData$queueID),
@@ -529,21 +619,38 @@ generateData <- function(serverData, failed_ids = integer(0), max_wait_retries =
                     kr <- pp_step_res$kill_reason
                     cat(paste0(slot_prefix(), "===> INFO: Isolated preprocessing stopped for resampleID ", rid, " (reason=", kr, ")\r\n"))
                     if (identical(kr, "paused")) {
-                        try(dbExecute(databasePool, sqlInterpolate(
-                            databasePool,
-                            if (isTRUE(.pandora_cron_db_state$attempt_cols_enabled)) {
-                                "UPDATE `dataset_resamples` SET `status` = 2, `attempt_count` = GREATEST(0, `attempt_count` - 1), `updated` = NOW() WHERE `id` = ?rid AND `ufid_train` IS NULL;"
-                            } else {
-                                "UPDATE `dataset_resamples` SET `status` = 2, `updated` = NOW() WHERE `id` = ?rid AND `ufid_train` IS NULL;"
-                            },
-                            rid = rid
-                        )), silent = TRUE)
+                        revert_preprocess_resample_if_exists(rid)
                         db.apps.updateQueueStatusIfOwned(serverData$queueID, WORKER_ID, 7L, require_active = TRUE)
                         invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
-                    } else if (identical(kr, "lease_lost") || identical(kr, "deleted")) {
+                        if (!is.null(claimed_queue_id)) {
+                            db.apps.releaseQueueLease(claimed_queue_id, WORKER_ID)
+                            claimed_queue_id <<- NULL
+                        }
+                    } else if (identical(kr, "canceled")) {
+                        revert_preprocess_resample_if_exists(rid)
+                        invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
+                        if (!is.null(claimed_queue_id)) {
+                            db.apps.releaseQueueLease(claimed_queue_id, WORKER_ID)
+                            claimed_queue_id <<- NULL
+                        }
+                    } else if (identical(kr, "deleted")) {
+                        invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
+                        claimed_queue_id <<- NULL
+                    } else if (identical(kr, "lease_lost")) {
                         claimed_queue_id <<- NULL
                     }
-                    close_cron_pool_and_quit(0L)
+                    quit_with_drain_check()
+                }
+
+                if (!verify_active_ownership()) {
+                    q_st_chk <- tryCatch(
+                        dbGetQuery(databasePool, sqlInterpolate(databasePool, "SELECT status FROM `dataset_queue` WHERE id = ?qid LIMIT 1;", qid = as.integer(serverData$queueID))),
+                        error = function(e) NULL
+                    )
+                    if (is.data.frame(q_st_chk) && nrow(q_st_chk) >= 1L && suppressWarnings(as.integer(q_st_chk$status[1L])) %in% c(2L, 7L)) {
+                        revert_preprocess_resample_if_exists(rid)
+                    }
+                    abort_on_lost_ownership()
                 }
 
                 preProcessStatus <- FALSE
@@ -559,6 +666,9 @@ generateData <- function(serverData, failed_ids = integer(0), max_wait_retries =
                 }
 
                 if (isFALSE(preProcessStatus)) {
+                    if (!verify_active_ownership()) {
+                        abort_on_lost_ownership()
+                    }
                     if (nzchar(pp_step_res$log_tail %||% "")) {
                         cat(paste0(slot_prefix(), "===> WORKER LOG TAIL (resampleID=", rid, "):\n", pp_step_res$log_tail, "\n"))
                     }
@@ -618,7 +728,8 @@ if(total_datasets > 0){
     if (isTRUE(isStandAlone) && !is.null(claimed_queue_id)) {
         if (!db.apps.updateQueueStatusIfOwned(serverData$queueID, WORKER_ID, queue_status, require_active = TRUE)) {
             cat(paste0(slot_prefix(), "Lease lost or queue paused/canceled; stopping slot cleanly\r\n"))
-            close_cron_pool_and_quit(0L)
+            claimed_queue_id <- NULL
+            quit_with_drain_check()
         }
     } else {
         updateDatabaseField("dataset_queue", "status", queue_status, "id", serverData$queueID)
@@ -626,9 +737,29 @@ if(total_datasets > 0){
 }
 
 queue_started_at <- format(as.POSIXct(queue_start_time, tz = "UTC"), "%Y-%m-%dT%H:%M:%SZ")
-planned_total_slots <- sum(vapply(datasets, function(ds) {
-    if (isFALSE(ds$status) || is.null(ds$packages)) 0L else as.integer(nrow(ds$packages))
-}, integer(1)))
+n_queue_pkgs <- length(unique(suppressWarnings(as.integer(unlist(serverData$packages)))))
+all_resamples_cnt_df <- tryCatch(
+    dbGetQuery(
+        databasePool,
+        sqlInterpolate(
+            databasePool,
+            "SELECT COUNT(*) AS cnt FROM `dataset_resamples` WHERE `dqid` = ?qid AND `status` IN (2, 3, 4, 5);",
+            qid = as.integer(serverData$queueID)
+        )
+    ),
+    error = function(e) NULL
+)
+all_resamples_cnt <- if (is.data.frame(all_resamples_cnt_df) && nrow(all_resamples_cnt_df) > 0L && !is.na(all_resamples_cnt_df$cnt[1L])) {
+    as.integer(all_resamples_cnt_df$cnt[1L])
+} else {
+    0L
+}
+planned_total_slots <- max(
+    as.integer(all_resamples_cnt * max(0L, n_queue_pkgs)),
+    sum(vapply(datasets, function(ds) {
+        if (isFALSE(ds$status) || is.null(ds$packages)) 0L else as.integer(nrow(ds$packages))
+    }, integer(1)))
+)
 completed_durations_ms <- numeric(0)
 
 compute_trimmed_eta_ms <- function(durations_ms, remaining_slots) {
@@ -647,10 +778,14 @@ compute_trimmed_eta_ms <- function(durations_ms, remaining_slots) {
     as.integer(round(stats::median(d) * rem))
 }
 
-emit_queue_progress <- function(active_info = NULL, final_override = FALSE, lease_sec = DEFAULT_LEASE_TTL_SEC, skip_lease_renew = FALSE) {
-    if (!isTRUE(final_override) && !isTRUE(skip_lease_renew) && isTRUE(isStandAlone) && !is.null(claimed_queue_id)) {
-        lres <- db.apps.renewQueueLeaseDetailed(claimed_queue_id, WORKER_ID, lease_sec = lease_sec)
-        if (identical(lres$state, "lost")) {
+emit_queue_progress <- function(active_info = NULL, final_override = FALSE, lease_sec = DEFAULT_LEASE_TTL_SEC, skip_lease_renew = FALSE, stage_override = NULL, allow_unowned = FALSE) {
+    if (!isTRUE(final_override) && !isTRUE(allow_unowned)) {
+        if (!isTRUE(skip_lease_renew) && isTRUE(isStandAlone) && !is.null(claimed_queue_id)) {
+            lres <- db.apps.renewQueueLeaseDetailed(claimed_queue_id, WORKER_ID, lease_sec = lease_sec)
+            if (identical(lres$state, "lost") || !verify_active_ownership()) {
+                return(invisible(FALSE))
+            }
+        } else if (!verify_active_ownership()) {
             return(invisible(FALSE))
         }
     }
@@ -704,14 +839,30 @@ emit_queue_progress <- function(active_info = NULL, final_override = FALSE, leas
         etaMs = eta_val,
         active = if (isTRUE(final_override)) NULL else active_info
     )
+    if (!is.null(stage_override) && length(stage_override) >= 1L && nzchar(as.character(stage_override)[1L])) {
+        payload$stage <- as.character(stage_override)[1L]
+    }
     db.apps.pandora.updateQueueProgress(serverData$queueID, payload)
 }
 
 ## Lets sort resample datasets by number of samples so we process one with more samples first
 # datasets <- datasets[order(-as.numeric(datasets$samples_total)),]
 
+revert_running_resample_to_ready_if_exists <- function(rid_val) {
+    if (!isTRUE(db.apps.checkIfQueueExsist(serverData$queueID))) {
+        return(invisible(FALSE))
+    }
+    try(dbExecute(databasePool, sqlInterpolate(
+        databasePool,
+        "UPDATE `dataset_resamples` SET `status` = 3, `updated` = NOW() WHERE `id` = ?rid AND `status` = 4 AND `ufid_train` IS NOT NULL;",
+        rid = as.integer(rid_val)
+    )), silent = TRUE)
+    invisible(TRUE)
+}
+
 ## MAIN DATASET LOOP START
-for (dataset in datasets) {
+for (ds_idx in seq_along(datasets)) {
+    dataset <- datasets[[ds_idx]]
     options(pandora.current_uid = suppressWarnings(as.integer(dataset$userID)[1L]))
 
     if(dataset$status == FALSE){
@@ -720,6 +871,10 @@ for (dataset in datasets) {
     }
     ## make garbage collection to take place
     gc()
+
+    if (!verify_active_ownership()) {
+        abort_on_lost_ownership()
+    }
 
     resample_time_start <- Sys.time()
     JOB_DIR <- initilizeDatasetDirectory(dataset)
@@ -737,6 +892,9 @@ for (dataset in datasets) {
     filePathTesting <- downloadDataset(dataset$remotePathTest)
 
     if(isFALSE(filePathTraining) || is.na(filePathTraining) || isFALSE(filePathTesting) || is.na(filePathTesting)){
+        if (!verify_active_ownership()) {
+            abort_on_lost_ownership()
+        }
         message <- paste0(
             "===> ERROR: SKIPPING Dataset processing cannot locate downloaded Training or Testing files \r\n",
             "===> ERROR: SKIPPING INFO: remotePathTrain: ", dataset$remotePathTrain, " filePathTraining: ", filePathTraining, "\r\n",
@@ -752,6 +910,9 @@ for (dataset in datasets) {
     ## Align minimum testing partition size with PHP DatasetCalculations::validateSampleSize (>= 5)
     n_test_samples <- suppressWarnings(as.numeric(dataset$samples_testing))
     if (is.null(dataset$samples_testing) || length(n_test_samples) != 1 || is.na(n_test_samples) || n_test_samples < 5) {
+        if (!verify_active_ownership()) {
+            abort_on_lost_ownership()
+        }
         message <- paste0("===> ERROR: SKIPPING Cannot make predictions on the model, not enough samples in test set (>=5 required), samples_testing: ",dataset$samples_testing," \r\n")
         cat(message)
         updateDatabaseField("dataset_resamples", "status", 6, "id", dataset$resampleID)
@@ -783,6 +944,9 @@ for (dataset in datasets) {
             train_groups <- as.character(data$training[[dataset$groupColumn]])
             test_groups <- as.character(data$testing[[dataset$groupColumn]])
             if (length(intersect(train_groups, test_groups)) > 0L) {
+                if (!verify_active_ownership()) {
+                    abort_on_lost_ownership()
+                }
                 message <- "===> ERROR: Donor/group overlap detected between training and testing splits.\r\n"
                 cat(message)
                 updateDatabaseField("dataset_resamples", "status", 6, "id", dataset$resampleID)
@@ -877,6 +1041,9 @@ for (dataset in datasets) {
     }
 
     if (length(pred_cols) < 1L) {
+        if (!verify_active_ownership()) {
+            abort_on_lost_ownership()
+        }
         message <- "===> ERROR: SKIPPING No valid predictor columns remain after filtering all-NA training columns.\r\n"
         cat(message)
         updateDatabaseField("dataset_resamples", "status", 6, "id", dataset$resampleID)
@@ -950,44 +1117,73 @@ for (dataset in datasets) {
     ## list of models that are completely unsupported
     models_restrict <- c("null", "mxnet")
     queue_deleted <- FALSE
+    rev_models <- rev(models_to_process)
 
     cat(paste0(slot_prefix(), "===> INFO: Starting to process models for the resample (isolated per-model workers)\n"))
     ## Loop all user selected methods and run each inside a disposable OS-isolated child process group
-    for (model in rev(models_to_process)) {
+    for (m_idx in seq_along(rev_models)) {
+        model <- rev_models[[m_idx]]
         if (cron_global_deadline_exceeded()) {
             cat(paste0(slot_prefix(), "===> INFO: Global slot runtime window reached; yielding remaining models for next tick.\r\n"))
+            revert_running_resample_to_ready_if_exists(dataset$resampleID)
             close_cron_pool_and_quit(0L)
         }
         ## Checks if user requested to stop current running task
         if(isStandAlone == TRUE){
             if(file.exists(queue_stop_flag_file)){ 
-                cat(paste0(slot_prefix(), "======> INFO: Stopping current running task (stop flag detected) \r\n"))
-                queue_status <- 7
-                paused_ok <- if (!is.null(claimed_queue_id)) {
-                    db.apps.updateQueueStatusIfOwned(serverData$queueID, WORKER_ID, queue_status, require_active = TRUE)
-                } else {
-                    updateDatabaseField("dataset_queue", "status", queue_status, "id", serverData$queueID)
-                    TRUE
-                }
-                invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
-                if (isTRUE(paused_ok)) {
-                    pandora_log_user(
-                        uid = dataset$userID,
-                        channel = "simon",
-                        level = "WARN",
-                        scope = paste0("Queue #", serverData$queueID),
-                        event = "simon.worker.paused",
-                        message = paste0("Paused SIMON Task #", serverData$queueID),
-                        meta = list(queueID = as.integer(serverData$queueID))
-                    )
-                    emit_queue_progress(NULL, skip_lease_renew = TRUE)
-                }
-                if (!is.null(claimed_queue_id)) {
-                    db.apps.releaseQueueLease(claimed_queue_id, WORKER_ID)
+                lchk <- check_active_queue_lease()
+                if (isTRUE(lchk$deleted)) {
+                    cat(paste0(slot_prefix(), "======> INFO: Queue deleted (stop flag detected); exiting cleanly \r\n"))
+                    invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
                     claimed_queue_id <- NULL
+                    quit_with_drain_check()
+                } else if (!is.na(lchk$queue_status) && as.integer(lchk$queue_status) == 2L) {
+                    cat(paste0(slot_prefix(), "======> INFO: Queue canceled (stop flag detected); reverting resample status and releasing slot \r\n"))
+                    revert_running_resample_to_ready_if_exists(dataset$resampleID)
+                    invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
+                    if (!is.null(claimed_queue_id)) {
+                        db.apps.releaseQueueLease(claimed_queue_id, WORKER_ID)
+                        claimed_queue_id <- NULL
+                    }
+                    quit_with_drain_check()
+                } else if (identical(lchk$state, "lost")) {
+                    cat(paste0(slot_prefix(), "======> INFO: Queue lease lost (stop flag detected); exiting cleanly \r\n"))
+                    if (!is.na(lchk$queue_status) && as.integer(lchk$queue_status) == 7L) {
+                        revert_running_resample_to_ready_if_exists(dataset$resampleID)
+                        invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
+                    }
+                    claimed_queue_id <- NULL
+                    quit_with_drain_check()
+                } else {
+                    cat(paste0(slot_prefix(), "======> INFO: Stopping current running task (stop flag detected) \r\n"))
+                    revert_running_resample_to_ready_if_exists(dataset$resampleID)
+                    queue_status <- 7
+                    paused_ok <- if (!is.null(claimed_queue_id)) {
+                        db.apps.updateQueueStatusIfOwned(serverData$queueID, WORKER_ID, queue_status, require_active = TRUE)
+                    } else {
+                        updateDatabaseField("dataset_queue", "status", queue_status, "id", serverData$queueID)
+                        TRUE
+                    }
+                    invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
+                    if (isTRUE(paused_ok)) {
+                        pandora_log_user(
+                            uid = dataset$userID,
+                            channel = "simon",
+                            level = "WARN",
+                            scope = paste0("Queue #", serverData$queueID),
+                            event = "simon.worker.paused",
+                            message = paste0("Paused SIMON Task #", serverData$queueID),
+                            meta = list(queueID = as.integer(serverData$queueID))
+                        )
+                        emit_queue_progress(NULL, skip_lease_renew = TRUE, allow_unowned = TRUE)
+                    }
+                    if (!is.null(claimed_queue_id)) {
+                        db.apps.releaseQueueLease(claimed_queue_id, WORKER_ID)
+                        claimed_queue_id <- NULL
+                    }
+                    cat(paste0(slot_prefix(), "======> INFO: Deleting UPTIME_PID file and exiting \r\n"))
+                    quit_with_drain_check()
                 }
-                cat(paste0(slot_prefix(), "======> INFO: Deleting UPTIME_PID file and exiting \r\n"))
-                close_cron_pool_and_quit(0L)
             }
         }
         ## Used when saving model to models DB table to set training_time value
@@ -1008,6 +1204,9 @@ for (dataset in datasets) {
             ))
         }
         mark_model_skipped <- function(code_str, msg_str) {
+            if (!verify_active_ownership()) {
+                abort_on_lost_ownership()
+            }
             if (nrow(model_details) >= 1L && !db.apps.checkIfModelProcessed(dataset$resampleID, model_details$id[1L])) {
                 db.apps.pandora.markModelStage(
                     dataset$resampleID,
@@ -1093,6 +1292,9 @@ for (dataset in datasets) {
 
         prev_attempts <- db.apps.pandora.getModelAttemptCount(dataset$resampleID, model_details$id[1L])
         if (prev_attempts >= MAX_INTERRUPTED_ATTEMPTS) {
+            if (!verify_active_ownership()) {
+                abort_on_lost_ownership()
+            }
             max_att_msg <- sprintf(
                 "Model exceeded maximum interrupted worker attempts (%d/%d) and was marked failed to prevent an infinite retry loop.",
                 as.integer(prev_attempts),
@@ -1271,6 +1473,9 @@ for (dataset in datasets) {
             stop_flag_file = if (isTRUE(isStandAlone)) queue_stop_flag_file else NULL,
             check_lease_fn = check_active_queue_lease,
             on_progress_fn = function(info) {
+                if (!verify_active_ownership()) {
+                    return(invisible(FALSE))
+                }
                 if (isTRUE(info$stage_changed) && !identical(info$stage, last_db_stage)) {
                     last_db_stage <<- info$stage
                     db.apps.pandora.markModelStage(
@@ -1308,7 +1513,10 @@ for (dataset in datasets) {
             cleanup_partial_model_files(reserved_model_id, if (is.list(step_out)) step_out$path_details else NULL)
             cat(paste0(slot_prefix(), "===> INFO: Isolated worker for ", model, " stopped cleanly (reason=", kr, ", peak_rss=", step_res$peak_rss_mb, "MB)\r\n"))
             if (identical(kr, "paused")) {
-                db.apps.pandora.clearPausedModelStub(reserved_model_id)
+                if (isTRUE(db.apps.checkIfQueueExsist(serverData$queueID))) {
+                    db.apps.pandora.clearPausedModelStub(reserved_model_id)
+                    revert_running_resample_to_ready_if_exists(dataset$resampleID)
+                }
                 paused_ok <- if (!is.null(claimed_queue_id)) {
                     db.apps.updateQueueStatusIfOwned(serverData$queueID, WORKER_ID, 7L, require_active = TRUE)
                 } else {
@@ -1326,27 +1534,32 @@ for (dataset in datasets) {
                         message = paste0("Paused SIMON Task #", serverData$queueID),
                         meta = list(queueID = as.integer(serverData$queueID))
                     )
-                    emit_queue_progress(NULL, skip_lease_renew = TRUE)
+                    emit_queue_progress(NULL, skip_lease_renew = TRUE, allow_unowned = TRUE)
                 }
                 if (!is.null(claimed_queue_id)) {
                     db.apps.releaseQueueLease(claimed_queue_id, WORKER_ID)
                     claimed_queue_id <- NULL
                 }
-                close_cron_pool_and_quit(0L)
+                quit_with_drain_check()
             } else if (identical(kr, "deleted")) {
+                invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
                 queue_deleted <- TRUE
                 claimed_queue_id <- NULL
-                break()
+                quit_with_drain_check()
             } else if (identical(kr, "canceled")) {
-                db.apps.pandora.clearPausedModelStub(reserved_model_id)
+                if (isTRUE(db.apps.checkIfQueueExsist(serverData$queueID))) {
+                    db.apps.pandora.clearPausedModelStub(reserved_model_id)
+                    revert_running_resample_to_ready_if_exists(dataset$resampleID)
+                }
+                invisible(try(file.remove(queue_stop_flag_file), silent = TRUE))
                 if (!is.null(claimed_queue_id)) {
                     db.apps.releaseQueueLease(claimed_queue_id, WORKER_ID)
                     claimed_queue_id <- NULL
                 }
-                close_cron_pool_and_quit(0L)
+                quit_with_drain_check()
             } else {
                 claimed_queue_id <- NULL
-                close_cron_pool_and_quit(0L)
+                quit_with_drain_check()
             }
         }
 
@@ -1355,9 +1568,21 @@ for (dataset in datasets) {
             cat(paste0(slot_prefix(), "===> INFO: Queue deleted while worker finished ", model, "; stopping.\r\n"))
             queue_deleted <- TRUE
             claimed_queue_id <- NULL
-            break()
+            quit_with_drain_check()
         }
         ensure_queue_lease_or_exit(DEFAULT_LEASE_TTL_SEC)
+        if (!verify_active_ownership()) {
+            cleanup_partial_model_files(reserved_model_id, if (is.list(step_out)) step_out$path_details else NULL)
+            q_st_chk <- tryCatch(
+                dbGetQuery(databasePool, sqlInterpolate(databasePool, "SELECT status FROM `dataset_queue` WHERE id = ?qid LIMIT 1;", qid = as.integer(serverData$queueID))),
+                error = function(e) NULL
+            )
+            if (is.data.frame(q_st_chk) && nrow(q_st_chk) >= 1L && suppressWarnings(as.integer(q_st_chk$status[1L])) %in% c(2L, 7L)) {
+                db.apps.pandora.clearPausedModelStub(reserved_model_id)
+                revert_running_resample_to_ready_if_exists(dataset$resampleID)
+            }
+            abort_on_lost_ownership()
+        }
 
         if (is.list(step_out) && isTRUE(step_out$skipped)) {
             cleanup_partial_model_files(reserved_model_id, step_out$path_details)
@@ -1396,6 +1621,9 @@ for (dataset in datasets) {
 
         if (!isTRUE(step_res$ok) || !is.list(step_out)) {
             cleanup_partial_model_files(reserved_model_id, if (is.list(step_out)) step_out$path_details else NULL)
+            if (!verify_active_ownership()) {
+                abort_on_lost_ownership()
+            }
             if (nzchar(step_res$log_tail %||% "")) {
                 cat(paste0(slot_prefix(), "===> WORKER LOG TAIL (", model, "):\n", step_res$log_tail, "\n"))
             }
@@ -1423,16 +1651,18 @@ for (dataset in datasets) {
                 )
             }, error = function(e) {
                 cat(paste0(slot_prefix(), "===> WARNING: saveMethodAnalysisData failed after worker abort for ", model, ": ", conditionMessage(e), "\r\n"))
-                db.apps.pandora.markModelStage(
-                    dataset$resampleID,
-                    model_details$id[1L],
-                    status = 0L,
-                    stage = "failed",
-                    error_code = explicit_err_code,
-                    error_msg = paste(error_models, collapse = "\n"),
-                    exit_code = step_res$exit_status,
-                    peak_rss_mb = step_res$peak_rss_mb
-                )
+                if (verify_active_ownership()) {
+                    db.apps.pandora.markModelStage(
+                        dataset$resampleID,
+                        model_details$id[1L],
+                        status = 0L,
+                        stage = "failed",
+                        error_code = explicit_err_code,
+                        error_msg = paste(error_models, collapse = "\n"),
+                        exit_code = step_res$exit_status,
+                        peak_rss_mb = step_res$peak_rss_mb
+                    )
+                }
             })
         } else {
             problemType <- step_out$problem_type %||% problemType
@@ -1460,6 +1690,11 @@ for (dataset in datasets) {
                     as.integer(step_res$peak_rss_mb)
                 )
             ))
+
+            if (!verify_active_ownership()) {
+                cleanup_partial_model_files(reserved_model_id, step_out$path_details)
+                abort_on_lost_ownership()
+            }
 
             tryCatch({
                 performanceVariables <- getAllPerformanceVariables()
@@ -1490,6 +1725,10 @@ for (dataset in datasets) {
                     reserved_model_id
                 }
                 if (isTRUE(step_out$train_status)) {
+                    if (!verify_active_ownership()) {
+                        cleanup_partial_model_files(reserved_model_id, step_out$path_details)
+                        abort_on_lost_ownership()
+                    }
                     db.apps.pandora.markModelStage(
                         dataset$resampleID,
                         model_details$id[1L],
@@ -1506,6 +1745,10 @@ for (dataset in datasets) {
                     ren_path <- if (is.list(pd) && is.character(pd$renamed_path) && length(pd$renamed_path) == 1L) pd$renamed_path else ""
                     file_id <- NULL
                     if (nzchar(gz_path) && file.exists(gz_path)) {
+                        if (!verify_active_ownership()) {
+                            cleanup_partial_model_files(reserved_model_id, step_out$path_details)
+                            abort_on_lost_ownership()
+                        }
                         saveDataPaths <- list(
                             path_initial = file.path(JOB_DIR, "models", paste0("modelID_", model, "_", target_model_id, ".RData")),
                             renamed_path = ren_path,
@@ -1566,16 +1809,18 @@ for (dataset in datasets) {
                 cat(paste0(slot_prefix(), "===> ERROR: ", model, " - ", persist_err, "\r\n"))
                 explicit_err_code <<- "SAVE_FAILED"
                 error_models <<- c(error_models, persist_err)
-                db.apps.pandora.markModelStage(
-                    dataset$resampleID,
-                    model_details$id[1L],
-                    status = 0L,
-                    stage = "failed",
-                    error_code = "SAVE_FAILED",
-                    error_msg = paste(error_models, collapse = "\n"),
-                    exit_code = step_res$exit_status,
-                    peak_rss_mb = step_res$peak_rss_mb
-                )
+                if (verify_active_ownership()) {
+                    db.apps.pandora.markModelStage(
+                        dataset$resampleID,
+                        model_details$id[1L],
+                        status = 0L,
+                        stage = "failed",
+                        error_code = "SAVE_FAILED",
+                        error_msg = paste(error_models, collapse = "\n"),
+                        exit_code = step_res$exit_status,
+                        peak_rss_mb = step_res$peak_rss_mb
+                    )
+                }
             })
             cleanup_partial_model_files(reserved_model_id, step_out$path_details)
         }
@@ -1622,11 +1867,100 @@ for (dataset in datasets) {
                 )
             )
         }
+
+        ## Cooperative inter-model time-slicing for classroom multi-user fairness
+        quantum_models_done <- as.integer(quantum_models_done) + 1L
+        quantum_elapsed_sec <- as.numeric(proc.time()[["elapsed"]]) - quantum_start_sec
+        if (isTRUE(isStandAlone) && !is.null(claimed_queue_id) &&
+            (quantum_models_done >= fair_quantum_models || quantum_elapsed_sec >= fair_quantum_sec)) {
+            has_more_in_current_resample <- FALSE
+            if (m_idx < length(rev_models)) {
+                rem_internal_ids <- setdiff(as.character(rev_models[(m_idx + 1L):length(rev_models)]), models_restrict)
+                if (length(rem_internal_ids) > 0L) {
+                    rem_mpids <- suppressWarnings(as.integer(dataset$packages$id[dataset$packages$internal_id %in% rem_internal_ids]))
+                    rem_mpids <- rem_mpids[!is.na(rem_mpids)]
+                    if (length(rem_mpids) > 0L) {
+                        done_mpids_df <- tryCatch(
+                            dbGetQuery(
+                                databasePool,
+                                sqlInterpolate(
+                                    databasePool,
+                                    "SELECT mpid FROM `models` WHERE `drid` = ?drid AND `status` IN (0, 1, 3);",
+                                    drid = as.integer(dataset$resampleID)
+                                )
+                            ),
+                            error = function(e) NULL
+                        )
+                        done_mpids <- if (is.data.frame(done_mpids_df) && nrow(done_mpids_df) > 0L) {
+                            suppressWarnings(as.integer(done_mpids_df$mpid))
+                        } else {
+                            integer(0)
+                        }
+                        has_more_in_current_resample <- length(setdiff(rem_mpids, done_mpids)) > 0L
+                    }
+                }
+            }
+            has_more_in_future_resamples <- FALSE
+            if (ds_idx < length(datasets)) {
+                for (next_ds_i in (ds_idx + 1L):length(datasets)) {
+                    if (!isFALSE(datasets[[next_ds_i]]$status) && !is.null(datasets[[next_ds_i]]$packages) && nrow(datasets[[next_ds_i]]$packages) > 0L) {
+                        has_more_in_future_resamples <- TRUE
+                        break
+                    }
+                }
+            }
+            if ((isTRUE(has_more_in_current_resample) || isTRUE(has_more_in_future_resamples)) &&
+                verify_active_ownership() &&
+                isTRUE(db.apps.hasWaitingUnderservedPeer(queue_uid))) {
+                resample_slice_ms <- calculateTimeDifference(resample_time_start, unit = "ms")
+                if (!is.null(resample_slice_ms) && length(resample_slice_ms) == 1L && is.finite(as.numeric(resample_slice_ms)) && as.numeric(resample_slice_ms) > 0) {
+                    incrementDatabaseFiled("dataset_resamples", "processing_time", resample_slice_ms, "id", dataset$resampleID)
+                }
+                if (isTRUE(has_more_in_current_resample)) {
+                    revert_running_resample_to_ready_if_exists(dataset$resampleID)
+                } else {
+                    updateDatabaseField("dataset_resamples", "status", 5, "id", dataset$resampleID)
+                }
+                queue_slice_ms <- calculateTimeDifference(queue_start_time, unit = "ms")
+                if (!is.null(queue_slice_ms) && length(queue_slice_ms) == 1L && is.finite(as.numeric(queue_slice_ms)) && as.numeric(queue_slice_ms) > 0) {
+                    incrementDatabaseFiled("dataset_queue", "processing_time", queue_slice_ms, "id", serverData$queueID)
+                }
+                queue_start_time <- Sys.time()
+                emit_queue_progress(
+                    active_info = list(
+                        resampleID = as.integer(dataset$resampleID),
+                        label = "Queued (fair turn rotation)",
+                        internalId = "queued_fair_yield",
+                        stage = "queued_fair_yield",
+                        isolated = TRUE
+                    ),
+                    skip_lease_renew = TRUE,
+                    stage_override = "queued_fair_yield"
+                )
+                yielded_ok <- db.apps.yieldQueueLeaseFairly(claimed_queue_id, WORKER_ID)
+                cat(paste0(
+                    slot_prefix(),
+                    sprintf(
+                        "===> INFO: Cooperatively yielded queueID %s after %d model(s) (%.1fs) for waiting peer fairness (yielded=%s)\r\n",
+                        as.character(serverData$queueID),
+                        as.integer(quantum_models_done),
+                        quantum_elapsed_sec,
+                        as.character(isTRUE(yielded_ok))
+                    )
+                ))
+                claimed_queue_id <- NULL
+                close_cron_pool_and_quit(20L)
+            }
+        }
     } ## END caret model/algorithm loop
 
     if (isTRUE(queue_deleted)) {
         cat(paste0(slot_prefix(), "===> INFO: Queue ", serverData$queueID, " deleted; breaking out of resample loop.\r\n"))
         break()
+    }
+
+    if (!verify_active_ownership()) {
+        abort_on_lost_ownership()
     }
 
     cat(paste0(slot_prefix(), "===> INFO: Processing of resample ID: ", dataset$resampleID, " END \r\n"))
@@ -1707,6 +2041,12 @@ if (isTRUE(final_owned)) {
 
 cat(paste0(slot_prefix(), "======> INFO: PROCESSING END (", queue_total_time, " ms)  \r\n"))
 
+has_more_queues_after_done <- if (isTRUE(isStandAlone)) {
+    isTRUE(tryCatch(db.apps.hasMoreClaimableQueues(), error = function(e) FALSE))
+} else {
+    FALSE
+}
+
 ## Release any remaining lease, unlink slot UPTIME_PID, and close DB pool cleanly
 if (isTRUE(owns_pid_file) && file.exists(UPTIME_PID)) {
     cat(paste0(slot_prefix(), "======> INFO: Deleting UPTIME_PID file \r\n"))
@@ -1717,3 +2057,6 @@ cron_release_and_cleanup(close_pool = TRUE)
 cron_kill_own_children()
 
 cat(paste0(slot_prefix(), "======> DONE \r\n"))
+if (isTRUE(has_more_queues_after_done)) {
+    quit(save = "no", status = 20L)
+}

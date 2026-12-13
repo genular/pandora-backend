@@ -66,11 +66,12 @@ resolve_runtime_dir() {
 RUNTIME_DIR="$(resolve_runtime_dir)"
 
 LOCK_DIR="${RUNTIME_DIR}/locks"
+TMP_DIR="${RUNTIME_DIR}/tmp"
 if [ "$(id -u)" -eq 0 ] && id -u genular >/dev/null 2>&1 && getent group www-data >/dev/null 2>&1; then
-    install -d -m 2770 -o genular -g www-data "$LOCK_DIR" 2>/dev/null || mkdir -p "$LOCK_DIR"
+    install -d -m 2770 -o genular -g www-data "$LOCK_DIR" "$TMP_DIR" 2>/dev/null || mkdir -p "$LOCK_DIR" "$TMP_DIR"
 else
-    mkdir -p "$LOCK_DIR" 2>/dev/null || true
-    chmod 2770 "$LOCK_DIR" 2>/dev/null || true
+    mkdir -p "$LOCK_DIR" "$TMP_DIR" 2>/dev/null || true
+    chmod 2770 "$LOCK_DIR" "$TMP_DIR" 2>/dev/null || true
 fi
 
 LOCK_FILE="${LOCK_DIR}/pandora_cron_slot_${SLOT}.lock"
@@ -83,10 +84,72 @@ fi
 export PANDORA_CRON_SLOT="$SLOT"
 export PANDORA_RUNTIME_PATH="$RUNTIME_DIR"
 export PANDORA_SLOT_LOCK_FD
+export TMPDIR="$TMP_DIR"
 
 RSCRIPT_BIN="${PANDORA_RSCRIPT_BIN:-/usr/bin/Rscript}"
 if [ ! -x "$RSCRIPT_BIN" ]; then
     RSCRIPT_BIN="$(command -v Rscript)"
 fi
 
-exec "$RSCRIPT_BIN" --vanilla "${BACKEND_DIR}/cron/main.R" cron_analysis --slot="$SLOT"
+MAX_DRAIN_ITERS="${PANDORA_CRON_MAX_DRAIN:-50}"
+if ! [[ "$MAX_DRAIN_ITERS" =~ ^[0-9]+$ ]] || [ "$MAX_DRAIN_ITERS" -lt 1 ]; then
+    MAX_DRAIN_ITERS=50
+fi
+
+ACTIVE_CHILD_PID=""
+STOP_SIGNAL=""
+
+forward_stop_signal() {
+    local sig="$1"
+    STOP_SIGNAL="$sig"
+    if [ -n "$ACTIVE_CHILD_PID" ] && kill -0 "$ACTIVE_CHILD_PID" 2>/dev/null; then
+        kill "-${sig}" "$ACTIVE_CHILD_PID" 2>/dev/null || true
+        wait "$ACTIVE_CHILD_PID" 2>/dev/null || true
+    fi
+    if [ "$sig" = "INT" ]; then
+        exit 130
+    fi
+    exit 143
+}
+
+trap 'forward_stop_signal TERM' TERM
+trap 'forward_stop_signal INT' INT
+
+iter=0
+final_rc=0
+while [ "$iter" -lt "$MAX_DRAIN_ITERS" ]; do
+    iter=$((iter + 1))
+    if [ ! -d "$TMP_DIR" ]; then
+        mkdir -p "$TMP_DIR" 2>/dev/null || true
+        chmod 2770 "$TMP_DIR" 2>/dev/null || true
+    fi
+
+    rc=0
+    "$RSCRIPT_BIN" --vanilla "${BACKEND_DIR}/cron/main.R" cron_analysis --slot="$SLOT" &
+    ACTIVE_CHILD_PID=$!
+    wait "$ACTIVE_CHILD_PID" || rc=$?
+    ACTIVE_CHILD_PID=""
+
+    if [ -n "$STOP_SIGNAL" ]; then
+        break
+    fi
+
+    # Exit code 20 indicates queue completed or cooperatively yielded and more claimable work exists
+    if [ "$rc" -eq 20 ]; then
+        if [ "$iter" -lt "$MAX_DRAIN_ITERS" ]; then
+            sleep 0.2
+            continue
+        fi
+        final_rc=0
+        break
+    fi
+
+    if [ "$rc" -eq 0 ]; then
+        final_rc=0
+    else
+        final_rc="$rc"
+    fi
+    break
+done
+
+exit "$final_rc"

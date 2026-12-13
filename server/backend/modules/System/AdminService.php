@@ -106,8 +106,11 @@ class AdminService
             $logsDir = dirname(__DIR__, 2) . '/source/logs';
         }
         if (!is_dir($logsDir)) {
-            @mkdir($logsDir, 02770, true);
-            @chmod($logsDir, 02770);
+            if (!is_dir($logsDir) && !@mkdir($logsDir, 02770, true) && !is_dir($logsDir)) {
+                $this->logger->addWarning('AdminService: failed to create logs directory ' . $logsDir);
+            } else {
+                @chmod($logsDir, 02770);
+            }
         }
         $this->auditFilePath = rtrim($logsDir, '/') . '/admin_audit.jsonl';
     }
@@ -2044,30 +2047,77 @@ class AdminService
         $qName = (string) ($qRow['name'] ?? ('Queue #' . $queueId));
         $curStatus = (int) $qRow['status'];
         $stopFlagPath = $this->stopFlagPath((int) $queueId);
+        $pdo = $this->database->pdo;
+        StudyDesignSchemaService::ensureSchema($pdo);
 
         switch ($action) {
             case 'pause':
-                if (!in_array($curStatus, [0, 1, 3, 4, 8], true)) {
+                if (!in_array($curStatus, [1, 3, 4, 8], true)) {
                     throw new \DomainException('Queue cannot be paused from status ' . $curStatus . '.');
                 }
                 @touch($stopFlagPath);
                 @chmod($stopFlagPath, 0660);
-                $this->DatasetQueue->setProcessingStatus($queueId, 7);
+                $pauseStmt = $pdo->prepare(
+                    'UPDATE dataset_queue SET status = 7, claimed_by = NULL, lease_expires_at = NULL, updated = NOW() WHERE id = :id AND status IN (1, 3, 4, 8)'
+                );
+                $pauseStmt->execute([':id' => $queueId]);
+                if ($pauseStmt->rowCount() === 0) {
+                    $chk = $pdo->prepare('SELECT status FROM dataset_queue WHERE id = :id LIMIT 1');
+                    $chk->execute([':id' => $queueId]);
+                    $latest = $chk->fetchColumn();
+                    if ($latest === false || (int) $latest !== 7) {
+                        if ($latest !== false && in_array((int) $latest, [5, 6], true) && file_exists($stopFlagPath)) {
+                            @unlink($stopFlagPath);
+                        }
+                        throw new \DomainException('Queue cannot be paused from status ' . ($latest !== false ? (int) $latest : $curStatus) . '.');
+                    }
+                }
                 $msg = sprintf('Paused SIMON Task #%d "%s" (User #%d)', $queueId, $qName, $ownerUid);
                 break;
 
             case 'resume':
+                if ($curStatus !== 7) {
+                    throw new \DomainException('Only paused queues (status 7) can be resumed (current status ' . $curStatus . ').');
+                }
                 if (file_exists($stopFlagPath)) {
                     @unlink($stopFlagPath);
                 }
-                $this->DatasetQueue->setProcessingStatus($queueId, 8);
+                $resumeStmt = $pdo->prepare(
+                    'UPDATE dataset_queue SET status = 8, claimed_by = NULL, lease_expires_at = NULL, updated = NOW() WHERE id = :id AND status = 7'
+                );
+                $resumeStmt->execute([':id' => $queueId]);
+                if ($resumeStmt->rowCount() === 0) {
+                    $chk = $pdo->prepare('SELECT status FROM dataset_queue WHERE id = :id LIMIT 1');
+                    $chk->execute([':id' => $queueId]);
+                    $latest = $chk->fetchColumn();
+                    if ($latest === false || (int) $latest !== 8) {
+                        throw new \DomainException('Only paused queues (status 7) can be resumed (current status ' . ($latest !== false ? (int) $latest : $curStatus) . ').');
+                    }
+                }
                 $msg = sprintf('Resumed SIMON Task #%d "%s" (User #%d)', $queueId, $qName, $ownerUid);
                 break;
 
             case 'cancel':
+                if (in_array($curStatus, [5, 6], true)) {
+                    throw new \DomainException('Completed or failed queues cannot be canceled (current status ' . $curStatus . ').');
+                }
                 @touch($stopFlagPath);
                 @chmod($stopFlagPath, 0660);
-                $this->DatasetQueue->setProcessingStatus($queueId, 2);
+                $cancelStmt = $pdo->prepare(
+                    'UPDATE dataset_queue SET status = 2, claimed_by = NULL, lease_expires_at = NULL, updated = NOW() WHERE id = :id AND status NOT IN (5, 6)'
+                );
+                $cancelStmt->execute([':id' => $queueId]);
+                if ($cancelStmt->rowCount() === 0) {
+                    $chk = $pdo->prepare('SELECT status FROM dataset_queue WHERE id = :id LIMIT 1');
+                    $chk->execute([':id' => $queueId]);
+                    $latest = $chk->fetchColumn();
+                    if ($latest === false || (int) $latest !== 2) {
+                        if ($latest !== false && in_array((int) $latest, [5, 6], true) && file_exists($stopFlagPath)) {
+                            @unlink($stopFlagPath);
+                        }
+                        throw new \DomainException('Completed or failed queues cannot be canceled.');
+                    }
+                }
                 $msg = sprintf('Canceled SIMON Task #%d "%s" (User #%d)', $queueId, $qName, $ownerUid);
                 break;
 
@@ -2151,51 +2201,79 @@ class AdminService
         }
         $ownerUid = (int) $qRow['uid'];
         $stopFlag = $this->stopFlagPath((int) $queueId);
-        if (file_exists($stopFlag)) {
-            @unlink($stopFlag);
-        }
+        @touch($stopFlag);
+        @chmod($stopFlag, 0660);
 
-        $files = [];
-        $resamplesList = $this->DatasetResamples->getDatasetResamples($queueId, $ownerUid) ?: [];
-        $resampleIds = array_column($resamplesList, 'resampleID');
-        foreach ($resamplesList as $rs) {
-            if (!empty($rs['ufid'])) {
-                $files[] = (int) $rs['ufid'];
-            }
-            if (!empty($rs['ufid_train'])) {
-                $files[] = (int) $rs['ufid_train'];
-            }
-            if (!empty($rs['ufid_test'])) {
-                $files[] = (int) $rs['ufid_test'];
-            }
-        }
+        $pdo = $this->database->pdo;
+        StudyDesignSchemaService::ensureSchema($pdo);
 
-        $modelIds = [];
-        if (!empty($resampleIds)) {
-            $modelsList = $this->Models->getDatasetResamplesModels($resampleIds, $ownerUid) ?: [];
-            $modelIds = array_column($modelsList, 'modelID');
-            foreach ($modelsList as $m) {
-                if (!empty($m['ufid'])) {
-                    $files[] = (int) $m['ufid'];
+        try {
+            // Immediately revoke active worker lease before reading/deleting child rows & files
+            $fenceStmt = $pdo->prepare(
+                'UPDATE dataset_queue SET status = 2, claimed_by = NULL, lease_expires_at = NULL, updated = NOW() WHERE id = :id'
+            );
+            $fenceStmt->execute([':id' => $queueId]);
+
+            $files = [];
+            $resamplesList = $this->DatasetResamples->getDatasetResamples($queueId, $ownerUid) ?: [];
+            $resampleIds = array_column($resamplesList, 'resampleID');
+            foreach ($resamplesList as $rs) {
+                if (!empty($rs['ufid'])) {
+                    $files[] = (int) $rs['ufid'];
+                }
+                if (!empty($rs['ufid_train'])) {
+                    $files[] = (int) $rs['ufid_train'];
+                }
+                if (!empty($rs['ufid_test'])) {
+                    $files[] = (int) $rs['ufid_test'];
                 }
             }
-        }
 
-        if (!empty($modelIds)) {
-            $this->ModelsPerformance->deleteByModelIDs($modelIds);
-            $this->ModelsVariables->deleteByModelIDs($modelIds);
-        }
-        if (!empty($resampleIds)) {
-            $this->Models->deleteByResampleIDs($resampleIds);
-            $this->DatasetProportions->deleteByResampleIDs($resampleIds);
-        }
-        $this->DatasetResamplesMappings->deleteByQueueIDs($queueId);
-        $this->DatasetResamples->deleteByQueueIDs($queueId);
-        $this->DatasetQueue->deleteByQueueIDs($queueId);
+            $modelIds = [];
+            if (!empty($resampleIds)) {
+                $modelsList = $this->Models->getDatasetResamplesModels($resampleIds, $ownerUid) ?: [];
+                $modelIds = array_column($modelsList, 'modelID');
+                foreach ($modelsList as $m) {
+                    if (!empty($m['ufid'])) {
+                        $files[] = (int) $m['ufid'];
+                    }
+                }
+            }
 
-        $files = array_values(array_unique(array_filter($files)));
-        if (!empty($files)) {
-            $this->FileSystem->deleteFilesByIDs($files);
+            if (!empty($modelIds)) {
+                $this->ModelsPerformance->deleteByModelIDs($modelIds);
+                $this->ModelsVariables->deleteByModelIDs($modelIds);
+            }
+            if (!empty($resampleIds)) {
+                $this->Models->deleteByResampleIDs($resampleIds);
+                $this->DatasetProportions->deleteByResampleIDs($resampleIds);
+            }
+            $this->DatasetResamplesMappings->deleteByQueueIDs($queueId);
+            $this->DatasetResamples->deleteByQueueIDs($queueId);
+            $this->DatasetQueue->deleteByQueueIDs($queueId);
+
+            $sweepStmt = $pdo->prepare(
+                'SELECT id FROM users_files
+                 WHERE uid = :uid
+                   AND (file_path LIKE :analysis_prefix OR file_path LIKE :queue_upload_prefix)'
+            );
+            $sweepStmt->execute([
+                ':uid' => $ownerUid,
+                ':analysis_prefix' => 'users/' . $ownerUid . '/analysis/' . (int) $queueId . '/%',
+                ':queue_upload_prefix' => 'users/' . $ownerUid . '/uploads/queue/' . (int) $queueId . '/%',
+            ]);
+            foreach ($sweepStmt->fetchAll(\PDO::FETCH_COLUMN) as $extraFid) {
+                $files[] = (int) $extraFid;
+            }
+
+            $files = array_values(array_unique(array_filter($files)));
+            if (!empty($files)) {
+                $this->FileSystem->deleteFilesByIDs($files);
+            }
+        } finally {
+            if (file_exists($stopFlag)) {
+                @unlink($stopFlag);
+            }
         }
     }
 
@@ -2451,11 +2529,27 @@ class AdminService
         }
 
         if (!$force) {
-            $inList = implode(',', $cleanIds);
-            $activeRef = (int) $this->database->pdo->query("
-                SELECT COUNT(*) FROM dataset_queue
-                WHERE ufid IN ($inList) AND status IN (1, 3, 4, 8)
-            ")->fetchColumn();
+            $placeholders = implode(',', array_fill(0, count($cleanIds), '?'));
+            $activeStmt = $this->database->pdo->prepare("
+                SELECT COUNT(*)
+                FROM dataset_queue dq
+                WHERE dq.status IN (1, 3, 4, 8)
+                  AND (
+                      dq.ufid IN ($placeholders)
+                      OR EXISTS (
+                          SELECT 1
+                          FROM dataset_resamples dr
+                          WHERE dr.dqid = dq.id
+                            AND (
+                                dr.ufid IN ($placeholders)
+                                OR dr.ufid_train IN ($placeholders)
+                                OR dr.ufid_test IN ($placeholders)
+                            )
+                      )
+                  )
+            ");
+            $activeStmt->execute(array_merge($cleanIds, $cleanIds, $cleanIds, $cleanIds));
+            $activeRef = (int) $activeStmt->fetchColumn();
             if ($activeRef > 0) {
                 throw new \DomainException('One or more selected files are actively being processed by a running SIMON task. Pause or cancel the task first, or force-confirm deletion.');
             }
@@ -2870,7 +2964,9 @@ class AdminService
                 }
                 $dstDir = $localBase . DIRECTORY_SEPARATOR . 'datasets';
                 if (!is_dir($dstDir)) {
-                    @mkdir($dstDir, 02770, true);
+                    if (!is_dir($dstDir) && !@mkdir($dstDir, 02770, true) && !is_dir($dstDir)) {
+                        throw new \RuntimeException('Failed to create public datasets storage directory.');
+                    }
                     @chmod($dstDir, 02770);
                 }
                 $dstFull = $dstDir . DIRECTORY_SEPARATOR . $hash . '.csv.tar.gz';

@@ -563,7 +563,20 @@ class AuthSecurityService
         return 'id:' . strtolower(preg_replace('/\s+/', ' ', trim($folded)));
     }
 
-    public function checkState(string $action, string $ip, string $identifier = ''): array
+    /**
+     * Return configured hourly per-IP open registration cap (default 60, 0 = unlimited).
+     */
+    public static function getMaxRegistrationsPerIpHour(): int
+    {
+        $raw = Helpers::getSecurityConfig('max_registrations_per_ip_hour', 60);
+        if ($raw === null || $raw === '' || !is_numeric($raw)) {
+            return 60;
+        }
+        $val = (int) $raw;
+        return $val <= 0 ? 0 : max(1, min(100000, $val));
+    }
+
+    public function checkState(string $action, string $ip, string $identifier = '', bool $bypassRegistrationSuccessCap = false): array
     {
         $normIp = self::normalizeIp($ip) ?: '0.0.0.0';
         $normId = $this->canonicalizeIdentifier($identifier);
@@ -576,6 +589,9 @@ class AuthSecurityService
         $primaryLocks = [];
 
         foreach ($specs as $spec) {
+            if ($bypassRegistrationSuccessCap && $spec['type'] === 'register_success_ip') {
+                continue;
+            }
             $state = $this->fetchBucketState($spec['key'], $spec['window']);
             $hits = $state['hits'];
             $lockRemaining = $state['lock_remaining'];
@@ -664,16 +680,25 @@ class AuthSecurityService
 
     /**
      * Record a successful account registration against the hourly per-IP cap.
+     * Skipped when registration used a valid admin-issued invite code or when cap is 0 (unlimited).
      *
      * @param string $ip
+     * @param bool   $usedInviteCode
      * @return void
      */
-    public function recordRegistrationSuccess(string $ip): void
+    public function recordRegistrationSuccess(string $ip, bool $usedInviteCode = false): void
     {
+        if ($usedInviteCode) {
+            return;
+        }
+        $maxPerHour = self::getMaxRegistrationsPerIpHour();
+        if ($maxPerHour <= 0) {
+            return;
+        }
         $normIp = self::normalizeIp($ip) ?: '0.0.0.0';
         $key = hash('sha256', 'register_success_ip|' . $normIp);
         $row = $this->incrementBucket($key, 'register_success_ip', self::WINDOW_REGISTER_SUCCESS);
-        if ((int) $row['hits'] >= 5) {
+        if ((int) $row['hits'] >= $maxPerHour) {
             $stmt = $this->pdo->prepare(
                 'UPDATE auth_rate_limits SET locked_until = DATE_ADD(first_hit_at, INTERVAL ' . (int) self::WINDOW_REGISTER_SUCCESS . ' SECOND) WHERE bucket_key = :k'
             );
@@ -959,8 +984,8 @@ class AuthSecurityService
                     'type' => 'reset_ip',
                     'key' => hash('sha256', 'reset_ip|' . $normIp),
                     'window' => self::WINDOW_STANDARD,
-                    'captcha_at' => 10,
-                    'locks' => [20 => 900],
+                    'captcha_at' => 20,
+                    'locks' => [50 => 900],
                     'primary' => false,
                     'on_failure' => true,
                     'hard_cap' => 0,
@@ -982,18 +1007,21 @@ class AuthSecurityService
         }
 
         if ($action === 'register') {
-            return [
+            $regBuckets = [
                 [
                     'type' => 'register_ip',
                     'key' => hash('sha256', 'register_ip|' . $normIp),
                     'window' => self::WINDOW_STANDARD,
-                    'captcha_at' => 2,
-                    'locks' => [10 => 900],
+                    'captcha_at' => 10,
+                    'locks' => [40 => 900],
                     'primary' => true,
                     'on_failure' => true,
                     'hard_cap' => 0,
                 ],
-                [
+            ];
+            $maxRegPerHour = self::getMaxRegistrationsPerIpHour();
+            if ($maxRegPerHour > 0) {
+                $regBuckets[] = [
                     'type' => 'register_success_ip',
                     'key' => hash('sha256', 'register_success_ip|' . $normIp),
                     'window' => self::WINDOW_REGISTER_SUCCESS,
@@ -1001,9 +1029,10 @@ class AuthSecurityService
                     'locks' => [],
                     'primary' => false,
                     'on_failure' => false,
-                    'hard_cap' => 5,
-                ],
-            ];
+                    'hard_cap' => $maxRegPerHour,
+                ];
+            }
+            return $regBuckets;
         }
 
         $buckets = [
@@ -1021,8 +1050,8 @@ class AuthSecurityService
                 'type' => 'login_ip',
                 'key' => hash('sha256', 'login_ip|' . $normIp),
                 'window' => self::WINDOW_STANDARD,
-                'captcha_at' => 10,
-                'locks' => [25 => 900],
+                'captcha_at' => 25,
+                'locks' => [80 => 900],
                 'primary' => false,
                 'on_failure' => true,
                 'hard_cap' => 0,

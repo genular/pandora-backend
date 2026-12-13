@@ -155,9 +155,7 @@ pandora$handle$analysis$other$sam$renderPlot <- expression(
             sam_lock_key <- paste0("sam_resp_v1_u", uid_int, "_", cache_digest)
             sam_cache_path <- file.path(cache_dir, paste0(sam_lock_key, ".rds"))
 
-            if (isTRUE(force_refresh)) {
-                if (file.exists(sam_cache_path)) invisible(unlink(sam_cache_path))
-            } else if (file.exists(sam_cache_path)) {
+            if (!isTRUE(force_refresh) && file.exists(sam_cache_path)) {
                 cached_resp <- tryCatch(readRDS(sam_cache_path), error = function(e) NULL)
                 if (is.list(cached_resp) && identical(cached_resp$status, "success")) {
                     return(cached_resp)
@@ -166,10 +164,14 @@ pandora$handle$analysis$other$sam$renderPlot <- expression(
         }
 
         run_sam_cold <- function() {
-            if (isTRUE(can_cache) && !isTRUE(force_refresh) && !is.null(sam_cache_path) && file.exists(sam_cache_path)) {
-                cached_resp <- tryCatch(readRDS(sam_cache_path), error = function(e) NULL)
-                if (is.list(cached_resp) && identical(cached_resp$status, "success")) {
-                    return(cached_resp)
+            if (isTRUE(can_cache) && !is.null(sam_cache_path)) {
+                if (isTRUE(force_refresh)) {
+                    if (file.exists(sam_cache_path)) invisible(unlink(sam_cache_path))
+                } else if (file.exists(sam_cache_path)) {
+                    cached_resp <- tryCatch(readRDS(sam_cache_path), error = function(e) NULL)
+                    if (is.list(cached_resp) && identical(cached_resp$status, "success")) {
+                        return(cached_resp)
+                    }
                 }
             }
 
@@ -813,7 +815,7 @@ pandora$handle$analysis$other$sam$renderPlot <- expression(
         }
 
         if (isTRUE(can_cache) && !is.null(sam_lock_key) && exists("pandora_with_cache_lock", mode = "function")) {
-            return(pandora_with_cache_lock(lock_key = sam_lock_key, expr = run_sam_cold(), timeout_ms = 60000L))
+            return(pandora_with_cache_lock(lock_key = sam_lock_key, expr = run_sam_cold(), timeout_ms = 180000L))
         }
         return(run_sam_cold())
     }

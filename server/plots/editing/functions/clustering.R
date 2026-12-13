@@ -624,16 +624,45 @@ auto_simon_ml_shared <- function(dataset_ml, settings, manage_cluster = TRUE) {
     min_cls_tr <- min(cls_counts_tr[cls_counts_tr > 0])
     cv_folds <- max(2L, min(5L, as.integer(min_cls_tr)))
 
+    old_rng_threads <- options(ranger.num.threads = 1L)
+    on.exit(options(old_rng_threads), add = TRUE)
+
     if (isTRUE(manage_cluster)) {
         detected_cores <- parallel::detectCores(logical = TRUE)
         if (is.na(detected_cores) || detected_cores < 2L) detected_cores <- 2L
-        env_max_cores <- suppressWarnings(as.integer(Sys.getenv("PANDORA_MAX_CORES", unset = "")))
-        worker_cores <- max(1L, detected_cores - 1L)
-        if (!is.na(env_max_cores) && env_max_cores >= 1L) worker_cores <- min(worker_cores, env_max_cores)
+        max_allowed <- if (exists("pandora_max_psock_cores", mode = "function")) {
+            pandora_max_psock_cores()
+        } else {
+            env_mc <- suppressWarnings(as.integer(Sys.getenv("PANDORA_MAX_CORES", unset = ""))[1L])
+            if (!is.na(env_mc) && env_mc >= 1L) min(env_mc, 2L) else 2L
+        }
+        worker_cores <- min(max(1L, detected_cores - 1L), max_allowed)
         cl <- NULL
         if (worker_cores > 1L) {
             cl <- tryCatch(parallel::makePSOCKcluster(worker_cores), error = function(e) NULL)
-            if (!is.null(cl)) doParallel::registerDoParallel(cl)
+            if (!is.null(cl)) {
+                try(parallel::clusterEvalQ(cl, {
+                    Sys.setenv(
+                        OMP_NUM_THREADS = "1",
+                        OPENBLAS_NUM_THREADS = "1",
+                        MKL_NUM_THREADS = "1",
+                        R_DATATABLE_NUM_THREADS = "1"
+                    )
+                    if (requireNamespace("data.table", quietly = TRUE)) {
+                        try(data.table::setDTthreads(1L), silent = TRUE)
+                    }
+                    options(
+                        ranger.num.threads = 1L,
+                        device = function(...) {
+                            dots <- list(...)
+                            dots$file <- NULL
+                            do.call(grDevices::pdf, c(list(file = NULL), dots))
+                        }
+                    )
+                    NULL
+                }), silent = TRUE)
+                doParallel::registerDoParallel(cl)
+            }
         }
         on.exit({
             if (!is.null(cl)) try(parallel::stopCluster(cl), silent = TRUE)
@@ -659,12 +688,19 @@ auto_simon_ml_shared <- function(dataset_ml, settings, manage_cluster = TRUE) {
                     summaryFunction = if (is_binary_classification) caret::twoClassSummary else caret::multiClassSummary
                 )
 
+                extra_train_args <- list()
+                if (identical(model_name, "ranger")) {
+                    extra_train_args$num.threads <- 1L
+                } else if (grepl("^xgb", model_name)) {
+                    extra_train_args$nthread <- 1L
+                }
+
                 use_wrapped <- length(pp_split$assay_all) > 0L && exists("pandoraCaretWrap", mode = "function")
                 if (use_wrapped) {
                     orig_info <- tryCatch(caret::getModelInfo(model_name, regex = FALSE)[[1L]], error = function(e) NULL)
                     if (!is.null(orig_info)) {
                         wrapped_spec <- pandoraCaretWrap(orig_info, pp_split)
-                        trained_model <- caret::train(
+                        trained_model <- do.call(caret::train, c(list(
                             train_formula,
                             data = trainData,
                             method = wrapped_spec,
@@ -672,9 +708,9 @@ auto_simon_ml_shared <- function(dataset_ml, settings, manage_cluster = TRUE) {
                             metric = train_metric,
                             preProcess = NULL,
                             na.action = stats::na.pass
-                        )
+                        ), extra_train_args))
                     } else {
-                        trained_model <- caret::train(
+                        trained_model <- do.call(caret::train, c(list(
                             train_formula,
                             data = trainData,
                             method = model_name,
@@ -682,10 +718,10 @@ auto_simon_ml_shared <- function(dataset_ml, settings, manage_cluster = TRUE) {
                             metric = train_metric,
                             preProcess = pp_split$caret_all,
                             na.action = stats::na.pass
-                        )
+                        ), extra_train_args))
                     }
                 } else {
-                    trained_model <- caret::train(
+                    trained_model <- do.call(caret::train, c(list(
                         train_formula,
                         data = trainData,
                         method = model_name,
@@ -693,7 +729,7 @@ auto_simon_ml_shared <- function(dataset_ml, settings, manage_cluster = TRUE) {
                         metric = train_metric,
                         preProcess = pp_split$caret_all,
                         na.action = stats::na.pass
-                    )
+                    ), extra_train_args))
                 }
 
                 probabilities <- stats::predict(trained_model, newdata = testData, type = "prob", na.action = stats::na.pass)
@@ -927,13 +963,16 @@ plot_clustered_embedding <- function(info_df, cluster_data, dim1_col, dim2_col, 
             show.legend = FALSE
         )
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    p_svg <- pandora_alloc_atomic_svg(resolve_plots_cache_dir(), tmp_hash)
+    on.exit(unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE), add = TRUE)
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    svg_dev <- grDevices::dev.cur()
+    on.exit(if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE), add = TRUE)
     print(p)
-    grDevices::dev.off()
+    if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-    tmp_path
+    committed <- pandora_commit_atomic_svg(p_svg, convert_png = FALSE)
+    committed$final_svg
 }
 
 resolve_canonical_cols_from_header <- function(remapped_cols, fileHeader = NULL, orig_by_remapped = NULL, data_names = NULL, protected_cols = NULL) {
@@ -1040,12 +1079,15 @@ plot_cluster_features_means_shared <- function(data, settings, tmp_hash, fileHea
         )
     if (!hide_legend && n_feats > 10L) p <- p + guides(fill = guide_legend(ncol = 4, byrow = TRUE))
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    p_svg <- pandora_alloc_atomic_svg(resolve_plots_cache_dir(), tmp_hash)
+    on.exit(unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE), add = TRUE)
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    svg_dev <- grDevices::dev.cur()
+    on.exit(if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE), add = TRUE)
     suppressWarnings(print(p))
-    grDevices::dev.off()
-    tmp_path
+    if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
+    committed <- pandora_commit_atomic_svg(p_svg, convert_png = FALSE)
+    committed$final_svg
 }
 
 plot_cluster_features_means_separated_shared <- function(data, settings, tmp_hash, fileHeader = NULL, orig_by_remapped = NULL) {
@@ -1104,12 +1146,15 @@ plot_cluster_features_means_separated_shared <- function(data, settings, tmp_has
         )
     if (!hide_legend && n_feats > 10L) p <- p + guides(fill = guide_legend(ncol = 4, byrow = TRUE))
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    p_svg <- pandora_alloc_atomic_svg(resolve_plots_cache_dir(), tmp_hash)
+    on.exit(unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE), add = TRUE)
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    svg_dev <- grDevices::dev.cur()
+    on.exit(if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE), add = TRUE)
     suppressWarnings(print(p))
-    grDevices::dev.off()
-    tmp_path
+    if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
+    committed <- pandora_commit_atomic_svg(p_svg, convert_png = FALSE)
+    committed$final_svg
 }
 
 cluster_heatmap_shared <- function(cluster_data, settings, tmp_hash, fileHeader = NULL, orig_by_remapped = NULL) {
@@ -1199,13 +1244,16 @@ cluster_heatmap_shared <- function(cluster_data, settings, tmp_hash, fileHeader 
         return(FALSE)
     }
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    p_svg <- pandora_alloc_atomic_svg(resolve_plots_cache_dir(), tmp_hash)
+    on.exit(unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE), add = TRUE)
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    svg_dev <- grDevices::dev.cur()
+    on.exit(if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE), add = TRUE)
     grid::grid.newpage()
     grid::grid.draw(clustering_out$gtable)
-    grDevices::dev.off()
-    tmp_path
+    if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
+    committed <- pandora_commit_atomic_svg(p_svg, convert_png = FALSE)
+    committed$final_svg
 }
 
 compute_cluster_marker_differential <- function(feature_df, cluster_vec, feat_cols, max_json_rows = 500L) {
@@ -1512,11 +1560,14 @@ plot_cluster_marker_heatmap <- function(feature_df, cluster_vec, marker_table, f
     )
     if (is.null(hm_obj) || is.null(hm_obj$gtable)) return(FALSE)
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = (settings$plot_size %||% 12) * (settings$aspect_ratio %||% 1), height = settings$plot_size %||% 12, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = (settings$plot_size %||% 12) * (settings$aspect_ratio %||% 1), height = settings$plot_size %||% 12, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    p_svg <- pandora_alloc_atomic_svg(resolve_plots_cache_dir(), tmp_hash)
+    on.exit(unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE), add = TRUE)
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(p_svg$tmp_svg, width = (settings$plot_size %||% 12) * (settings$aspect_ratio %||% 1), height = settings$plot_size %||% 12, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(p_svg$tmp_svg, width = (settings$plot_size %||% 12) * (settings$aspect_ratio %||% 1), height = settings$plot_size %||% 12, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    svg_dev <- grDevices::dev.cur()
+    on.exit(if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE), add = TRUE)
     grid::grid.newpage()
     grid::grid.draw(hm_obj$gtable)
-    grDevices::dev.off()
-    tmp_path
+    if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
+    committed <- pandora_commit_atomic_svg(p_svg, convert_png = FALSE)
+    committed$final_svg
 }

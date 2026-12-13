@@ -60,15 +60,34 @@ pandora$handle$plots$summary$renderPlot <- expression(
         }
 
         resp_cache_path <- file.path(cache_dir, paste0("training_summary_resp_v4_", plotUniqueHash, ".rds"))
-        if (isTRUE(force_refresh)) {
-            if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
-        } else if (file.exists(resp_cache_path)) {
+        try_serve_cached_ts <- function() {
+            if (!file.exists(resp_cache_path)) {
+                return(NULL)
+            }
             resp_check <- tryCatch(readRDS(resp_cache_path), error = function(e) NULL)
             if (is.list(resp_check) && isTRUE(resp_check$success)) {
+                return(resp_check)
+            }
+            NULL
+        }
+        if (!isTRUE(force_refresh)) {
+            resp_check <- try_serve_cached_ts()
+            if (!is.null(resp_check)) {
                 print("==> Serving training summary v4 response from cache")
                 return(resp_check)
             }
         }
+
+        run_ts_cold <- function() {
+            if (isTRUE(force_refresh)) {
+                if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
+            } else {
+                resp_check <- try_serve_cached_ts()
+                if (!is.null(resp_check)) {
+                    print("==> Serving training summary v4 response from cache (post-lock)")
+                    return(resp_check)
+                }
+            }
 
         print(paste0("==> INFO: Training Summary v4 - modelIDs: ", paste(clean_model_ids, collapse = ", ")))
 
@@ -262,13 +281,13 @@ pandora$handle$plots$summary$renderPlot <- expression(
             if (nrow(long_df) > 0L) {
                 long_df$Model <- factor(long_df$Model, levels = rev(surv_rows$Model))
 
-                tmp_path <- tempfile(pattern = plotUniqueHash, tmpdir = cache_dir, fileext = ".svg")
+                p_svg <- pandora_alloc_atomic_svg(cache_dir, plotUniqueHash)
                 svg_h <- max(4.5, min(14, 0.58 * length(unique(long_df$Model)) + 2.5))
-                pandora_open_svg(tmp_path, width = 9.5, height = svg_h, pointsize = 12, family = "Arial", bg = "white")
-                dev_open <- TRUE
+                pandora_open_svg(p_svg$tmp_svg, width = 9.5, height = svg_h, pointsize = 12, family = "Arial", bg = "white")
+                svg_dev <- grDevices::dev.cur()
                 on.exit({
-                    if (dev_open && grDevices::dev.cur() > 1L) try(grDevices::dev.off(), silent = TRUE)
-                    if (file.exists(tmp_path)) unlink(tmp_path)
+                    if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE)
+                    unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE)
                 }, add = TRUE)
 
                 p_surv <- ggplot2::ggplot(long_df, ggplot2::aes(x = Model, y = Value, fill = Partition)) +
@@ -287,14 +306,11 @@ pandora$handle$plots$summary$renderPlot <- expression(
                     ggplot2::theme_minimal(base_size = 12) +
                     ggplot2::theme(legend.position = "bottom", legend.title = ggplot2::element_text(face = "bold"))
                 print(p_surv)
-                grDevices::dev.off()
-                dev_open <- FALSE
+                if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-                data$boxplot <- optimizeSVGFile(tmp_path)
-                data$boxplot_png <- convertSVGtoPNG(tmp_path)
-                tmp_png <- sub("\\.svg$", ".png", tmp_path, ignore.case = TRUE)
-                if (file.exists(tmp_path)) unlink(tmp_path)
-                if (!identical(tmp_png, tmp_path) && file.exists(tmp_png)) unlink(tmp_png)
+                data$boxplot <- optimizeSVGFile(p_svg$tmp_svg)
+                data$boxplot_png <- convertSVGtoPNG(p_svg$tmp_svg, out_path = p_svg$tmp_png)
+                unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE)
             }
 
             summary_lines <- c(
@@ -524,12 +540,12 @@ pandora$handle$plots$summary$renderPlot <- expression(
 
             fill_vals <- stats::setNames(rep_len(pandora_cols, length(ranked_models)), ranked_models)
 
-            tmp_path <- tempfile(pattern = plotUniqueHash, tmpdir = cache_dir, fileext = ".svg")
-            pandora_open_svg(tmp_path, width = svg_width, height = svg_height, pointsize = 12, family = "Arial", bg = "white")
-            dev_open <- TRUE
+            p_svg <- pandora_alloc_atomic_svg(cache_dir, plotUniqueHash)
+            pandora_open_svg(p_svg$tmp_svg, width = svg_width, height = svg_height, pointsize = 12, family = "Arial", bg = "white")
+            svg_dev <- grDevices::dev.cur()
             on.exit({
-                if (dev_open && grDevices::dev.cur() > 1L) try(grDevices::dev.off(), silent = TRUE)
-                if (file.exists(tmp_path)) unlink(tmp_path)
+                if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE)
+                unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE)
             }, add = TRUE)
 
             title_txt <- if (n_models == 1L) {
@@ -570,14 +586,11 @@ pandora$handle$plots$summary$renderPlot <- expression(
                 ) +
                 ggplot2::guides(fill = ggplot2::guide_legend(nrow = ceiling(n_models / 6), byrow = TRUE))
             print(p_box)
-            grDevices::dev.off()
-            dev_open <- FALSE
+            if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-            data$boxplot <- optimizeSVGFile(tmp_path)
-            data$boxplot_png <- convertSVGtoPNG(tmp_path)
-            tmp_png <- sub("\\.svg$", ".png", tmp_path, ignore.case = TRUE)
-            if (file.exists(tmp_path)) unlink(tmp_path)
-            if (!identical(tmp_png, tmp_path) && file.exists(tmp_png)) unlink(tmp_png)
+            data$boxplot <- optimizeSVGFile(p_svg$tmp_svg)
+            data$boxplot_png <- convertSVGtoPNG(p_svg$tmp_svg, out_path = p_svg$tmp_png)
+            unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE)
         }
 
         ## Raw R console summary & pairwise diff captureOutput (works for binary, multiclass, AND regression!)
@@ -885,5 +898,8 @@ pandora$handle$plots$summary$renderPlot <- expression(
             tryCatch(atomicSaveRDS(final_response, resp_cache_path), error = function(e) NULL)
         }
         return(final_response)
+        }
+
+        return(pandora_with_cache_lock(paste0("training_summary:", plotUniqueHash), run_ts_cold()))
     }
 )

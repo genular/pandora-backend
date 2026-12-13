@@ -708,14 +708,18 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
                         $file_id = $UsersFiles->insertFileToDatabase($user_id, $details, $remote_path);
 
                         // Delete and cleanup local files
-                        if (file_exists($uploaded_path)) {
+                        $resampleStageDir = is_string($uploaded_path) ? dirname($uploaded_path) : '';
+                        if (is_string($uploaded_path) && file_exists($uploaded_path)) {
                             @unlink($uploaded_path);
                         }
-                        if (file_exists($renamed_path)) {
+                        if (is_string($renamed_path) && file_exists($renamed_path)) {
                             @unlink($renamed_path);
                         }
-                        if (file_exists($gzipped_path)) {
+                        if (is_string($gzipped_path) && file_exists($gzipped_path)) {
                             @unlink($gzipped_path);
+                        }
+                        if ($resampleStageDir !== '' && strpos(basename($resampleStageDir), 'queue_stage_') === 0 && is_dir($resampleStageDir)) {
+                            @rmdir($resampleStageDir);
                         }
 
                         $resampleID = $DatasetResamples->createResample($queueID, $file_id, $resampleGroupDataValue, $resampleGroupValue["outcome"], $submitData);
@@ -731,8 +735,12 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
             } else {
                 array_push($queue_message, ["msg_info" => "no_resamples"]);
             }
-            if (file_exists($tempFilePath)) {
+            if (is_string($tempFilePath) && file_exists($tempFilePath)) {
+                $tempReqDir = dirname($tempFilePath);
                 @unlink($tempFilePath);
+                if (strpos(basename($tempReqDir), 'req_') === 0 && is_dir($tempReqDir)) {
+                    @rmdir($tempReqDir);
+                }
             }
         } else {
             $success = false;
@@ -926,8 +934,17 @@ $app->post('/backend/system/pandora/dataset-queue', function (Request $request, 
         }
         // 2. Change status in Dataset Queue
         if ($updateCount > 0) {
-            // Set Queue as active for cron to pick it up
-            $DatasetQueue->setProcessingStatus($queueID, 1);
+            $stopFlagPath = \PANDORA\Helpers\Helpers::resolveRuntimePath($this->get('Noodlehaus\Config'), 'locks') . '/stop_cron_analysis_' . (int) $queueID;
+            if (file_exists($stopFlagPath)) {
+                @unlink($stopFlagPath);
+            }
+            $pdo = $this->get('Medoo\Medoo')->pdo;
+            \PANDORA\System\StudyDesignSchemaService::ensureSchema($pdo);
+            // Set Queue as active for cron to pick it up with clean lease columns
+            $activateStmt = $pdo->prepare(
+                "UPDATE dataset_queue SET status = 1, claimed_by = NULL, lease_expires_at = NULL, updated = NOW() WHERE id = :id AND uid = :uid"
+            );
+            $activateStmt->execute([':id' => (int) $queueID, ':uid' => (int) $user_id]);
             $qName = isset($queueDetails['queueName']) ? (string) $queueDetails['queueName'] : ('Queue #' . $queueID);
             $this->get('PANDORA\System\UserActivityLogger')->log(
                 (int) $user_id,
@@ -969,7 +986,11 @@ $app->post('/backend/system/pandora/dataset-queue/cancel', function (Request $re
     $submitData = array();
 
     if (isset($post['submitData'])) {
-        $decoded = json_decode(base64_decode(urldecode($post['submitData'])), true);
+        $rawB64 = (string) base64_decode(urldecode((string) $post['submitData']));
+        $decoded = json_decode($rawB64, true);
+        if (!is_array($decoded)) {
+            $decoded = json_decode(urldecode($rawB64), true);
+        }
         if (is_array($decoded)) {
             $submitData = $decoded;
         }
@@ -985,7 +1006,35 @@ $app->post('/backend/system/pandora/dataset-queue/cancel', function (Request $re
         return $response->withJson(["success" => false, "message" => "Queue not found or access denied."], 403);
     }
 
-    $DatasetQueue->setProcessingStatus($queueID, 2);
+    $currentStatus = isset($queueDetails['status']) ? intval($queueDetails['status']) : -1;
+    if (in_array($currentStatus, [5, 6], true)) {
+        return $response->withJson(["success" => false, "message" => "Completed or failed tasks cannot be canceled."], 409);
+    }
+
+    $stopFlagPath = \PANDORA\Helpers\Helpers::resolveRuntimePath($this->get('Noodlehaus\Config'), 'locks') . '/stop_cron_analysis_' . (int) $queueID;
+    @touch($stopFlagPath);
+    @chmod($stopFlagPath, 0660);
+
+    $pdo = $this->get('Medoo\Medoo')->pdo;
+    \PANDORA\System\StudyDesignSchemaService::ensureSchema($pdo);
+    $cancelStmt = $pdo->prepare(
+        "UPDATE dataset_queue
+         SET status = 2, claimed_by = NULL, lease_expires_at = NULL, updated = NOW()
+         WHERE id = :id AND uid = :uid AND status NOT IN (5, 6)"
+    );
+    $cancelStmt->execute([':id' => (int) $queueID, ':uid' => (int) $user_id]);
+    if ($cancelStmt->rowCount() === 0) {
+        $chkStmt = $pdo->prepare("SELECT status FROM dataset_queue WHERE id = :id AND uid = :uid LIMIT 1");
+        $chkStmt->execute([':id' => (int) $queueID, ':uid' => (int) $user_id]);
+        $latestStatus = $chkStmt->fetchColumn();
+        if ($latestStatus === false || (int) $latestStatus !== 2) {
+            if ($latestStatus !== false && in_array((int) $latestStatus, [5, 6], true) && file_exists($stopFlagPath)) {
+                @unlink($stopFlagPath);
+            }
+            return $response->withJson(["success" => false, "message" => "Completed or failed tasks cannot be canceled."], 409);
+        }
+    }
+
     $qName = isset($queueDetails['queueName']) ? (string) $queueDetails['queueName'] : ('Queue #' . $queueID);
     $this->get('PANDORA\System\UserActivityLogger')->log(
         (int) $user_id,
@@ -1004,8 +1053,9 @@ $app->post('/backend/system/pandora/dataset-queue/cancel', function (Request $re
 /**
  * Cooperatively pauses a queued or running dataset queue task.
  *
- * Writes the stop flag file monitored by cron/main.R (/tmp/stop_cron_analysis_<id>)
- * and transitions active tasks (status 0, 1, 3, 4, 8) to status 7 (user paused).
+ * Writes the stop flag file monitored by cron/main.R (runtime/locks/stop_cron_analysis_<id>),
+ * revokes active worker lease ownership, and transitions active tasks (status 1, 3, 4, 8)
+ * atomically to status 7 (user paused).
  */
 $app->post('/backend/system/pandora/dataset-queue/pause', function (Request $request, Response $response, array $args) {
     $DatasetQueue = $this->get('PANDORA\Dataset\DatasetQueue');
@@ -1017,7 +1067,11 @@ $app->post('/backend/system/pandora/dataset-queue/pause', function (Request $req
     $submitData = array();
 
     if (isset($post['submitData'])) {
-        $decoded = json_decode(base64_decode(urldecode($post['submitData'])), true);
+        $rawB64 = (string) base64_decode(urldecode((string) $post['submitData']));
+        $decoded = json_decode($rawB64, true);
+        if (!is_array($decoded)) {
+            $decoded = json_decode(urldecode($rawB64), true);
+        }
         if (is_array($decoded)) {
             $submitData = $decoded;
         }
@@ -1033,20 +1087,41 @@ $app->post('/backend/system/pandora/dataset-queue/pause', function (Request $req
         return $response->withJson(["success" => false, "message" => "Queue not found or access denied."], 403);
     }
 
+    $stopFlagPath = \PANDORA\Helpers\Helpers::resolveRuntimePath($this->get('Noodlehaus\Config'), 'locks') . '/stop_cron_analysis_' . (int) $queueID;
     $currentStatus = isset($queueDetails['status']) ? intval($queueDetails['status']) : -1;
     if ($currentStatus === 7) {
+        @touch($stopFlagPath);
+        @chmod($stopFlagPath, 0660);
         return $response->withJson(["success" => true, "message" => "Task is already paused."]);
     }
 
-    if (!in_array($currentStatus, [0, 1, 3, 4, 8], true)) {
+    if (!in_array($currentStatus, [1, 3, 4, 8], true)) {
         return $response->withJson(["success" => false, "message" => "Task cannot be paused in its current state."], 409);
     }
 
-    $stopFlagPath = \PANDORA\Helpers\Helpers::resolveRuntimePath($this->get('Noodlehaus\Config'), 'locks') . '/stop_cron_analysis_' . (int) $queueID;
     @touch($stopFlagPath);
     @chmod($stopFlagPath, 0660);
 
-    $DatasetQueue->setProcessingStatus($queueID, 7);
+    $pdo = $this->get('Medoo\Medoo')->pdo;
+    \PANDORA\System\StudyDesignSchemaService::ensureSchema($pdo);
+    $pauseStmt = $pdo->prepare(
+        "UPDATE dataset_queue
+         SET status = 7, claimed_by = NULL, lease_expires_at = NULL, updated = NOW()
+         WHERE id = :id AND uid = :uid AND status IN (1, 3, 4, 8)"
+    );
+    $pauseStmt->execute([':id' => (int) $queueID, ':uid' => (int) $user_id]);
+    if ($pauseStmt->rowCount() === 0) {
+        $chkStmt = $pdo->prepare("SELECT status FROM dataset_queue WHERE id = :id AND uid = :uid LIMIT 1");
+        $chkStmt->execute([':id' => (int) $queueID, ':uid' => (int) $user_id]);
+        $latestStatus = $chkStmt->fetchColumn();
+        if ($latestStatus === false || (int) $latestStatus !== 7) {
+            if ($latestStatus !== false && in_array((int) $latestStatus, [5, 6], true) && file_exists($stopFlagPath)) {
+                @unlink($stopFlagPath);
+            }
+            return $response->withJson(["success" => false, "message" => "Task cannot be paused in its current state."], 409);
+        }
+    }
+
     $qName = isset($queueDetails['queueName']) ? (string) $queueDetails['queueName'] : ('Queue #' . $queueID);
     $this->get('PANDORA\System\UserActivityLogger')->log(
         (int) $user_id,
@@ -1065,9 +1140,8 @@ $app->post('/backend/system/pandora/dataset-queue/pause', function (Request $req
 /**
  * Resumes a previously paused dataset queue task.
  *
- * Removes any pending stop flag file (/tmp/stop_cron_analysis_<id>) and transitions
- * status from 7 (user paused) to 8 (user resumed), which cron/main.R picks up via
- * getProcessingEntries() (status IN (1, 3, 4, 8)).
+ * Removes any pending stop flag file (runtime/locks/stop_cron_analysis_<id>) and atomically
+ * transitions status from 7 (user paused) to 8 (user resumed) with cleared lease fields.
  */
 $app->post('/backend/system/pandora/dataset-queue/resume', function (Request $request, Response $response, array $args) {
     $DatasetQueue = $this->get('PANDORA\Dataset\DatasetQueue');
@@ -1079,7 +1153,11 @@ $app->post('/backend/system/pandora/dataset-queue/resume', function (Request $re
     $submitData = array();
 
     if (isset($post['submitData'])) {
-        $decoded = json_decode(base64_decode(urldecode($post['submitData'])), true);
+        $rawB64 = (string) base64_decode(urldecode((string) $post['submitData']));
+        $decoded = json_decode($rawB64, true);
+        if (!is_array($decoded)) {
+            $decoded = json_decode(urldecode($rawB64), true);
+        }
         if (is_array($decoded)) {
             $submitData = $decoded;
         }
@@ -1095,8 +1173,14 @@ $app->post('/backend/system/pandora/dataset-queue/resume', function (Request $re
         return $response->withJson(["success" => false, "message" => "Queue not found or access denied."], 403);
     }
 
+    $config = $this->get('Noodlehaus\Config');
+    $stopFlagPath = \PANDORA\Helpers\Helpers::resolveRuntimePath($config, 'locks') . '/stop_cron_analysis_' . (int) $queueID;
+
     $currentStatus = isset($queueDetails['status']) ? intval($queueDetails['status']) : -1;
     if ($currentStatus === 8) {
+        if (file_exists($stopFlagPath)) {
+            @unlink($stopFlagPath);
+        }
         return $response->withJson(["success" => true, "message" => "Task resumed."]);
     }
 
@@ -1104,13 +1188,27 @@ $app->post('/backend/system/pandora/dataset-queue/resume', function (Request $re
         return $response->withJson(["success" => false, "message" => "Only paused tasks can be resumed."], 409);
     }
 
-    $config = $this->get('Noodlehaus\Config');
-    $stopFlagPath = \PANDORA\Helpers\Helpers::resolveRuntimePath($config, 'locks') . '/stop_cron_analysis_' . (int) $queueID;
     if (file_exists($stopFlagPath)) {
         @unlink($stopFlagPath);
     }
 
-    $DatasetQueue->setProcessingStatus($queueID, 8);
+    $pdo = $this->get('Medoo\Medoo')->pdo;
+    \PANDORA\System\StudyDesignSchemaService::ensureSchema($pdo);
+    $resumeStmt = $pdo->prepare(
+        "UPDATE dataset_queue
+         SET status = 8, claimed_by = NULL, lease_expires_at = NULL, updated = NOW()
+         WHERE id = :id AND uid = :uid AND status = 7"
+    );
+    $resumeStmt->execute([':id' => (int) $queueID, ':uid' => (int) $user_id]);
+    if ($resumeStmt->rowCount() === 0) {
+        $chkStmt = $pdo->prepare("SELECT status FROM dataset_queue WHERE id = :id AND uid = :uid LIMIT 1");
+        $chkStmt->execute([':id' => (int) $queueID, ':uid' => (int) $user_id]);
+        $latestStatus = $chkStmt->fetchColumn();
+        if ($latestStatus === false || (int) $latestStatus !== 8) {
+            return $response->withJson(["success" => false, "message" => "Only paused tasks can be resumed."], 409);
+        }
+    }
+
     $qName = isset($queueDetails['queueName']) ? (string) $queueDetails['queueName'] : ('Queue #' . $queueID);
     $this->get('PANDORA\System\UserActivityLogger')->log(
         (int) $user_id,
@@ -1154,7 +1252,11 @@ $app->post('/backend/system/pandora/dataset-queue/delete', function (Request $re
 
     $queueIDs = false;
     if (isset($post['submitData'])) {
-        $decoded = json_decode(base64_decode(urldecode($post['submitData'])), true);
+        $rawB64 = (string) base64_decode(urldecode((string) $post['submitData']));
+        $decoded = json_decode($rawB64, true);
+        if (!is_array($decoded)) {
+            $decoded = json_decode(urldecode($rawB64), true);
+        }
         if (is_array($decoded) && isset($decoded['queueID'])) {
             $queueIDs = $decoded['queueID'];
         }
@@ -1179,73 +1281,108 @@ $app->post('/backend/system/pandora/dataset-queue/delete', function (Request $re
 
         $this->get('Monolog\Logger')->info("PANDORA '/backend/system/pandora/dataset-queue/delete' processing queueIDs:" . count($validatedQueueIDs));
 
+        $pdo = $this->get('Medoo\Medoo')->pdo;
+        \PANDORA\System\StudyDesignSchemaService::ensureSchema($pdo);
+        $locksDir = \PANDORA\Helpers\Helpers::resolveRuntimePath($this->get('Noodlehaus\Config'), 'locks');
+        $fenceDeleteStmt = $pdo->prepare(
+            "UPDATE dataset_queue
+             SET status = 2, claimed_by = NULL, lease_expires_at = NULL, updated = NOW()
+             WHERE id = :id AND uid = :uid"
+        );
+
         foreach ($validatedQueueIDs as $queueID) {
             $this->get('Monolog\Logger')->info("PANDORA '/backend/system/pandora/dataset-queue/delete' processing queueID:" . $queueID);
 
-            $files = [];
+            $stopFlagPath = $locksDir . '/stop_cron_analysis_' . (int) $queueID;
+            @touch($stopFlagPath);
+            @chmod($stopFlagPath, 0660);
 
-            $DatasetResamples = $this->get('PANDORA\Dataset\DatasetResamples');
-            $resamplesList = $DatasetResamples->getDatasetResamples($queueID, $user_id);
-            $resamplesListIDs = array_column($resamplesList, 'resampleID');
+            try {
+                // Immediately revoke active worker lease before reading/deleting child artifacts
+                $fenceDeleteStmt->execute([':id' => (int) $queueID, ':uid' => (int) $user_id]);
 
-            foreach ($resamplesList as $resample) {
-                $files[] = $resample['ufid'];
-                $files[] = $resample['ufid_train'];
-                $files[] = $resample['ufid_test'];
-            }
+                $files = [];
 
-            $Models = $this->get('PANDORA\Models\Models');
+                $DatasetResamples = $this->get('PANDORA\Dataset\DatasetResamples');
+                $resamplesList = $DatasetResamples->getDatasetResamples($queueID, $user_id);
+                $resamplesListIDs = is_array($resamplesList) ? array_column($resamplesList, 'resampleID') : [];
 
-            if(count($resamplesListIDs) > 0){
-                $modelsList = $Models->getDatasetResamplesModels($resamplesListIDs, $user_id);
-                $modelsListIDs = array_column($modelsList, 'modelID');
-            }else{
-                $modelsList = [];
-                $modelsListIDs = [];
-            }
+                if (is_array($resamplesList)) {
+                    foreach ($resamplesList as $resample) {
+                        if (!empty($resample['ufid'])) {
+                            $files[] = (int) $resample['ufid'];
+                        }
+                        if (!empty($resample['ufid_train'])) {
+                            $files[] = (int) $resample['ufid_train'];
+                        }
+                        if (!empty($resample['ufid_test'])) {
+                            $files[] = (int) $resample['ufid_test'];
+                        }
+                    }
+                }
 
-            foreach ($modelsList as $model) {
-                $files[] = $model['ufid'];
-            }
+                $Models = $this->get('PANDORA\Models\Models');
 
-            if(count($modelsListIDs) > 0){
-                // 2. models_performance
-                $ModelsPerformance = $this->get('PANDORA\Models\ModelsPerformance');
-                $ModelsPerformance->deleteByModelIDs($modelsListIDs);
-            }
+                if (count($resamplesListIDs) > 0) {
+                    $modelsList = $Models->getDatasetResamplesModels($resamplesListIDs, $user_id);
+                    $modelsListIDs = is_array($modelsList) ? array_column($modelsList, 'modelID') : [];
+                } else {
+                    $modelsList = [];
+                    $modelsListIDs = [];
+                }
 
-            if(count($resamplesListIDs) > 0){
-                // 3. models
-                $Models->deleteByResampleIDs($resamplesListIDs);
-            }
+                if (is_array($modelsList)) {
+                    foreach ($modelsList as $model) {
+                        if (!empty($model['ufid'])) {
+                            $files[] = (int) $model['ufid'];
+                        }
+                    }
+                }
 
-            if(count($modelsListIDs) > 0){
-                $ModelsVariables = $this->get('PANDORA\Models\ModelsVariables');
-                $ModelsVariables->deleteByModelIDs($modelsListIDs);
-            }
+                if (count($modelsListIDs) > 0) {
+                    $ModelsPerformance = $this->get('PANDORA\Models\ModelsPerformance');
+                    $ModelsPerformance->deleteByModelIDs($modelsListIDs);
+                    $ModelsVariables = $this->get('PANDORA\Models\ModelsVariables');
+                    $ModelsVariables->deleteByModelIDs($modelsListIDs);
+                }
 
-            // 3. dataset_resamples_mappings
-            $DatasetResamplesMappings = $this->get('PANDORA\Dataset\DatasetResamplesMappings');
-            $DatasetResamplesMappings->deleteByQueueIDs($queueID);
+                if (count($resamplesListIDs) > 0) {
+                    $Models->deleteByResampleIDs($resamplesListIDs);
+                    $DatasetProportions = $this->get('PANDORA\Dataset\DatasetProportions');
+                    $DatasetProportions->deleteByResampleIDs($resamplesListIDs);
+                }
 
-            // 3. dataset_resamples
-            $DatasetResamples->deleteByQueueIDs($queueID);
+                $DatasetResamplesMappings = $this->get('PANDORA\Dataset\DatasetResamplesMappings');
+                $DatasetResamplesMappings->deleteByQueueIDs($queueID);
 
-            // 3. dataset_proportions
+                $DatasetResamples->deleteByQueueIDs($queueID);
 
-            if(count($resamplesListIDs) > 0){
-                $DatasetProportions = $this->get('PANDORA\Dataset\DatasetProportions');
-                $DatasetProportions->deleteByResampleIDs($resamplesListIDs);
-            }
+                $DatasetQueue = $this->get('PANDORA\Dataset\DatasetQueue');
+                $DatasetQueue->deleteByQueueIDs($queueID);
 
-            // 3. dataset_queue
-            $DatasetQueue = $this->get('PANDORA\Dataset\DatasetQueue');
-            $DatasetQueue->deleteByQueueIDs($queueID);
+                $sweepStmt = $pdo->prepare(
+                    "SELECT id FROM users_files
+                     WHERE uid = :uid
+                       AND (file_path LIKE :analysis_prefix OR file_path LIKE :queue_upload_prefix)"
+                );
+                $sweepStmt->execute([
+                    ':uid' => (int) $user_id,
+                    ':analysis_prefix' => 'users/' . (int) $user_id . '/analysis/' . (int) $queueID . '/%',
+                    ':queue_upload_prefix' => 'users/' . (int) $user_id . '/uploads/queue/' . (int) $queueID . '/%',
+                ]);
+                foreach ($sweepStmt->fetchAll(\PDO::FETCH_COLUMN) as $extraFid) {
+                    $files[] = (int) $extraFid;
+                }
 
-
-            if(count($resamplesListIDs) > 0){
-                $FileSystem = $this->get('PANDORA\System\FileSystem');
-                $FileSystem->deleteFilesByIDs(array_unique($files));
+                $cleanFiles = array_values(array_unique(array_filter($files)));
+                if (count($cleanFiles) > 0) {
+                    $FileSystem = $this->get('PANDORA\System\FileSystem');
+                    $FileSystem->deleteFilesByIDs($cleanFiles);
+                }
+            } finally {
+                if (file_exists($stopFlagPath)) {
+                    @unlink($stopFlagPath);
+                }
             }
         }
 

@@ -609,18 +609,20 @@ class Helpers {
 	    if (file_exists($filePath) && $data['item_type'] === 1 && $data['extension'] === '.csv') {
 	        $this->logger->addDebug("==> Valid CSV file confirmed for header check.");
 
-	        // Open the original file for reading and a temporary file for writing
+	        // Open the original file for reading and a per-request temporary file for writing
 	        $fileHandle = fopen($filePath, 'r');
-	        $tempFilePath = $filePath . '.tmp';
+	        $tempFilePath = $filePath . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
 	        $tempFileHandle = fopen($tempFilePath, 'w');
 
 	        if ($fileHandle === false || $tempFileHandle === false) {
 	            $this->logger->addError("==> Unable to open files for processing.");
-	            if ($fileHandle) fclose($fileHandle);
+	            if ($fileHandle) {
+	                fclose($fileHandle);
+	            }
 	            if ($tempFileHandle) {
 	                fclose($tempFileHandle);
-	                @unlink($tempFilePath);
 	            }
+	            @unlink($tempFilePath);
 	            return false;
 	        }
 
@@ -1016,6 +1018,8 @@ class Helpers {
 			'trusted_proxies' => 'PANDORA_TRUSTED_PROXIES',
 			'trust_cloudflare_headers' => 'PANDORA_TRUST_CLOUDFLARE_HEADERS',
 			'allow_http_system_reset' => 'PANDORA_ALLOW_HTTP_SYSTEM_RESET',
+			'max_sessions_per_user' => 'PANDORA_MAX_SESSIONS_PER_USER',
+			'max_registrations_per_ip_hour' => 'PANDORA_MAX_REGISTRATIONS_PER_IP_HOUR',
 			'agy_api_bin' => ['PANDORA_AGY_API_BIN', 'AGY_API_BIN'],
 			'agy_api_url' => ['PANDORA_AGY_API_URL', 'AGY_API_URL'],
 			'agy_api_socket' => ['PANDORA_AGY_API_SOCKET', 'AGY_API_SOCKET'],
@@ -1061,7 +1065,7 @@ class Helpers {
 
 		if (array_key_exists($key, self::$securityConfigCache)) {
 			$val = self::$securityConfigCache[$key];
-			if (is_bool($val)) {
+			if (is_bool($val) || is_int($val) || is_float($val)) {
 				return $val;
 			}
 			if (is_array($val) && count($val) > 0) {
@@ -1151,7 +1155,9 @@ class Helpers {
 		}
 
 		if (!is_dir($base)) {
-			@mkdir($base, 02770, true);
+			if (!is_dir($base) && !@mkdir($base, 02770, true) && !is_dir($base)) {
+				throw new \RuntimeException('Failed to create runtime directory.');
+			}
 			@chmod($base, 02770);
 		}
 
@@ -1164,7 +1170,9 @@ class Helpers {
 		}
 		$full = $base . '/' . $cleanSub;
 		if (!is_dir($full)) {
-			@mkdir($full, 02770, true);
+			if (!is_dir($full) && !@mkdir($full, 02770, true) && !is_dir($full)) {
+				throw new \RuntimeException('Failed to create runtime subdirectory.');
+			}
 			@chmod($full, 02770);
 		}
 		return $full;
@@ -1603,7 +1611,7 @@ class Helpers {
 			}
 		}
 
-		if (!is_dir($destDir) && !@mkdir($destDir, 0700, true)) {
+		if (!is_dir($destDir) && !@mkdir($destDir, 0700, true) && !is_dir($destDir)) {
 			return ['ok' => false, 'files' => [], 'error' => 'Failed to create extraction directory'];
 		}
 		@chmod($destDir, 0700);

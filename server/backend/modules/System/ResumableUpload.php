@@ -178,8 +178,20 @@ class ResumableUpload {
 		return true;
 	}
 
+	private function createIsolatedStageDir(string $userDir): ?string {
+		$stageDir = $userDir . DIRECTORY_SEPARATOR . 'stage_' . bin2hex(random_bytes(8));
+		if (!is_dir($stageDir) && !$this->Helpers->createDirectory($stageDir)) {
+			return null;
+		}
+		$realStage = realpath($stageDir);
+		if ($realStage === false || is_link($stageDir) || strpos($realStage, $userDir . DIRECTORY_SEPARATOR) !== 0) {
+			return null;
+		}
+		return $realStage;
+	}
+
 	/**
-	 * Moves a single uploaded file into the caller's isolated upload directory.
+	 * Moves a single uploaded file into an isolated per-request staging directory under the caller's upload directory.
 	 */
 	public function moveUploadedFile($tmp_file_path, $filename, int $uid = 0) {
 		$parsed = $this->parseAllowedFilename((string) $filename);
@@ -198,13 +210,15 @@ class ResumableUpload {
 			return false;
 		}
 
-		$base = $parsed['base'];
-		$extension = $parsed['ext'];
-		$saveName = $this->getNextAvailableFilename($userDir, $base, $extension);
-		if (!$saveName) {
+		$stageDir = $this->createIsolatedStageDir($userDir);
+		if ($stageDir === null) {
+			$this->errors[] = 'Upload staging directory unavailable.';
 			return false;
 		}
-		$savePath = $userDir . '/' . $saveName . $extension;
+
+		$base = $parsed['base'];
+		$extension = $parsed['ext'];
+		$savePath = $stageDir . DIRECTORY_SEPARATOR . $base . $extension;
 
 		if (is_uploaded_file($tmp_file_path)) {
 			$resp = move_uploaded_file($tmp_file_path, $savePath);
@@ -212,19 +226,16 @@ class ResumableUpload {
 			$resp = !is_link($tmp_file_path) && rename($tmp_file_path, $savePath);
 		}
 		if (!$resp) {
+			$this->Helpers->rrmdir($stageDir);
 			return false;
 		}
 		@chmod($savePath, 0660);
 
 		if ($extension === '.csv.gz' || $extension === '.tsv.gz') {
 			$plainExt = substr($extension, 0, -3);
-			$plainName = $this->getNextAvailableFilename($userDir, $base, $plainExt);
-			if (!$plainName) {
-				@unlink($savePath);
-				return false;
-			}
-			$plainPath = $userDir . '/' . $plainName . $plainExt;
+			$plainPath = $stageDir . DIRECTORY_SEPARATOR . $base . $plainExt;
 			if (!$this->gunzipSingleMember($savePath, $plainPath)) {
+				$this->Helpers->rrmdir($stageDir);
 				$this->errors[] = 'Invalid or oversized gzip file.';
 				return false;
 			}
@@ -365,13 +376,15 @@ class ResumableUpload {
 	}
 
 	private function createFileFromChunks(string $realFolder, string $userDir, string $partPrefix, string $base, string $extension, int $totalChunks) {
-		$saveName = $this->getNextAvailableFilename($userDir, $base, $extension);
-		if (!$saveName) {
+		$stageDir = $this->createIsolatedStageDir($userDir);
+		if ($stageDir === null) {
+			$this->errors[] = 'Cannot create upload staging directory';
 			return false;
 		}
-		$destPath = $userDir . DIRECTORY_SEPARATOR . $saveName . $extension;
+		$destPath = $stageDir . DIRECTORY_SEPARATOR . $base . $extension;
 		$fp = @fopen($destPath, 'wb');
 		if ($fp === false) {
+			$this->Helpers->rrmdir($stageDir);
 			$this->errors[] = 'Cannot create the destination file';
 			return false;
 		}
@@ -380,14 +393,14 @@ class ResumableUpload {
 			$partPath = $realFolder . DIRECTORY_SEPARATOR . $partPrefix . '.part' . $i;
 			if (is_link($partPath) || !is_file($partPath)) {
 				fclose($fp);
-				@unlink($destPath);
+				$this->Helpers->rrmdir($stageDir);
 				$this->errors[] = 'Missing chunk during reassembly';
 				return false;
 			}
 			$in = @fopen($partPath, 'rb');
 			if ($in === false) {
 				fclose($fp);
-				@unlink($destPath);
+				$this->Helpers->rrmdir($stageDir);
 				$this->errors[] = 'Failed to read chunk';
 				return false;
 			}
@@ -395,7 +408,7 @@ class ResumableUpload {
 			fclose($in);
 			if ($copied === false || ($written + $copied) > self::MAX_TOTAL_BYTES) {
 				fclose($fp);
-				@unlink($destPath);
+				$this->Helpers->rrmdir($stageDir);
 				$this->errors[] = 'Uploaded file exceeds maximum allowed size';
 				return false;
 			}
@@ -406,13 +419,9 @@ class ResumableUpload {
 
 		if ($extension === '.csv.gz' || $extension === '.tsv.gz') {
 			$plainExt = substr($extension, 0, -3);
-			$plainName = $this->getNextAvailableFilename($userDir, $base, $plainExt);
-			if (!$plainName) {
-				@unlink($destPath);
-				return false;
-			}
-			$plainPath = $userDir . DIRECTORY_SEPARATOR . $plainName . $plainExt;
+			$plainPath = $stageDir . DIRECTORY_SEPARATOR . $base . $plainExt;
 			if (!$this->gunzipSingleMember($destPath, $plainPath)) {
+				$this->Helpers->rrmdir($stageDir);
 				$this->errors[] = 'Invalid or oversized gzip file';
 				return false;
 			}

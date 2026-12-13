@@ -20,6 +20,10 @@ default:
         trust_cloudflare_headers: false
         # Keeps /init and /reset disabled over HTTP by default
         allow_http_system_reset: false
+        # Maximum concurrent interactive browser sessions retained per user account (clamped 5..500; env PANDORA_MAX_SESSIONS_PER_USER)
+        max_sessions_per_user: 50
+        # Maximum open self-registrations per IP per hour (0 = unlimited; valid admin invite codes bypass this cap; env PANDORA_MAX_REGISTRATIONS_PER_IP_HOUR)
+        max_registrations_per_ip_hour: 60
         # Optional server-only host `agy-api` AI assistant daemon integration (hidden in UI when absent/unconfigured).
         # Env overrides (checked in order): PANDORA_AGY_API_* then AGY_API_*.
         agy_api_bin: ""          # Optional explicit binary path; when empty, searches standard paths and PATH

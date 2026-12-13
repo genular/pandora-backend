@@ -14,6 +14,7 @@ else
     RUNTIME_DIR="${ENV_RUNTIME_OVERRIDE:-/mnt/runtime}"
 fi
 export PANDORA_RUNTIME_PATH="$RUNTIME_DIR"
+export TMPDIR="${RUNTIME_DIR}/tmp"
 
 ensure_runtime_tree() {
     local base_dir="$1"
@@ -25,7 +26,8 @@ ensure_runtime_tree() {
         "${base_dir}/php_sessions" \
         "${base_dir}/uploads" \
         "${base_dir}/locks" \
-        "${base_dir}/extract"
+        "${base_dir}/extract" \
+        "${base_dir}/tmp"
     chown -R genular:www-data "${base_dir}"
     chmod 2770 \
         "${base_dir}" \
@@ -35,7 +37,8 @@ ensure_runtime_tree() {
         "${base_dir}/php_sessions" \
         "${base_dir}/uploads" \
         "${base_dir}/locks" \
-        "${base_dir}/extract"
+        "${base_dir}/extract" \
+        "${base_dir}/tmp"
 }
 
 ensure_runtime_tree "$RUNTIME_DIR"
@@ -310,15 +313,15 @@ fi
 if [ -f "$POOL_SCRIPT" ]; then
     PANDORA_RUNTIME_PATH="$RUNTIME_DIR" /bin/bash "$POOL_SCRIPT"
     if [ -r /etc/pandora-pool.env ]; then
-        RESOLVED_POOL_TZ="$(/bin/bash -c '. /etc/pandora-pool.env && printf "%s" "${TZ:-}"' 2>/dev/null || true)"
-        if [ -n "$RESOLVED_POOL_TZ" ]; then
-            export TZ="$RESOLVED_POOL_TZ"
-        fi
+        set -a
+        # shellcheck disable=SC1091
+        . /etc/pandora-pool.env
+        set +a
     fi
 fi
 
-# Remove any legacy phpinfo probe or stray public download archives on startup
-rm -f /var/www/html/genular-info.php
+# Remove any legacy phpinfo probe, stray Rplots.pdf, or stray public download archives on startup
+rm -f /var/www/html/genular-info.php "${BACKEND_DIR}/Rplots.pdf"
 rm -f "${BACKEND_DIR}/server/backend/public/downloads/"*.tar.gz
 
 # Atomically write compiled/web/runtime-config.js so custom SERVER_*_URL overrides apply immediately without rebuilding Webpack

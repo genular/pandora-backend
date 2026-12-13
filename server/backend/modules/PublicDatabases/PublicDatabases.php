@@ -156,7 +156,7 @@ class PublicDatabases {
 		if ($bundledArchive === null) {
 			return false;
 		}
-		$extractDir = \PANDORA\Helpers\Helpers::resolveRuntimePath($this->Config, 'extract') . '/pandora_pub_' . bin2hex(random_bytes(8));
+		$extractDir = \PANDORA\Helpers\Helpers::resolveRuntimePath($this->Config, 'extract/req_' . getmypid() . '_' . bin2hex(random_bytes(8)));
 		$tarBin = $this->FileSystem->getTarBinary() ?: '/usr/bin/tar';
 		$ext = \PANDORA\Helpers\Helpers::safeExtractTar($tarBin, $bundledArchive, $extractDir);
 		if (!$ext['ok'] || count($ext['files']) === 0) {

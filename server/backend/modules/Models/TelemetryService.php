@@ -228,6 +228,285 @@ class TelemetryService {
 	}
 
 	/**
+	 * Resolve configured cron worker slot capacity in priority order:
+	 * 1. PANDORA_CRON_SLOTS env
+	 * 2. <runtime>/worker_pool.json (cron_slots)
+	 * 3. Count of /etc/cron.d/pandora* (or /etc/cron.d/genular) run_slot.sh entries
+	 * 4. Fallback max(1, $activeLeases)
+	 */
+	public static function resolveConfiguredCronSlots(int $activeLeases = 0): int {
+		$rawEnv = getenv('PANDORA_CRON_SLOTS');
+		if (!is_string($rawEnv) || trim($rawEnv) === '') {
+			$rawEnv = (isset($_SERVER['PANDORA_CRON_SLOTS']) && is_string($_SERVER['PANDORA_CRON_SLOTS']))
+				? $_SERVER['PANDORA_CRON_SLOTS']
+				: '';
+		}
+		$trimmedEnv = trim($rawEnv);
+		if ($trimmedEnv !== '' && ctype_digit($trimmedEnv) && (int) $trimmedEnv >= 1) {
+			return min(64, (int) $trimmedEnv);
+		}
+
+		try {
+			$manifestPath = \PANDORA\Helpers\Helpers::resolveRuntimePath(null) . '/worker_pool.json';
+			if (!is_link($manifestPath) && is_file($manifestPath) && is_readable($manifestPath)) {
+				$rawJson = @file_get_contents($manifestPath);
+				if (is_string($rawJson) && trim($rawJson) !== '') {
+					$decoded = json_decode($rawJson, true);
+					if (is_array($decoded) && isset($decoded['cron_slots']) && is_numeric($decoded['cron_slots']) && (int) $decoded['cron_slots'] >= 1) {
+						return min(64, (int) $decoded['cron_slots']);
+					}
+				}
+			}
+		} catch (\Throwable $ignored) {
+		}
+
+		$countRunSlotEntries = static function (array $cronFiles): int {
+			$count = 0;
+			foreach ($cronFiles as $cf) {
+				if (!is_string($cf) || $cf === '' || is_link($cf) || !is_file($cf) || !is_readable($cf)) {
+					continue;
+				}
+				$bn = basename($cf);
+				if (strpos($bn, '.dpkg-') !== false || substr($bn, -4) === '.bak' || substr($bn, -1) === '~') {
+					continue;
+				}
+				$lines = @file($cf, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+				if (!is_array($lines)) {
+					continue;
+				}
+				foreach ($lines as $line) {
+					$t = ltrim((string) $line);
+					if ($t === '' || $t[0] === '#') {
+						continue;
+					}
+					if (preg_match('/\brun_slot\.sh\b/', $t) === 1) {
+						$count++;
+					}
+				}
+			}
+			return $count;
+		};
+
+		$pandoraCronFiles = glob('/etc/cron.d/pandora*') ?: [];
+		$slotEntries = $countRunSlotEntries($pandoraCronFiles);
+		if ($slotEntries === 0 && is_file('/etc/cron.d/genular')) {
+			$slotEntries = $countRunSlotEntries(['/etc/cron.d/genular']);
+		}
+		if ($slotEntries >= 1) {
+			return min(64, $slotEntries);
+		}
+
+		return max(1, $activeLeases);
+	}
+
+	/**
+	 * Build a privacy-safe server queue position map indexed by queue ID for all active queues (status IN 1, 3, 4, 8).
+	 * Zero cross-user usernames, dataset names, or UIDs are exposed in the returned entries.
+	 *
+	 * @return array<int, array{
+	 *   isClaimed: bool,
+	 *   queuePosition: ?int,
+	 *   aheadCount: int,
+	 *   activeLeases: int,
+	 *   configuredSlots: int,
+	 *   waitingQueuesTotal: int
+	 * }>
+	 */
+	public static function buildServerQueueMap(\PDO $pdo): array {
+		$snapshot = self::buildServerQueueSnapshot($pdo);
+		return $snapshot['queues'];
+	}
+
+	/**
+	 * Internal server queue snapshot including server-wide staleness signals.
+	 *
+	 * @return array{
+	 *   queues: array<int, array{isClaimed: bool, queuePosition: ?int, aheadCount: int, activeLeases: int, configuredSlots: int, waitingQueuesTotal: int}>,
+	 *   activeLeases: int,
+	 *   configuredSlots: int,
+	 *   waitingQueuesTotal: int,
+	 *   oldestWaitingAgeSec: int,
+	 *   hasRecentServerHeartbeat: bool
+	 * }
+	 */
+	private static function buildServerQueueSnapshot(\PDO $pdo): array {
+		StudyDesignSchemaService::ensureSchema($pdo);
+
+		$activeRows = [];
+		try {
+			$stmt = $pdo->query(
+				"SELECT id, uid, status, claimed_by, claimed_at, heartbeat_at, lease_expires_at,
+				        (claimed_by IS NOT NULL AND TRIM(claimed_by) <> '' AND (lease_expires_at IS NULL OR lease_expires_at >= NOW())) AS is_claimed,
+				        GREATEST(0, TIMESTAMPDIFF(SECOND, COALESCE(updated, created), NOW())) AS wait_age_sec
+				 FROM dataset_queue
+				 WHERE status IN (1, 3, 4, 8)
+				 ORDER BY id ASC"
+			);
+			if ($stmt !== false) {
+				$activeRows = $stmt->fetchAll(\PDO::FETCH_ASSOC) ?: [];
+			}
+		} catch (\Throwable $e) {
+			try {
+				$fallbackStmt = $pdo->query(
+					"SELECT id, uid, status,
+					        0 AS is_claimed,
+					        GREATEST(0, TIMESTAMPDIFF(SECOND, COALESCE(updated, created), NOW())) AS wait_age_sec
+					 FROM dataset_queue
+					 WHERE status IN (1, 3, 4, 8)
+					 ORDER BY id ASC"
+				);
+				if ($fallbackStmt !== false) {
+					$activeRows = $fallbackStmt->fetchAll(\PDO::FETCH_ASSOC) ?: [];
+				}
+			} catch (\Throwable $ignored) {
+				$activeRows = [];
+			}
+		}
+
+		if (count($activeRows) === 0) {
+			return [
+				'queues' => [],
+				'activeLeases' => 0,
+				'configuredSlots' => self::resolveConfiguredCronSlots(0),
+				'waitingQueuesTotal' => 0,
+				'oldestWaitingAgeSec' => 0,
+				'hasRecentServerHeartbeat' => true,
+			];
+		}
+
+		$activeLeases = 0;
+		$userActiveLeases = [];
+		$claimedIds = [];
+		$waitingRows = [];
+		$waitingUids = [];
+		$oldestWaitingAgeSec = 0;
+
+		foreach ($activeRows as $r) {
+			$qid = (int) ($r['id'] ?? 0);
+			$uid = (int) ($r['uid'] ?? 0);
+			if ($qid <= 0) {
+				continue;
+			}
+			$isClaimed = !empty($r['is_claimed']);
+			if ($isClaimed) {
+				$activeLeases++;
+				$userActiveLeases[$uid] = ($userActiveLeases[$uid] ?? 0) + 1;
+				$claimedIds[] = $qid;
+			} else {
+				$waitAge = isset($r['wait_age_sec']) && is_numeric($r['wait_age_sec']) ? max(0, (int) $r['wait_age_sec']) : 0;
+				if ($waitAge > $oldestWaitingAgeSec) {
+					$oldestWaitingAgeSec = $waitAge;
+				}
+				$waitingUids[$uid] = $uid;
+				$waitingRows[] = [
+					'id' => $qid,
+					'uid' => $uid,
+				];
+			}
+		}
+
+		$lastServedByUid = [];
+		if (count($waitingUids) > 0) {
+			$uidList = array_values($waitingUids);
+			$inPh = implode(',', array_fill(0, count($uidList), '?'));
+			try {
+				$lsStmt = $pdo->prepare(
+					"SELECT uid,
+					        MAX(COALESCE(heartbeat_at, claimed_at, CASE WHEN status IN (4, 5, 6, 7) THEN updated ELSE NULL END)) AS last_served
+					 FROM dataset_queue
+					 WHERE uid IN ($inPh)
+					 GROUP BY uid"
+				);
+				$lsStmt->execute($uidList);
+				foreach ($lsStmt->fetchAll(\PDO::FETCH_ASSOC) ?: [] as $lsRow) {
+					$lu = (int) ($lsRow['uid'] ?? 0);
+					$lv = isset($lsRow['last_served']) && is_string($lsRow['last_served']) && trim($lsRow['last_served']) !== ''
+						? trim($lsRow['last_served'])
+						: null;
+					if ($lu > 0 && $lv !== null) {
+						$lastServedByUid[$lu] = $lv;
+					}
+				}
+			} catch (\Throwable $ignored) {
+			}
+		}
+
+		// Fair round-robin comparator matching cron/functions/database.R:
+		// (user_active_leases ASC, COALESCE(user_last_served, '1970-01-01 00:00:00') ASC, id ASC)
+		usort($waitingRows, static function (array $a, array $b) use ($userActiveLeases, $lastServedByUid): int {
+			$aLeases = $userActiveLeases[$a['uid']] ?? 0;
+			$bLeases = $userActiveLeases[$b['uid']] ?? 0;
+			if ($aLeases !== $bLeases) {
+				return $aLeases <=> $bLeases;
+			}
+			$aLast = $lastServedByUid[$a['uid']] ?? '1970-01-01 00:00:00';
+			$bLast = $lastServedByUid[$b['uid']] ?? '1970-01-01 00:00:00';
+			if ($aLast !== $bLast) {
+				return strcmp($aLast, $bLast);
+			}
+			return $a['id'] <=> $b['id'];
+		});
+
+		$waitingQueuesTotal = count($waitingRows);
+		$configuredSlots = self::resolveConfiguredCronSlots($activeLeases);
+		$queuesMap = [];
+
+		foreach ($claimedIds as $cid) {
+			$queuesMap[$cid] = [
+				'isClaimed' => true,
+				'queuePosition' => null,
+				'aheadCount' => 0,
+				'activeLeases' => $activeLeases,
+				'configuredSlots' => $configuredSlots,
+				'waitingQueuesTotal' => $waitingQueuesTotal,
+			];
+		}
+
+		foreach ($waitingRows as $idx => $wRow) {
+			$pos = $idx + 1;
+			$queuesMap[$wRow['id']] = [
+				'isClaimed' => false,
+				'queuePosition' => $pos,
+				'aheadCount' => $pos - 1,
+				'activeLeases' => $activeLeases,
+				'configuredSlots' => $configuredSlots,
+				'waitingQueuesTotal' => $waitingQueuesTotal,
+			];
+		}
+
+		$hasRecentServerHeartbeat = ($activeLeases > 0);
+		if (!$hasRecentServerHeartbeat && $oldestWaitingAgeSec > 180) {
+			try {
+				$hbStmt = $pdo->query(
+					"SELECT MIN(TIMESTAMPDIFF(SECOND, ts, NOW())) AS min_age_sec
+					 FROM (
+					     SELECT MAX(COALESCE(heartbeat_at, claimed_at, CASE WHEN status IN (4, 5, 6) THEN updated ELSE NULL END)) AS ts
+					     FROM dataset_queue
+					     UNION ALL
+					     SELECT MAX(COALESCE(updated, started_at, created)) AS ts
+					     FROM models
+					 ) AS recent_activity
+					 WHERE ts IS NOT NULL"
+				);
+				$minAge = $hbStmt !== false ? $hbStmt->fetchColumn() : false;
+				if ($minAge !== false && $minAge !== null && is_numeric($minAge) && (int) $minAge <= 180) {
+					$hasRecentServerHeartbeat = true;
+				}
+			} catch (\Throwable $ignored) {
+			}
+		}
+
+		return [
+			'queues' => $queuesMap,
+			'activeLeases' => $activeLeases,
+			'configuredSlots' => $configuredSlots,
+			'waitingQueuesTotal' => $waitingQueuesTotal,
+			'oldestWaitingAgeSec' => $oldestWaitingAgeSec,
+			'hasRecentServerHeartbeat' => $hasRecentServerHeartbeat,
+		];
+	}
+
+	/**
 	 * Build full queue telemetry including planned-vs-actual model execution matrix,
 	 * normalized failure diagnostics, live elapsed timing, ETA, and heartbeat staleness.
 	 *
@@ -240,18 +519,38 @@ class TelemetryService {
 
 		StudyDesignSchemaService::ensureSchema($pdo);
 
-		$qStmt = $pdo->prepare(
-			"SELECT id, uid, ufid, name, status, processing_time, progress_json, packages, selectedOptions,
-			        created, updated,
-			        NOW() AS db_now,
-			        UNIX_TIMESTAMP(NOW()) AS db_now_ts,
-			        UNIX_TIMESTAMP(updated) AS updated_ts
-			 FROM dataset_queue
-			 WHERE id = :qid
-			 LIMIT 1"
-		);
-		$qStmt->execute([':qid' => $queueId]);
-		$queue = $qStmt->fetch(\PDO::FETCH_ASSOC);
+		$queue = false;
+		try {
+			$qStmt = $pdo->prepare(
+				"SELECT id, uid, ufid, name, status, processing_time, progress_json, packages, selectedOptions,
+				        claimed_by, claimed_at, heartbeat_at AS lease_heartbeat_at, lease_expires_at,
+				        UNIX_TIMESTAMP(heartbeat_at) AS lease_heartbeat_ts,
+				        UNIX_TIMESTAMP(lease_expires_at) AS lease_expires_ts,
+				        (claimed_by IS NOT NULL AND TRIM(claimed_by) <> '' AND (lease_expires_at IS NULL OR lease_expires_at >= NOW())) AS is_actively_claimed,
+				        created, updated,
+				        NOW() AS db_now,
+				        UNIX_TIMESTAMP(NOW()) AS db_now_ts,
+				        UNIX_TIMESTAMP(updated) AS updated_ts
+				 FROM dataset_queue
+				 WHERE id = :qid
+				 LIMIT 1"
+			);
+			$qStmt->execute([':qid' => $queueId]);
+			$queue = $qStmt->fetch(\PDO::FETCH_ASSOC);
+		} catch (\Throwable $e) {
+			$qStmt = $pdo->prepare(
+				"SELECT id, uid, ufid, name, status, processing_time, progress_json, packages, selectedOptions,
+				        created, updated,
+				        NOW() AS db_now,
+				        UNIX_TIMESTAMP(NOW()) AS db_now_ts,
+				        UNIX_TIMESTAMP(updated) AS updated_ts
+				 FROM dataset_queue
+				 WHERE id = :qid
+				 LIMIT 1"
+			);
+			$qStmt->execute([':qid' => $queueId]);
+			$queue = $qStmt->fetch(\PDO::FETCH_ASSOC);
+		}
 		if (!is_array($queue)) {
 			return null;
 		}
@@ -716,14 +1015,55 @@ class TelemetryService {
 			}
 		}
 
-		$heartbeatAgeSec = self::computeTimestampAgeSec($heartbeatAt, $queueUpdatedTs, $dbNowTs, (string) ($queue['db_now'] ?? ''));
+		$claimedBy = isset($queue['claimed_by']) && is_string($queue['claimed_by']) ? trim($queue['claimed_by']) : '';
+		$leaseExpiresTs = isset($queue['lease_expires_ts']) && is_numeric($queue['lease_expires_ts']) ? (int) $queue['lease_expires_ts'] : null;
+		$leaseHeartbeatTs = isset($queue['lease_heartbeat_ts']) && is_numeric($queue['lease_heartbeat_ts']) ? (int) $queue['lease_heartbeat_ts'] : null;
+		$leaseHeartbeatAt = self::nonEmptyStringOrNull($queue['lease_heartbeat_at'] ?? null);
+		$isActivelyClaimed = !empty($queue['is_actively_claimed'])
+			|| ($claimedBy !== '' && ($leaseExpiresTs === null || $leaseExpiresTs >= $dbNowTs));
+
+		$effectiveFallbackTs = $queueUpdatedTs;
+		if ($leaseHeartbeatTs !== null && ($effectiveFallbackTs === null || $leaseHeartbeatTs > $effectiveFallbackTs)) {
+			$effectiveFallbackTs = $leaseHeartbeatTs;
+		}
+
+		$heartbeatAgeSec = self::computeTimestampAgeSec($heartbeatAt, $effectiveFallbackTs, $dbNowTs, (string) ($queue['db_now'] ?? ''));
+		if ($leaseHeartbeatTs !== null && $leaseHeartbeatTs > 0) {
+			$leaseAgeSec = max(0, $dbNowTs - $leaseHeartbeatTs);
+			if ($heartbeatAgeSec === null || $leaseAgeSec < $heartbeatAgeSec) {
+				$heartbeatAgeSec = $leaseAgeSec;
+				if ($leaseHeartbeatAt !== null) {
+					$heartbeatAt = $leaseHeartbeatAt;
+				}
+			}
+		}
+
+		$serverQueue = null;
 		$staleHeartbeat = false;
-		if (in_array($queueStatus, [3, 4, 8], true)) {
-			$isIsolated = is_array($active) && !empty($active['isolated']);
-			$staleThreshold = $isIsolated ? 120 : max(90, $maxModelTimeLimitSec + 60);
-			$staleHeartbeat = ($heartbeatAgeSec !== null && $heartbeatAgeSec > $staleThreshold);
-		} elseif ($queueStatus === 1) {
-			$staleHeartbeat = ($heartbeatAgeSec !== null && $heartbeatAgeSec > 180);
+		if (in_array($queueStatus, [1, 3, 4, 8], true)) {
+			$queueSnapshot = self::buildServerQueueSnapshot($pdo);
+			$serverQueue = $queueSnapshot['queues'][$queueId] ?? [
+				'isClaimed' => $isActivelyClaimed,
+				'queuePosition' => $isActivelyClaimed ? null : max(1, $queueSnapshot['waitingQueuesTotal'] + 1),
+				'aheadCount' => $isActivelyClaimed ? 0 : $queueSnapshot['waitingQueuesTotal'],
+				'activeLeases' => $queueSnapshot['activeLeases'],
+				'configuredSlots' => $queueSnapshot['configuredSlots'],
+				'waitingQueuesTotal' => $isActivelyClaimed ? $queueSnapshot['waitingQueuesTotal'] : ($queueSnapshot['waitingQueuesTotal'] + 1),
+			];
+
+			if (!$isActivelyClaimed) {
+				// Unclaimed job waiting in queue (or after a cooperative fair yield): never flag stale
+				// while worker slots are busy or cron heartbeated recently.
+				$staleHeartbeat = (
+					$queueSnapshot['activeLeases'] === 0
+					&& $queueSnapshot['oldestWaitingAgeSec'] > 180
+					&& !$queueSnapshot['hasRecentServerHeartbeat']
+				);
+			} else {
+				$isIsolated = is_array($active) && !empty($active['isolated']);
+				$staleThreshold = $isIsolated ? 120 : max(90, $maxModelTimeLimitSec + 60);
+				$staleHeartbeat = ($heartbeatAgeSec !== null && $heartbeatAgeSec > $staleThreshold);
+			}
 		}
 
 		return [
@@ -766,6 +1106,7 @@ class TelemetryService {
 				'percent' => $percent,
 			],
 			'active' => $active,
+			'serverQueue' => $serverQueue,
 			'heartbeatAt' => $heartbeatAt ?? ($queue['updated'] ?? null),
 			'heartbeatAgeSec' => $heartbeatAgeSec,
 			'staleHeartbeat' => $staleHeartbeat,

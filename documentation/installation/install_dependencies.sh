@@ -855,10 +855,19 @@ if [ "${MODS[pandora_api]}" == y ] || [ "${MODS[pandora_cron]}" == y ] || [ "${M
                 
                 chmod 0750 "$GIT_BACKEND_LOCAL/server/backend/public/downloads"
 
+                ## Ensure R/PM2/cron worker user belongs to www-data and set default ACLs so PHP-FPM (www-data)
+                ## directories created for newly registered multi-user accounts remain writable by R workers.
+                sudo usermod -aG www-data "$USER" 2>/dev/null || true
+                mkdir -p "$GIT_BACKEND_LOCAL/server/backend/source/logs/users"
+                chmod 2770 "$GIT_BACKEND_LOCAL/server/backend/source/logs/users"
+
                 ## Create private runtime scratch directory (outside /tmp)
-                sudo mkdir -p "${B_CONF[data_path]}" "${B_CONF[runtime_path]}"/{downloads,plots_cache,php_cache,php_sessions,uploads,locks,extract}
-                sudo chown -hR "$USER:www-data" "${B_CONF[data_path]}" "${B_CONF[runtime_path]}"
-                sudo chmod 2770 "${B_CONF[data_path]}" "${B_CONF[runtime_path]}" "${B_CONF[runtime_path]}"/{downloads,plots_cache,php_cache,php_sessions,uploads,locks,extract}
+                sudo mkdir -p "${B_CONF[data_path]}" "${B_CONF[runtime_path]}"/{downloads,plots_cache,php_cache,php_sessions,uploads,locks,extract,tmp}
+                sudo chown -hR "$USER:www-data" "${B_CONF[data_path]}" "${B_CONF[runtime_path]}" "$GIT_BACKEND_LOCAL/server/backend/source/logs"
+                sudo chmod 2770 "${B_CONF[data_path]}" "${B_CONF[runtime_path]}" "${B_CONF[runtime_path]}"/{downloads,plots_cache,php_cache,php_sessions,uploads,locks,extract,tmp} "$GIT_BACKEND_LOCAL/server/backend/source/logs" "$GIT_BACKEND_LOCAL/server/backend/source/logs/users"
+                if command -v setfacl >/dev/null 2>&1; then
+                    sudo setfacl -R -m "u:${USER}:rwx,g:www-data:rwx" -d -m "u:${USER}:rwx,g:www-data:rwx" "${B_CONF[data_path]}" "${B_CONF[runtime_path]}" "$GIT_BACKEND_LOCAL/server/backend/source/logs" 2>/dev/null || true
+                fi
 
                 touch "/var/log/pandora-cron.log"
                 chmod 0640 "/var/log/pandora-cron.log"
@@ -882,8 +891,9 @@ if [ "${MODS[pandora_api]}" == y ] || [ "${MODS[pandora_cron]}" == y ] || [ "${M
     echo "${red}"
     echo "# Since you will run analysis here on shared server you need to create cron task that will check for any new queues to process"
     echo "# We suggest creating crontab task like this"
-    echo "chmod 0750 /var/www/genular/pandora-backend/cron/main.R /var/www/genular/pandora-backend/cron/run_slot.sh /var/www/genular/pandora-backend/cron/exec_isolated.sh /var/www/genular/pandora-backend/cron/run_model_worker.R /var/www/genular/pandora-backend/cron/run_preprocess_worker.R"
-    echo "* * * * * OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 R_DATATABLE_NUM_THREADS=1 PANDORA_RUNTIME_PATH=${B_CONF[runtime_path]} PANDORA_CRON_SLOTS=1 PANDORA_CRON_SLOT=1 /usr/bin/bash /var/www/genular/pandora-backend/cron/run_slot.sh 1 >> /var/log/pandora-cron.log 2>&1"
+    echo "chmod 0750 /var/www/genular/pandora-backend/cron/main.R /var/www/genular/pandora-backend/cron/run_slot.sh /var/www/genular/pandora-backend/cron/maintenance.sh /var/www/genular/pandora-backend/cron/exec_isolated.sh /var/www/genular/pandora-backend/cron/run_model_worker.R /var/www/genular/pandora-backend/cron/run_preprocess_worker.R"
+    echo "* * * * * TMPDIR=${B_CONF[runtime_path]}/tmp OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 R_DATATABLE_NUM_THREADS=1 PANDORA_RUNTIME_PATH=${B_CONF[runtime_path]} PANDORA_CRON_SLOTS=1 PANDORA_CRON_SLOT=1 /usr/bin/bash /var/www/genular/pandora-backend/cron/run_slot.sh 1 >> /var/log/pandora-cron.log 2>&1"
+    echo "* * * * * TMPDIR=${B_CONF[runtime_path]}/tmp PANDORA_RUNTIME_PATH=${B_CONF[runtime_path]} /usr/bin/bash /var/www/genular/pandora-backend/cron/maintenance.sh >> /var/log/pandora-cron.log 2>&1"
     echo "${clear}"
 fi
 

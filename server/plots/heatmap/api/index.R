@@ -78,22 +78,36 @@ pandora$handle$plots$heatmap$renderPlot <- expression(
         }
 
         plotUniqueHash <- digest::digest(paste0(plotUniqueHash, "_hm_v2"), algo = "md5", serialize = FALSE)
+        force_refresh <- isTRUE(if (is.list(settings)) settings$forceRefresh else FALSE) ||
+            isTRUE(if ("forceRefresh" %in% names(args)) args$forceRefresh else FALSE) ||
+            identical(tolower(trimws(as.character(if ("forceRefresh" %in% names(args)) args$forceRefresh else "")[1L])), "true")
 
         tmp_dir <- get_plots_cache_dir()
-        cachedFiles <- list.files(tmp_dir, full.names = TRUE, pattern = paste0("^", plotUniqueHash, ".*\\.svg$"))
-        cachedFiles <- cachedFiles[!grepl("\\.tmp\\.", basename(cachedFiles))]
-        ## Check if some files were found in cache dir that match our unique hash
-        if (length(cachedFiles) > 0L) {
-            best_idx <- if (length(cachedFiles) > 1L) which.max(as.numeric(file.info(cachedFiles)$mtime)) else 1L
-            if (length(best_idx) == 0L || is.na(best_idx)) best_idx <- 1L
-            cachedFile <- cachedFiles[best_idx]
-            fsize <- if (file.exists(cachedFile)) file.info(cachedFile)$size else NA_real_
-            if (!is.na(fsize) && fsize > 0 && fsize <= 100 * 1024^2) {
-                results$status <- TRUE
-                results$image <- as.character(RCurl::base64Encode(readBin(cachedFile, "raw", n = fsize), "txt"))
-                return(list(status = results$status, image = results$image))
+        try_serve_cached <- function() {
+            cached_hit <- getPreviouslySavedResponse(list(image = plotUniqueHash), list(image = NULL), 1L)
+            if (is.list(cached_hit) && isTRUE(cached_hit$success)) {
+                return(list(status = TRUE, image = cached_hit$message$image))
+            }
+            NULL
+        }
+        if (!isTRUE(force_refresh)) {
+            cached_resp <- try_serve_cached()
+            if (!is.null(cached_resp)) {
+                return(cached_resp)
             }
         }
+
+        run_hm_cold <- function() {
+            if (isTRUE(force_refresh)) {
+                old_files <- list.files(tmp_dir, full.names = TRUE, pattern = paste0("^", plotUniqueHash))
+                old_files <- old_files[!grepl("\\.tmp\\.", basename(old_files))]
+                if (length(old_files) > 0L) invisible(unlink(old_files))
+            } else {
+                cached_resp <- try_serve_cached()
+                if (!is.null(cached_resp)) {
+                    return(cached_resp)
+                }
+            }
 
         ## 1st - Get JOB and his Info from database
         resampleDetails <- db.apps.getFeatureSetData(resampleID)
@@ -198,20 +212,26 @@ pandora$handle$plots$heatmap$renderPlot <- expression(
             svg_width <- min(18, max(9.5, (raw_w_cm / 2.54) + 1.4))
             svg_height <- min(16, max(6.5, (raw_w_cm / 2.54) * raw_ratio + 0.6))
 
-            tmp_path <- tempfile(pattern = plotUniqueHash, tmpdir = get_plots_cache_dir(), fileext = ".svg")
-            pandora_open_svg(tmp_path, width = svg_width, height = svg_height, pointsize = 12, family = "Arial", bg = "white")
-            on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+            p_svg <- pandora_alloc_atomic_svg(tmp_dir, plotUniqueHash)
+            on.exit(unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE), add = TRUE)
+            pandora_open_svg(p_svg$tmp_svg, width = svg_width, height = svg_height, pointsize = 12, family = "Arial", bg = "white")
+            svg_dev <- grDevices::dev.cur()
+            on.exit(if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE), add = TRUE)
             grid::grid.newpage()
             grid::pushViewport(grid::viewport(x = 0.02, y = 0.5, width = 0.90, height = 0.94, just = c("left", "center")))
             grid::grid.draw(results$data$gtable)
             grid::popViewport()
-            grDevices::dev.off()
+            if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-            results$image <- optimizeSVGFile(tmp_path)
+            committed <- pandora_commit_atomic_svg(p_svg, convert_png = FALSE)
+            results$image <- if (!is.null(committed$final_svg)) optimizeSVGFile(committed$final_svg) else FALSE
             if (isFALSE(results$image)) results$status <- FALSE
         }
 
         return(list(status = results$status, image = results$image))
+        }
+
+        return(pandora_with_cache_lock(paste0("heatmap:", req$uid, ":", plotUniqueHash), run_hm_cold()))
     }
 )
 

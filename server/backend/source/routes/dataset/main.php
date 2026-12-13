@@ -136,22 +136,25 @@ $app->get('/backend/dataset/import/public/download/{datasetID:[0-9]+}', function
 
 	$fh = @fopen($csvPath, 'rb');
 	$parentDir = dirname($csvPath);
-	if ($fh === false) {
-		@unlink($csvPath);
-		if (strpos(basename($parentDir), 'pandora_pub_') === 0) {
-			@rmdir($parentDir);
+	$cleanupRequestStage = static function () use ($Helpers, $csvPath, $parentDir): void {
+		$parentBase = basename($parentDir);
+		if ((strpos($parentBase, 'req_') === 0 || strpos($parentBase, 'pandora_pub_') === 0) && is_dir($parentDir) && !is_link($parentDir)) {
+			$Helpers->rrmdir($parentDir);
+		} elseif (is_file($csvPath) || is_link($csvPath)) {
+			@unlink($csvPath);
 		}
+	};
+
+	if ($fh === false) {
+		$cleanupRequestStage();
 		return $response->withJson(['success' => false, 'message' => 'Could not read dataset file.'])->withStatus(500);
 	}
 
-	register_shutdown_function(function () use (&$fh, $csvPath, $parentDir) {
+	register_shutdown_function(function () use (&$fh, $cleanupRequestStage) {
 		if (is_resource($fh)) {
 			@fclose($fh);
 		}
-		@unlink($csvPath);
-		if (strpos(basename($parentDir), 'pandora_pub_') === 0) {
-			@rmdir($parentDir);
-		}
+		$cleanupRequestStage();
 	});
 
 	$fileSize = @filesize($csvPath);
@@ -212,7 +215,7 @@ $app->get('/backend/dataset/import/public/import/{submitData:.*}', function (Req
 				continue;
 			}
 
-			// Download file from the storage && Extract file from GZ format
+			// Download file from the storage && Extract file from GZ format into isolated per-request directory
 			$initial_path = $PublicDatabases->downloadInternalDataset($cleanDatasetId);
 
 			if ($initial_path === false || !is_file($initial_path)) {
@@ -221,60 +224,66 @@ $app->get('/backend/dataset/import/public/import/{submitData:.*}', function (Req
 				continue;
 			}
 			$initial_parent_dir = dirname($initial_path);
+			$renamed_path = null;
+			$gzipped_path = null;
 
-			// Validate File Header and rename it to standardize column names!
-			$details = $Helpers->validateCSVFileHeader($initial_path);
-			if (!is_array($details) || empty($details['columns_total'])) {
-				$message[$datasetIDsKey]["status"] = false;
-				$message[$datasetIDsKey]["error"] = "CSV header validation failed.";
-				@unlink($initial_path);
-				if (strpos(basename($initial_parent_dir), 'pandora_pub_') === 0) {
-					@rmdir($initial_parent_dir);
+			try {
+				// Validate File Header and rename it to standardize column names!
+				$details = $Helpers->validateCSVFileHeader($initial_path);
+				if (!is_array($details) || empty($details['columns_total'])) {
+					$message[$datasetIDsKey]["status"] = false;
+					$message[$datasetIDsKey]["error"] = "CSV header validation failed.";
+					continue;
 				}
-				continue;
-			}
 
-			$renamed_path = $Helpers->renamePathToHash($details);
-			// Compress original file to GZ archive format
-			$gzipped_path = $Helpers->compressPath($renamed_path);
-			// Upload compressed file to the Storage
-			$remote_path = $FileSystem->uploadFile($user_id, $gzipped_path, "uploads");
-			// Save reference to Database
-			$file_id = $UsersFiles->insertFileToDatabase($user_id, $details, $remote_path);
-			$message[$datasetIDsKey]["fileID"] = $file_id ? (int) $file_id : null;
-			$message[$datasetIDsKey]["title"] = (string) ($details['filename'] ?? ('Dataset #' . $datasetID));
-			$message[$datasetIDsKey]["rows"] = (int) ($details['rows_total'] ?? 0);
-			$message[$datasetIDsKey]["columns"] = (int) ($details['columns_total'] ?? 0);
-			if ($file_id) {
-				$dispName = ($details['filename'] ?? ('Dataset #' . $datasetID)) . ($details['extension'] ?? '.csv');
-				$dimTxt = (!empty($details['rows_total']) && !empty($details['columns_total']))
-					? sprintf(' (%d samples x %d columns)', (int) $details['rows_total'], (int) $details['columns_total'])
-					: '';
-				$this->get('PANDORA\System\UserActivityLogger')->log(
-					(int) $user_id,
-					'api-backend',
-					'SUCCESS',
-					sprintf('Imported public dataset "%s" (#%d)%s into workspace', $dispName, (int) $file_id, $dimTxt),
-					$dispName,
-					null,
-					'workspace.public_dataset.imported'
-				);
-			} else {
+				$renamed_path = $Helpers->renamePathToHash($details);
+				if ($renamed_path === false) {
+					$message[$datasetIDsKey]["status"] = false;
+					$message[$datasetIDsKey]["error"] = "Failed to stage dataset archive.";
+					continue;
+				}
+
+				// Compress original file to GZ archive format
+				$gzipped_path = $Helpers->compressPath($renamed_path);
+				// Upload compressed file to the Storage
+				$remote_path = $FileSystem->uploadFile($user_id, $gzipped_path, "uploads");
+				// Save reference to Database
+				$file_id = $UsersFiles->insertFileToDatabase($user_id, $details, $remote_path);
+				$message[$datasetIDsKey]["fileID"] = $file_id ? (int) $file_id : null;
+				$message[$datasetIDsKey]["title"] = (string) ($details['filename'] ?? ('Dataset #' . $datasetID));
+				$message[$datasetIDsKey]["rows"] = (int) ($details['rows_total'] ?? 0);
+				$message[$datasetIDsKey]["columns"] = (int) ($details['columns_total'] ?? 0);
+				if ($file_id) {
+					$dispName = ($details['filename'] ?? ('Dataset #' . $datasetID)) . ($details['extension'] ?? '.csv');
+					$dimTxt = (!empty($details['rows_total']) && !empty($details['columns_total']))
+						? sprintf(' (%d samples x %d columns)', (int) $details['rows_total'], (int) $details['columns_total'])
+						: '';
+					$this->get('PANDORA\System\UserActivityLogger')->log(
+						(int) $user_id,
+						'api-backend',
+						'SUCCESS',
+						sprintf('Imported public dataset "%s" (#%d)%s into workspace', $dispName, (int) $file_id, $dimTxt),
+						$dispName,
+						null,
+						'workspace.public_dataset.imported'
+					);
+				} else {
+					$message[$datasetIDsKey]["status"] = false;
+				}
+			} catch (\Throwable $importErr) {
+				$this->get('Monolog\Logger')->error("PANDORA '/backend/dataset/import/public/import' error: " . $importErr->getMessage());
 				$message[$datasetIDsKey]["status"] = false;
-			}
-
-			// Delete and cleanup local files
-			if ($initial_path && file_exists($initial_path)) {
-				@unlink($initial_path);
-			}
-			if ($renamed_path && file_exists($renamed_path)) {
-				@unlink($renamed_path);
-			}
-			if ($gzipped_path && file_exists($gzipped_path)) {
-				@unlink($gzipped_path);
-			}
-			if (strpos(basename($initial_parent_dir), 'pandora_pub_') === 0) {
-				@rmdir($initial_parent_dir);
+				$message[$datasetIDsKey]["error"] = "Failed to import dataset.";
+			} finally {
+				foreach ([$initial_path, $renamed_path, $gzipped_path] as $tmpFile) {
+					if (is_string($tmpFile) && $tmpFile !== '' && (is_file($tmpFile) || is_link($tmpFile))) {
+						@unlink($tmpFile);
+					}
+				}
+				$parentBase = basename($initial_parent_dir);
+				if ((strpos($parentBase, 'req_') === 0 || strpos($parentBase, 'pandora_pub_') === 0) && is_dir($initial_parent_dir) && !is_link($initial_parent_dir)) {
+					$Helpers->rrmdir($initial_parent_dir);
+				}
 			}
 		}
 	}

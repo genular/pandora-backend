@@ -58,12 +58,10 @@ pandora$handle$plots$editing$overview$getAvaliableColumns <- expression(
         )
         profile_cache_path <- file.path(cache_dir, paste0(profile_hash, ".rds"))
 
-        if (isTRUE(force_refresh)) {
-            for (h_val in c(profile_hash, save_obj_hash_prefix)) {
-                old_files <- list.files(cache_dir, full.names = TRUE, pattern = paste0("^", h_val))
-                if (length(old_files) > 0L) invisible(unlink(old_files))
+        try_serve_cached_profile <- function() {
+            if (!file.exists(profile_cache_path)) {
+                return(NULL)
             }
-        } else if (file.exists(profile_cache_path)) {
             cached_profile <- tryCatch(readRDS(profile_cache_path), error = function(e) NULL)
             cached_rdata_path <- if (is.list(cached_profile) && is.character(cached_profile$saveObjectHash) && length(cached_profile$saveObjectHash) == 1L && !is.na(cached_profile$saveObjectHash) && nzchar(cached_profile$saveObjectHash)) {
                 file.path(cache_dir, paste0(cached_profile$saveObjectHash, ".Rdata"))
@@ -79,7 +77,29 @@ pandora$handle$plots$editing$overview$getAvaliableColumns <- expression(
                 message("==> Serving getAvaliableColumns from cache")
                 return(list(success = TRUE, message = cached_profile))
             }
+            NULL
         }
+
+        if (!isTRUE(force_refresh)) {
+            cached_hit <- try_serve_cached_profile()
+            if (!is.null(cached_hit)) {
+                return(cached_hit)
+            }
+        }
+
+        run_ov_cols_cold <- function() {
+            if (isTRUE(force_refresh)) {
+                for (h_val in c(profile_hash, save_obj_hash_prefix)) {
+                    old_files <- list.files(cache_dir, full.names = TRUE, pattern = paste0("^", h_val))
+                    old_files <- old_files[!grepl("\\.tmp\\.", basename(old_files))]
+                    if (length(old_files) > 0L) invisible(unlink(old_files))
+                }
+            } else {
+                cached_hit <- try_serve_cached_profile()
+                if (!is.null(cached_hit)) {
+                    return(cached_hit)
+                }
+            }
 
         selectedFilePath <- downloadDataset(selectedFileDetails[1,]$file_path)
         if (isFALSE(selectedFilePath) || is.na(selectedFilePath)) {
@@ -356,6 +376,9 @@ pandora$handle$plots$editing$overview$getAvaliableColumns <- expression(
         atomicSaveRDS(response_data, profile_cache_path)
 
         return (list(success = TRUE, message = response_data))
+        }
+
+        return(pandora_with_cache_lock(paste0("edit_ov_cols:", profile_hash), run_ov_cols_cold()))
     }
 )
 
@@ -427,12 +450,7 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
         # Step 3 - Check cached response (bypass when forceRefresh is truthy)
         message("==> Step 3: Checking cache")
         step_time <- Sys.time()
-        if (isTRUE(force_refresh)) {
-            for (h_val in unlist(plot_unique_hash)) {
-                old_files <- list.files(cache_dir, full.names = TRUE, pattern = paste0("^", h_val))
-                if (length(old_files) > 0L) invisible(unlink(old_files))
-            }
-        } else {
+        try_serve_cached_ov <- function() {
             resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 6L)
             if (is.list(resp_check)) {
                 cached_soh <- resp_check$message$saveObjectHash
@@ -442,8 +460,29 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
                 message("==> Serving request from cache")
                 return(resp_check)
             }
+            NULL
+        }
+        if (!isTRUE(force_refresh)) {
+            cached_hit <- try_serve_cached_ov()
+            if (!is.null(cached_hit)) {
+                return(cached_hit)
+            }
         }
         message("==> Completed Step 3: Cache check took ", Sys.time() - step_time)
+
+        run_ov_plot_cold <- function() {
+            if (isTRUE(force_refresh)) {
+                for (h_val in unlist(plot_unique_hash)) {
+                    old_files <- list.files(cache_dir, full.names = TRUE, pattern = paste0("^", h_val))
+                    old_files <- old_files[!grepl("\\.tmp\\.", basename(old_files))]
+                    if (length(old_files) > 0L) invisible(unlink(old_files))
+                }
+            } else {
+                cached_hit <- try_serve_cached_ov()
+                if (!is.null(cached_hit)) {
+                    return(cached_hit)
+                }
+            }
 
         # Step 4 - Download dataset
         message("==> Step 4: Downloading dataset")
@@ -759,11 +798,15 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
         step_time <- Sys.time()
         rendered_plot_tableplot <- plot_tableplot(dataset_filtered, settings, fileHeader)
         if(rendered_plot_tableplot$status == TRUE){
-            tmp_path <- tempfile(pattern = plot_unique_hash[["table_plot"]], tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-            save_tableplot_info <- save_tableplot(rendered_plot_tableplot$data, tmp_path, settings)
-            if(save_tableplot_info$status == TRUE){
-                response_data$table_plot = optimizeSVGFile(tmp_path)
-                response_data$table_plot_png =  convertSVGtoPNG(tmp_path)
+            p_tbl <- pandora_alloc_atomic_svg(cache_dir, plot_unique_hash[["table_plot"]])
+            on.exit(unlink(c(p_tbl$tmp_svg, p_tbl$tmp_png), force = TRUE), add = TRUE)
+            save_tableplot_info <- save_tableplot(rendered_plot_tableplot$data, p_tbl$tmp_svg, settings)
+            if(save_tableplot_info$status == TRUE && file.exists(p_tbl$tmp_svg)){
+                comm_tbl <- pandora_commit_atomic_svg(p_tbl, convert_png = TRUE)
+                if (!is.null(comm_tbl$final_svg) && file.exists(comm_tbl$final_svg)) {
+                    response_data$table_plot = optimizeSVGFile(comm_tbl$final_svg)
+                    response_data$table_plot_png = comm_tbl$png_b64
+                }
             }
         }
         message("==> Completed Step 9: Table plot rendering took ", Sys.time() - step_time)
@@ -773,20 +816,26 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
         step_time <- Sys.time()
         rendered_plot_matrix <- plot_matrix_plot(dataset_filtered, settings, fileHeader)
         if(!is.null(rendered_plot_matrix)){
-            tmp_path <- tempfile(pattern = plot_unique_hash[["distribution_plot"]], tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-            message("==> Saving distribution plot to ", tmp_path)
+            p_dist <- pandora_alloc_atomic_svg(cache_dir, plot_unique_hash[["distribution_plot"]])
+            on.exit(unlink(c(p_dist$tmp_svg, p_dist$tmp_png), force = TRUE), add = TRUE)
+            message("==> Saving distribution plot to ", p_dist$tmp_svg)
             
-            pandora_open_svg(tmp_path, width = 12 * settings$aspect_ratio, height = 12, pointsize = 12, family = "Arial", bg = "white")
+            pandora_open_svg(p_dist$tmp_svg, width = 12 * settings$aspect_ratio, height = 12, pointsize = 12, family = "Arial", bg = "white")
+            svg_dev_dist <- grDevices::dev.cur()
             tryCatch({
                 print(rendered_plot_matrix)
             }, finally = {
-                if (grDevices::dev.cur() > 1L) grDevices::dev.off()
+                if (svg_dev_dist > 1L && svg_dev_dist %in% grDevices::dev.list()) grDevices::dev.off(svg_dev_dist)
             })
             
-            message("==> Optimizing SVG file")
-            response_data$distribution_plot = optimizeSVGFile(tmp_path)
-            message("==> Converting SVG to PNG")
-            response_data$distribution_plot_png = convertSVGtoPNG(tmp_path)
+            if (file.exists(p_dist$tmp_svg)) {
+                message("==> Committing atomic SVG and PNG")
+                comm_dist <- pandora_commit_atomic_svg(p_dist, convert_png = TRUE)
+                if (!is.null(comm_dist$final_svg) && file.exists(comm_dist$final_svg)) {
+                    response_data$distribution_plot = optimizeSVGFile(comm_dist$final_svg)
+                    response_data$distribution_plot_png = comm_dist$png_b64
+                }
+            }
         }
         message("==> Completed Step 10: Distribution plot rendering took ", Sys.time() - step_time)
 
@@ -814,5 +863,8 @@ pandora$handle$plots$editing$overview$renderPlot <- expression(
         message("==> Function completed in total time: ", total_time)
 
         return(list(success = TRUE, message = response_data))
+        }
+
+        return(pandora_with_cache_lock(paste0("edit_ov_plot:", plot_unique_hash$table_plot), run_ov_plot_cold()))
     }
 )

@@ -152,12 +152,28 @@ pandora_log_user <- function(
             file.path(user_dir, paste0(slug, ".jsonl")),
             file.path(user_dir, "all.jsonl")
         )
-        for (tf in targets) {
+        append_locked_jsonl <- function(tf, line) {
+            lk <- if (requireNamespace("filelock", quietly = TRUE)) {
+                lock_file <- paste0(tf, ".lock")
+                l_obj <- tryCatch(filelock::lock(lock_file, timeout = 2000L), error = function(e) NULL)
+                if (!is.null(l_obj)) {
+                    try(suppressWarnings(Sys.chmod(lock_file, mode = "0660", use_umask = FALSE)), silent = TRUE)
+                }
+                l_obj
+            } else {
+                NULL
+            }
+            if (!is.null(lk)) {
+                on.exit(try(filelock::unlock(lk), silent = TRUE), add = TRUE)
+            }
             is_new <- !file.exists(tf)
-            cat(json_line, file = tf, append = TRUE, sep = "")
+            cat(line, file = tf, append = TRUE, sep = "")
             if (is_new) {
                 try(suppressWarnings(Sys.chmod(tf, mode = "0660", use_umask = FALSE)), silent = TRUE)
             }
+        }
+        for (tf in targets) {
+            append_locked_jsonl(tf, json_line)
         }
         invisible(TRUE)
     }, error = function(e) {

@@ -64,6 +64,44 @@ pandora_detect_effective_mem_mb <- function() {
     4096
 }
 
+pandora_detect_effective_cpus <- function() {
+    host_cpus <- suppressWarnings(as.integer(parallel::detectCores(logical = FALSE))[1L])
+    if (is.na(host_cpus) || host_cpus < 1L) {
+        host_cpus <- suppressWarnings(as.integer(parallel::detectCores(logical = TRUE))[1L])
+    }
+    if (is.na(host_cpus) || host_cpus < 1L) {
+        host_cpus <- 2L
+    }
+    eff_cpus <- host_cpus
+
+    if (file.exists("/sys/fs/cgroup/cpu.max")) {
+        raw_v2 <- tryCatch(trimws(readLines("/sys/fs/cgroup/cpu.max", n = 1L, warn = FALSE)[1L]), error = function(e) "")
+        if (nzchar(raw_v2)) {
+            parts <- strsplit(raw_v2, "\\s+", perl = TRUE)[[1L]]
+            if (length(parts) >= 2L && !identical(parts[1L], "max") && grepl("^[0-9]+$", parts[1L]) && grepl("^[0-9]+$", parts[2L])) {
+                quota <- suppressWarnings(as.numeric(parts[1L]))
+                period <- suppressWarnings(as.numeric(parts[2L]))
+                if (is.finite(quota) && is.finite(period) && quota > 0 && period > 0) {
+                    cg_cpus <- max(1L, as.integer(floor(quota / period)))
+                    eff_cpus <- min(host_cpus, cg_cpus)
+                }
+            }
+        }
+    } else if (file.exists("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") && file.exists("/sys/fs/cgroup/cpu/cpu.cfs_period_us")) {
+        raw_q <- tryCatch(trimws(readLines("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", n = 1L, warn = FALSE)[1L]), error = function(e) "")
+        raw_p <- tryCatch(trimws(readLines("/sys/fs/cgroup/cpu/cpu.cfs_period_us", n = 1L, warn = FALSE)[1L]), error = function(e) "")
+        if (nzchar(raw_q) && nzchar(raw_p) && grepl("^[0-9]+$", raw_q) && grepl("^[0-9]+$", raw_p)) {
+            quota <- suppressWarnings(as.numeric(raw_q))
+            period <- suppressWarnings(as.numeric(raw_p))
+            if (is.finite(quota) && is.finite(period) && quota > 0 && period > 0) {
+                cg_cpus <- max(1L, as.integer(floor(quota / period)))
+                eff_cpus <- min(host_cpus, cg_cpus)
+            }
+        }
+    }
+    as.integer(max(1L, eff_cpus))
+}
+
 pandora_resolve_worker_mem_limit_mb <- function(max_mem_env_mb = NULL, cron_slots = NULL, margin = 0.85) {
     override_raw <- trimws(Sys.getenv("PANDORA_MODEL_MAX_RSS_MB", unset = ""))
     if (nzchar(override_raw) && grepl("^[0-9]+$", override_raw)) {
@@ -73,15 +111,27 @@ pandora_resolve_worker_mem_limit_mb <- function(max_mem_env_mb = NULL, cron_slot
             return(as.integer(max(128L, override_val)))
         }
     }
+    env_cap <- suppressWarnings(as.numeric(if (is.null(max_mem_env_mb)) Sys.getenv("PANDORA_MAX_MEM_MB", "") else max_mem_env_mb)[1L])
+
+    worker_mem_raw <- trimws(Sys.getenv("PANDORA_CRON_WORKER_MEM_MB", unset = ""))
+    if (nzchar(worker_mem_raw) && grepl("^[0-9]+$", worker_mem_raw)) {
+        worker_mem_val <- suppressWarnings(as.numeric(worker_mem_raw))
+        if (is.finite(worker_mem_val) && worker_mem_val > 0) {
+            if (is.finite(env_cap) && env_cap > 0) {
+                worker_mem_val <- min(worker_mem_val, env_cap)
+            }
+            return(as.integer(max(256L, floor(worker_mem_val))))
+        }
+    }
+
     total_mb <- pandora_detect_effective_mem_mb()
-    reserve_mb <- max(1536, total_mb * 0.15)
+    reserve_mb <- max(2560, floor(total_mb * 0.42))
     avail_mb <- max(1024, total_mb - reserve_mb)
 
     slots_i <- suppressWarnings(as.integer(if (is.null(cron_slots)) Sys.getenv("PANDORA_CRON_SLOTS", "1") else cron_slots)[1L])
     if (is.na(slots_i) || slots_i < 1L) slots_i <- 1L
     slot_budget_mb <- avail_mb / slots_i
 
-    env_cap <- suppressWarnings(as.numeric(if (is.null(max_mem_env_mb)) Sys.getenv("PANDORA_MAX_MEM_MB", "") else max_mem_env_mb)[1L])
     if (is.finite(env_cap) && env_cap > 0) {
         slot_budget_mb <- min(slot_budget_mb, env_cap)
     }
@@ -410,7 +460,7 @@ pandora_run_isolated_step <- function(
     initial_stage = "loading",
     mem_limit_mb = NULL,
     stop_flag_file = NULL,
-    poll_interval_sec = 1.0,
+    poll_interval_sec = 0.5,
     lease_renew_interval_sec = 15.0,
     progress_interval_sec = 5.0,
     db_error_grace_sec = 65.0,
@@ -440,7 +490,23 @@ pandora_run_isolated_step <- function(
     launch_cmd <- inner_cmd[1L]
     launch_args <- inner_cmd[-1L]
 
-    tag_token <- sprintf("q_%d_%d_%06d", as.integer(Sys.getpid()), as.integer(floor(as.numeric(Sys.time()))), as.integer(sample.int(999999L, 1L)))
+    rand_bytes <- tryCatch({
+        con <- file("/dev/urandom", "rb")
+        on.exit(close(con), add = TRUE)
+        readBin(con, what = "raw", n = 6L)
+    }, error = function(e) {
+        as.raw(as.integer(floor(stats::runif(6L, min = 0, max = 256))))
+    })
+    rand_hex <- paste(sprintf("%02x", as.integer(rand_bytes)), collapse = "")
+    tag_token <- sprintf("q_%d_%d_%s", as.integer(Sys.getpid()), as.integer(floor(as.numeric(Sys.time()))), rand_hex)
+
+    runtime_tmp_root <- file.path(as.character(runtime_dir), "tmp")
+    if (!dir.exists(runtime_tmp_root)) {
+        dir.create(runtime_tmp_root, recursive = TRUE, showWarnings = FALSE, mode = "02770")
+    }
+    child_tmpdir <- file.path(runtime_tmp_root, sprintf("worker_p%d_%s", as.integer(Sys.getpid()), rand_hex))
+    dir.create(child_tmpdir, recursive = TRUE, showWarnings = FALSE, mode = "0700")
+
     cur_env <- Sys.getenv()
     cur_env <- cur_env[setdiff(names(cur_env), "PANDORA_SLOT_LOCK_FD")]
     overrides <- c(
@@ -449,6 +515,9 @@ pandora_run_isolated_step <- function(
         PANDORA_WORKER_TAG = tag_token,
         PANDORA_WORKER_OOM_SCORE_ADJ = as.character(as.integer(oom_score_adj)),
         PANDORA_RUNTIME_PATH = as.character(runtime_dir),
+        TMPDIR = child_tmpdir,
+        TMP = child_tmpdir,
+        TEMP = child_tmpdir,
         OPENBLAS_NUM_THREADS = "1",
         OMP_NUM_THREADS = "1",
         MKL_NUM_THREADS = "1",
@@ -484,6 +553,15 @@ pandora_run_isolated_step <- function(
     over_mem_ticks <- 0L
     kill_reason <- NULL
 
+    on.exit({
+        if (!is.null(.pandora_supervisor_state$active) && identical(.pandora_supervisor_state$active$tag_token, tag_token)) {
+            pandora_kill_active_isolated_worker(grace_sec = 2)
+        }
+        if (!is.null(child_tmpdir) && nzchar(child_tmpdir) && dir.exists(child_tmpdir)) {
+            try(unlink(child_tmpdir, recursive = TRUE, force = TRUE), silent = TRUE)
+        }
+    }, add = TRUE)
+
     proc <- processx::process$new(
         command = launch_cmd,
         args = launch_args,
@@ -503,11 +581,6 @@ pandora_run_isolated_step <- function(
         root_pid
     }
     .pandora_supervisor_state$active <- list(proc = proc, root_pid = root_pid, pgid = pgid, tag_token = tag_token)
-    on.exit({
-        if (!is.null(.pandora_supervisor_state$active) && identical(.pandora_supervisor_state$active$tag_token, tag_token)) {
-            pandora_kill_active_isolated_worker(grace_sec = 2)
-        }
-    }, add = TRUE)
 
     poll_ms <- as.integer(max(100L, round(poll_interval_sec * 1000)))
     while (isTRUE(proc$is_alive())) {
@@ -524,13 +597,30 @@ pandora_run_isolated_step <- function(
             }
         }
 
-        # Fast stop-flag check (1 s latency)
+        # Fast stop-flag check (0.5 s latency); inspect DB status first so cancel/delete/lease_lost are never misclassified as paused
         if (!is.null(stop_flag_file) && nzchar(stop_flag_file) && file.exists(stop_flag_file)) {
             kill_reason <- "paused"
+            if (is.function(check_lease_fn)) {
+                lres_sf <- tryCatch(check_lease_fn(), error = function(e) NULL)
+                if (is.list(lres_sf)) {
+                    qst_sf <- if (!is.null(lres_sf$queue_status)) suppressWarnings(as.integer(lres_sf$queue_status)[1L]) else NA_integer_
+                    if (isTRUE(lres_sf$deleted)) {
+                        kill_reason <- "deleted"
+                    } else if (!is.na(qst_sf) && qst_sf == 2L) {
+                        kill_reason <- "canceled"
+                    } else if (!is.na(qst_sf) && qst_sf == 7L) {
+                        kill_reason <- "paused"
+                    } else if (identical(lres_sf$state, "lost")) {
+                        kill_reason <- "lease_lost"
+                    }
+                }
+            }
             break
         }
 
-        # Physical memory watchdog (summed tree PSS/RSS; require 2 consecutive breaches)
+        # Two-tier physical memory watchdog (0.5 s ticks):
+        #   - immediate termination on 1st tick if tree PSS/RSS >= 115% of eff_mem_limit
+        #   - otherwise terminate after 3 consecutive 0.5 s ticks (1.5 s) above eff_mem_limit
         tree_pids <- pandora_collect_tree_pids(root_pid, pgid, scan_environ = FALSE)
         if (length(tree_pids) > 0L) {
             current_rss_mb <- pandora_read_tree_memory_mb(tree_pids, root_pid = root_pid)
@@ -539,7 +629,7 @@ pandora_run_isolated_step <- function(
             }
             if (eff_mem_limit > 0L && current_rss_mb > eff_mem_limit) {
                 over_mem_ticks <- over_mem_ticks + 1L
-                if (over_mem_ticks >= 2L) {
+                if (current_rss_mb >= (eff_mem_limit * 1.15) || over_mem_ticks >= 3L) {
                     kill_reason <- "memory"
                     break
                 }
@@ -614,6 +704,9 @@ pandora_run_isolated_step <- function(
         }
     }
     .pandora_supervisor_state$active <- NULL
+    if (!is.null(child_tmpdir) && nzchar(child_tmpdir) && dir.exists(child_tmpdir)) {
+        try(unlink(child_tmpdir, recursive = TRUE, force = TRUE), silent = TRUE)
+    }
 
     exit_status <- suppressWarnings(as.integer(tryCatch(proc$get_exit_status(), error = function(e) NA_integer_))[1L])
     total_elapsed_sec <- max(0, proc.time()[["elapsed"]] - started_mono)

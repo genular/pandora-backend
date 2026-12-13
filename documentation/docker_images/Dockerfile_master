@@ -38,6 +38,7 @@ RUN mkdir -p /mnt/data /mnt/usrdata \
         /mnt/runtime/uploads \
         /mnt/runtime/locks \
         /mnt/runtime/extract \
+        /mnt/runtime/tmp \
     && chown -R genular:www-data /mnt/data /mnt/usrdata /mnt/runtime \
     && chmod 2771 /mnt/usrdata \
     && chmod 2770 /mnt/data /mnt/runtime \
@@ -47,7 +48,8 @@ RUN mkdir -p /mnt/data /mnt/usrdata \
         /mnt/runtime/php_sessions \
         /mnt/runtime/uploads \
         /mnt/runtime/locks \
-        /mnt/runtime/extract
+        /mnt/runtime/extract \
+        /mnt/runtime/tmp
 
 ## Lets build and configure PANDORA
 RUN su - genular -s /bin/bash -c 'set -e \
@@ -77,7 +79,7 @@ RUN su - genular -s /bin/bash -c 'set -e \
     && if [ -d /var/www/genular/pandora-backend/server/backend/public/downloads ]; then \
         find /var/www/genular/pandora-backend/server/backend/public/downloads -mindepth 1 ! -name 'index.html' -delete; \
     fi \
-    && rm -f /var/www/html/genular-info.php \
+    && rm -f /var/www/html/genular-info.php /var/www/genular/pandora-backend/Rplots.pdf \
     && mkdir -p /var/lib/php/sessions \
     && chown -hR root:www-data /var/lib/php \
     && chmod 0755 /var/lib/php \
@@ -157,7 +159,7 @@ RUN su - genular -s /bin/bash -c 'set -e \
         sed -i 's/^[[:space:]]*skip-bind-address/# skip-bind-address/' /etc/mysql/mariadb.conf.d/50-server.cnf; \
         sed -i -E 's/^[[:space:]]*#?[[:space:]]*bind-address[[:space:]]*=.*/bind-address\t\t= 127.0.0.1/' /etc/mysql/mariadb.conf.d/50-server.cnf; \
     fi \
-    && chmod 0755 /var/www/genular/pandora-backend/cron/run_slot.sh /var/www/genular/pandora-backend/cron/exec_isolated.sh /var/www/genular/pandora-backend/cron/run_model_worker.R /var/www/genular/pandora-backend/cron/run_preprocess_worker.R \
+    && chmod 0755 /var/www/genular/pandora-backend/cron/run_slot.sh /var/www/genular/pandora-backend/cron/maintenance.sh /var/www/genular/pandora-backend/cron/exec_isolated.sh /var/www/genular/pandora-backend/cron/run_model_worker.R /var/www/genular/pandora-backend/cron/run_preprocess_worker.R \
     && MISSING_R_PKGS="$(/usr/bin/Rscript --vanilla -e 'req <- c("svglite","filelock","irlba","RSpectra","matrixStats","processx"); cat(req[!vapply(req, requireNamespace, logical(1L), quietly = TRUE)], sep = " ")')" \
     && if [ -n "$MISSING_R_PKGS" ]; then \
         if printf ' %s ' "$MISSING_R_PKGS" | grep -q ' svglite '; then \

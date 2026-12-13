@@ -156,16 +156,18 @@ class DatasetQueue {
 				}
 				$index = $tmpCounter;
 				if (isset($selectedPackages[$index])) {
-					$packageID = $selectedPackages[$index]["id"];
-					if (!isset($processedPackages[$packageID])) {
+					$rawPkg = $selectedPackages[$index];
+					$packageID = is_array($rawPkg) ? (int) ($rawPkg["id"] ?? $rawPkg["packageID"] ?? 0) : (int) $rawPkg;
+					if ($packageID > 0 && !isset($processedPackages[$packageID])) {
 						$packages[] = array("packageID" => $packageID, "serverGroup" => $group);
 						$processedPackages[$packageID] = true;
 					}
 				}
 				$index = $totalPackages - $tmpCounter;
 				if (isset($selectedPackages[$index])) {
-					$packageID = $selectedPackages[$index]["id"];
-					if (!isset($processedPackages[$packageID])) {
+					$rawPkg = $selectedPackages[$index];
+					$packageID = is_array($rawPkg) ? (int) ($rawPkg["id"] ?? $rawPkg["packageID"] ?? 0) : (int) $rawPkg;
+					if ($packageID > 0 && !isset($processedPackages[$packageID])) {
 						$packages[] = array("packageID" => $packageID, "serverGroup" => $group);
 						$processedPackages[$packageID] = true;
 					}
@@ -404,8 +406,21 @@ class DatasetQueue {
 		$details = $this->Helpers->castArrayValues($details);
 
 		if (is_array($details)) {
+			$hasActiveQueue = false;
+			foreach ($details as $row) {
+				if (in_array((int) ($row['status'] ?? 0), [1, 3, 4, 8], true)) {
+					$hasActiveQueue = true;
+					break;
+				}
+			}
+			$serverQueueMap = $hasActiveQueue ? TelemetryService::buildServerQueueMap($this->database->pdo) : [];
 			foreach ($details as $idx => $row) {
 				$details[$idx]['progressSummary'] = TelemetryService::summarizeProgressJson($row['progress_json'] ?? null);
+				$qid = isset($row['queueID']) ? (int) $row['queueID'] : 0;
+				$qStatus = isset($row['status']) ? (int) $row['status'] : 0;
+				$details[$idx]['serverQueue'] = (in_array($qStatus, [1, 3, 4, 8], true) && $qid > 0)
+					? ($serverQueueMap[$qid] ?? null)
+					: null;
 			}
 		}
 

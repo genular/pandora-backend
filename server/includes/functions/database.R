@@ -506,7 +506,7 @@ db.apps.getCronJobQueue <- function(data){
             LEFT JOIN users_files users_files_test ON dataset_resamples.ufid_test = users_files_test.id
                  AND users_files_test.uid = dataset_queue.uid
             ## Select datasets that are marked for processing or already processing
-            WHERE dataset_queue.id = ?queueID AND dataset_queue.status IN(3,4,8)
+            WHERE dataset_queue.id = ?queueID AND dataset_queue.status IN(1,3,4,8)
 
             ORDER BY dataset_resamples.samples_total DESC, dataset_resamples.data_source ASC, dataset_resamples.id ASC"
 

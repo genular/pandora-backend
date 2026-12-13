@@ -53,13 +53,16 @@ plots_fviz_eig <- function(inputData, settings, tmp_hash){
     plotData <- fviz_eig(inputData, addlabels = TRUE, ylim = c(0, y_upper), barfill = bar_col, barcolor = bar_col) +
         theme(text = element_text(size = settings$fontSize))
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    p_svg <- pandora_alloc_atomic_svg(resolve_plots_cache_dir(), tmp_hash)
+    on.exit(unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE), add = TRUE)
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    svg_dev <- grDevices::dev.cur()
+    on.exit(if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE), add = TRUE)
     print(plotData)
-    grDevices::dev.off()
+    if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-    return(tmp_path)
+    committed <- pandora_commit_atomic_svg(p_svg, convert_png = FALSE)
+    return(committed$final_svg)
 }
 
  
@@ -117,13 +120,16 @@ plots_fviz_ind_grouped <- function(inputData, dataset, settings, groupingVariabl
     }
 
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    p_svg <- pandora_alloc_atomic_svg(resolve_plots_cache_dir(), tmp_hash)
+    on.exit(unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE), add = TRUE)
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    svg_dev <- grDevices::dev.cur()
+    on.exit(if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE), add = TRUE)
     suppressWarnings(print(plotData))
-    grDevices::dev.off()
+    if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-    return(tmp_path) 
+    committed <- pandora_commit_atomic_svg(p_svg, convert_png = FALSE)
+    return(committed$final_svg) 
 }
 
 
@@ -199,13 +205,16 @@ plots_fviz_biplot_grouped <- function(inputData, dataset, settings, groupingVari
                                     theme(text = element_text(size = settings$fontSize), plot.margin = margin(12, 18, 12, 12, "pt"))
     }
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    p_svg <- pandora_alloc_atomic_svg(resolve_plots_cache_dir(), tmp_hash)
+    on.exit(unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE), add = TRUE)
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    svg_dev <- grDevices::dev.cur()
+    on.exit(if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE), add = TRUE)
     suppressWarnings(print(plotData))
-    grDevices::dev.off()
+    if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-    return(tmp_path) 
+    committed <- pandora_commit_atomic_svg(p_svg, convert_png = FALSE)
+    return(committed$final_svg) 
 }
 
 
@@ -286,13 +295,16 @@ plots_fviz_ind_vars <- function(inputData, choice = "cos2", type = "var", settin
     plotData <- plotData +
         theme(text = element_text(size = settings$fontSize), plot.margin = margin(12, 18, 12, 12, "pt"))
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    p_svg <- pandora_alloc_atomic_svg(resolve_plots_cache_dir(), tmp_hash)
+    on.exit(unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE), add = TRUE)
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    svg_dev <- grDevices::dev.cur()
+    on.exit(if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE), add = TRUE)
     suppressWarnings(print(plotData))
-    grDevices::dev.off()
+    if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-    return(tmp_path)
+    committed <- pandora_commit_atomic_svg(p_svg, convert_png = FALSE)
+    return(committed$final_svg)
 }
 
 ## Plot correlation matrix (with optional top-row cap to avoid hair-thin unreadable strips)
@@ -314,9 +326,11 @@ plots_corrplot <- function(inputData, settings, tmp_hash, max_rows = NULL){
     max_lbl <- max(c(1L, nchar(rownames(mat))), na.rm = TRUE)
     tl_cex <- min(1.0, max(0.38, min(18 / max(nrow(mat), 14), 18 / max(max_lbl, 14))))
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    p_svg <- pandora_alloc_atomic_svg(resolve_plots_cache_dir(), tmp_hash)
+    on.exit(unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE), add = TRUE)
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    svg_dev <- grDevices::dev.cur()
+    on.exit(if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE), add = TRUE)
     corrplot::corrplot(mat, 
             is.corr = FALSE,
             title = title_txt,
@@ -328,9 +342,10 @@ plots_corrplot <- function(inputData, settings, tmp_hash, max_rows = NULL){
             addgrid.col = "transparent",
             col = grDevices::colorRampPalette(rev(RColorBrewer::brewer.pal(11, "RdBu")))(colors_num)
         )
-    grDevices::dev.off()
+    if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-    return(tmp_path)
+    committed <- pandora_commit_atomic_svg(p_svg, convert_png = FALSE)
+    return(committed$final_svg)
 }
 
 plots_fviz_cos2 <- function(inputData, choice = "var", settings, tmp_hash, axes = NULL, top = NULL){
@@ -355,13 +370,16 @@ plots_fviz_cos2 <- function(inputData, choice = "var", settings, tmp_hash, axes 
         theme(text = element_text(size = settings$fontSize), plot.margin = margin(12, 18, 12, 12, "pt")) +
         coord_flip()
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    p_svg <- pandora_alloc_atomic_svg(resolve_plots_cache_dir(), tmp_hash)
+    on.exit(unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE), add = TRUE)
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    svg_dev <- grDevices::dev.cur()
+    on.exit(if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE), add = TRUE)
     print(plotData)
-    grDevices::dev.off()
+    if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-    return(tmp_path)
+    committed <- pandora_commit_atomic_svg(p_svg, convert_png = FALSE)
+    return(committed$final_svg)
 }
 
 plots_fviz_contrib <- function(inputData, choice, axes, top, settings, tmp_hash){
@@ -379,11 +397,14 @@ plots_fviz_contrib <- function(inputData, choice, axes, top, settings, tmp_hash)
         theme(text = element_text(size = settings$fontSize), plot.margin = margin(12, 18, 12, 12, "pt")) +
         coord_flip()
 
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = resolve_plots_cache_dir(), fileext = ".svg")
-    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(tmp_path, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
-    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    p_svg <- pandora_alloc_atomic_svg(resolve_plots_cache_dir(), tmp_hash)
+    on.exit(unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE), add = TRUE)
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, family = "Arial", bg = "white") else grDevices::svg(p_svg$tmp_svg, width = settings$plot_size * settings$aspect_ratio, height = settings$plot_size, pointsize = 12, onefile = TRUE, family = "Arial", bg = "white", antialias = "default")
+    svg_dev <- grDevices::dev.cur()
+    on.exit(if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE), add = TRUE)
     print(plotData)
-    grDevices::dev.off()
+    if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-    return(tmp_path)
+    committed <- pandora_commit_atomic_svg(p_svg, convert_png = FALSE)
+    return(committed$final_svg)
 }

@@ -91,15 +91,43 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
             tempdir(check = TRUE)
         }
         resp_cache_path <- file.path(cache_dir, paste0("model_summary_mc_resp_v4_", plot_unique_hash[["saveObjectHash"]], ".rds"))
-        if (isTRUE(force_refresh)) {
-            if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
-        } else if (file.exists(resp_cache_path)) {
+        try_serve_cached_ms_mc <- function() {
+            if (!file.exists(resp_cache_path)) {
+                return(NULL)
+            }
             resp_check <- tryCatch(readRDS(resp_cache_path), error = function(e) NULL)
             if (is.list(resp_check) && isTRUE(resp_check$success)) {
+                if (is.list(resp_check$message)) {
+                    soh <- resp_check$message$saveObjectHash
+                    if (is.character(soh) && length(soh) == 1L && !is.na(soh) && nzchar(soh)) {
+                        rdata_p <- file.path(cache_dir, paste0(soh, ".Rdata"))
+                        if (file.exists(rdata_p)) {
+                            try(pandora_register_temp_artifact(req$uid, rdata_p, "application/octet-stream", soh), silent = TRUE)
+                        }
+                    }
+                }
+                return(resp_check)
+            }
+            NULL
+        }
+        if (!isTRUE(force_refresh)) {
+            resp_check <- try_serve_cached_ms_mc()
+            if (!is.null(resp_check)) {
                 print("==> Serving multi-class model summary response from cache")
                 return(resp_check)
             }
         }
+
+        run_ms_mc_cold <- function() {
+            if (isTRUE(force_refresh)) {
+                if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
+            } else {
+                resp_check <- try_serve_cached_ms_mc()
+                if (!is.null(resp_check)) {
+                    print("==> Serving multi-class model summary response from cache (post-lock)")
+                    return(resp_check)
+                }
+            }
 
         ## 1st - Get all saved models for selected IDs
         modelsDetails <- db.apps.getModelsDetailsData(modelsIDs)
@@ -1176,5 +1204,8 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
             tryCatch(atomicSaveRDS(final_response, resp_cache_path), error = function(e) NULL)
         }
         return(final_response)
+        }
+
+        return(pandora_with_cache_lock(paste0("model_summary_mc:", plot_unique_hash[["saveObjectHash"]]), run_ms_mc_cold()))
     }
 )

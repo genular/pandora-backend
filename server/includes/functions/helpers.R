@@ -247,6 +247,67 @@ pandora_read_meminfo_kb <- function(field) {
     suppressWarnings(as.numeric(gsub("[^0-9]", "", hit[1L])))
 }
 
+.pandora_page_size_bytes <- local({
+    ps <- tryCatch(
+        suppressWarnings(as.numeric(system2("getconf", "PAGESIZE", stdout = TRUE, stderr = FALSE)[1L])),
+        error = function(e) NA_real_
+    )
+    if (length(ps) == 1L && is.finite(ps) && ps >= 512) ps else 4096
+})
+
+pandora_read_self_rss_mb <- function() {
+    if (!file.exists("/proc/self/statm")) {
+        return(NA_real_)
+    }
+    ln <- tryCatch(readLines("/proc/self/statm", n = 1L, warn = FALSE), error = function(e) character(0))
+    if (length(ln) < 1L || !nzchar(ln[1L])) {
+        return(NA_real_)
+    }
+    parts <- strsplit(trimws(ln[1L]), "\\s+", perl = TRUE)[[1L]]
+    if (length(parts) < 2L) {
+        return(NA_real_)
+    }
+    resident_pages <- suppressWarnings(as.numeric(parts[2L]))
+    if (!is.finite(resident_pages) || resident_pages < 0) {
+        return(NA_real_)
+    }
+    (resident_pages * .pandora_page_size_bytes) / 1048576
+}
+
+pandora_effective_ram_gib <- function() {
+    mem_kb <- pandora_read_meminfo_kb("MemTotal")
+    candidates <- numeric(0)
+    if (is.finite(mem_kb) && mem_kb > 0) {
+        candidates <- c(candidates, mem_kb * 1024)
+    }
+    for (cg_file in c("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes")) {
+        if (file.exists(cg_file)) {
+            raw_cg <- tryCatch(trimws(readLines(cg_file, n = 1L, warn = FALSE)[1L]), error = function(e) "")
+            if (nzchar(raw_cg) && !identical(raw_cg, "max")) {
+                cg_b <- suppressWarnings(as.numeric(raw_cg))
+                if (is.finite(cg_b) && cg_b > 0 && cg_b < 1e15) {
+                    candidates <- c(candidates, cg_b)
+                }
+            }
+        }
+    }
+    if (length(candidates) == 0L) {
+        return(NA_real_)
+    }
+    min(candidates) / (1024^3)
+}
+
+pandora_max_psock_cores <- function() {
+    ram_gib <- pandora_effective_ram_gib()
+    ram_cap <- if (is.finite(ram_gib) && ram_gib <= 20) 2L else 4L
+    env_max <- suppressWarnings(as.integer(Sys.getenv("PANDORA_MAX_CORES", unset = ""))[1L])
+    if (!is.na(env_max) && env_max >= 1L) {
+        as.integer(min(env_max, ram_cap))
+    } else {
+        as.integer(ram_cap)
+    }
+}
+
 getUseableFreeMemory <- function(basePoint = 1000, systemReserved = 2000000){
     systemReserved <-  round((systemReserved  / basePoint), digits = 0)
 
@@ -601,18 +662,12 @@ round_df <- function(df, digits) {
 #' @param R data
 #' @return text
 convertToString <- function(inputData){
-    width <- getOption("width")
-    digits <- getOption("digits")
-
-    options(width = 500)
-    options(digits = 10)
+    old_opts <- options(width = 500, digits = 10)
+    on.exit(options(old_opts), add = TRUE)
 
     text_output <- R.utils::captureOutput(print(inputData, width = 500, digits = 10))
     text_output <- paste(text_output, collapse="\n")
     text_output <- toString(RCurl::base64Encode(text_output, "txt"))
-
-    options(width = width)
-    options(digits = digits)
 
     return(text_output)
 }
@@ -766,11 +821,15 @@ executeSystemCommand <- function(cmd_string, time_out = 300){
     return(cmd_out_status)
 }
 
-convertSVGtoPNG <- function(tmp_path, dpi = 150) {
+convertSVGtoPNG <- function(tmp_path, dpi = 150, out_path = NULL) {
     if (is.null(tmp_path) || isFALSE(tmp_path) || is.na(tmp_path) || !file.exists(tmp_path)) {
         return(NULL)
     }
-    tmp_path_png <- sub("\\.svg$", ".png", tmp_path, ignore.case = TRUE)
+    tmp_path_png <- if (!is.null(out_path) && is.character(out_path) && length(out_path) == 1L && !is.na(out_path) && nzchar(out_path)) {
+        out_path
+    } else {
+        sub("\\.svg$", ".png", tmp_path, ignore.case = TRUE)
+    }
     rsvg_bin <- Sys.which("rsvg-convert")
     if (!nzchar(rsvg_bin)) {
         message("==> Error during SVG to PNG conversion: rsvg-convert not found on PATH")
@@ -813,6 +872,96 @@ convertSVGtoPNG <- function(tmp_path, dpi = 150) {
     })
 
     return(png_data)
+}
+
+#' @title pandora_alloc_atomic_svg
+#' @description Allocates PID+random-scoped staging (.tmp.) and final SVG/PNG cache paths
+#' so getPreviouslySavedResponse() ignores in-flight plots until atomic rename completes.
+pandora_alloc_atomic_svg <- function(cache_dir, hash, prefix = "") {
+    if (is.null(cache_dir) || !is.character(cache_dir) || length(cache_dir) != 1L || is.na(cache_dir) || !nzchar(cache_dir)) {
+        cache_dir <- resolve_plots_cache_dir()
+    }
+    if (!dir.exists(cache_dir)) {
+        create_directory(cache_dir)
+    }
+    hash_str <- if (is.null(hash) || length(hash) == 0L || is.na(hash[1L])) "plot" else as.character(hash[1L])
+    prefix_str <- if (is.null(prefix) || length(prefix) == 0L || is.na(prefix[1L])) "" else as.character(prefix[1L])
+    tok <- sprintf("%d_%s", Sys.getpid(), paste(sample(c(0:9, letters[1:6]), 8L, replace = TRUE), collapse = ""))
+    final_svg <- file.path(cache_dir, paste0(prefix_str, hash_str, "_", tok, ".svg"))
+    tmp_svg <- paste0(final_svg, ".tmp.", tok, ".svg")
+    final_png <- sub("\\.svg$", ".png", final_svg)
+    tmp_png <- paste0(final_png, ".tmp.", tok, ".png")
+    list(
+        tok = tok,
+        final_svg = final_svg,
+        tmp_svg = tmp_svg,
+        final_png = final_png,
+        tmp_png = tmp_png
+    )
+}
+
+#' @title pandora_commit_atomic_svg
+#' @description Optionally converts staged tmp_svg -> tmp_png, promotes tmp_png -> final_png BEFORE
+#' promoting tmp_svg -> final_svg, and guarantees cleanup of any leftover .tmp. artifacts on error.
+pandora_commit_atomic_svg <- function(paths, convert_png = FALSE, convert_fn = convertSVGtoPNG) {
+    if (is.null(paths) || !is.list(paths)) {
+        return(list(final_svg = NULL, final_png = NULL, png_b64 = NULL))
+    }
+    on.exit({
+        unlink(c(paths$tmp_svg, paths$tmp_png), force = TRUE)
+    }, add = TRUE)
+
+    if (is.null(paths$tmp_svg) || !file.exists(paths$tmp_svg)) {
+        return(list(final_svg = NULL, final_png = NULL, png_b64 = NULL))
+    }
+    svg_sz <- file.info(paths$tmp_svg)$size
+    if (is.na(svg_sz) || svg_sz <= 0) {
+        return(list(final_svg = NULL, final_png = NULL, png_b64 = NULL))
+    }
+
+    committed_png <- NULL
+    png_b64 <- NULL
+    if (isTRUE(convert_png) && is.function(convert_fn)) {
+        png_b64 <- tryCatch({
+            fn_args <- names(formals(convert_fn))
+            if (!is.null(fn_args) && ("out_path" %in% fn_args || "..." %in% fn_args)) {
+                convert_fn(paths$tmp_svg, out_path = paths$tmp_png)
+            } else {
+                res_png <- convert_fn(paths$tmp_svg)
+                auto_png <- sub("\\.svg$", ".png", paths$tmp_svg, ignore.case = TRUE)
+                if (!identical(auto_png, paths$tmp_png) && file.exists(auto_png)) {
+                    invisible(file.rename(auto_png, paths$tmp_png))
+                }
+                res_png
+            }
+        }, error = function(e) NULL)
+
+        if (file.exists(paths$tmp_png)) {
+            png_sz <- file.info(paths$tmp_png)$size
+            if (!is.na(png_sz) && png_sz > 0) {
+                invisible(try(suppressWarnings(Sys.chmod(paths$tmp_png, mode = "0660", use_umask = FALSE)), silent = TRUE))
+                if (isTRUE(file.rename(paths$tmp_png, paths$final_png))) {
+                    invisible(try(suppressWarnings(Sys.chmod(paths$final_png, mode = "0660", use_umask = FALSE)), silent = TRUE))
+                    committed_png <- paths$final_png
+                }
+            }
+        }
+    }
+
+    invisible(try(suppressWarnings(Sys.chmod(paths$tmp_svg, mode = "0660", use_umask = FALSE)), silent = TRUE))
+    if (!isTRUE(file.rename(paths$tmp_svg, paths$final_svg))) {
+        if (!is.null(committed_png) && file.exists(committed_png)) {
+            invisible(unlink(committed_png, force = TRUE))
+        }
+        stop(paste0("pandora_commit_atomic_svg: failed to rename temp SVG to ", paths$final_svg))
+    }
+    invisible(try(suppressWarnings(Sys.chmod(paths$final_svg, mode = "0660", use_umask = FALSE)), silent = TRUE))
+
+    list(
+        final_svg = paths$final_svg,
+        final_png = committed_png,
+        png_b64 = png_b64
+    )
 }
 
 ## This function is used to generated SVG string from path
@@ -1109,16 +1258,16 @@ safe_access <- function(data, ...) {
 #' @description Serializes concurrent cold cache computation across workers using filelock
 #' @param lock_key character key uniquely identifying the cached artifact/request
 #' @param expr expression evaluated lazily in the caller frame after lock acquisition
-#' @param timeout_ms integer lock wait timeout in milliseconds (default 60000L)
+#' @param timeout_ms integer lock wait timeout in milliseconds (default 180000L)
 #' @return value of expr
-pandora_with_cache_lock <- function(lock_key, expr, timeout_ms = 60000L) {
+pandora_with_cache_lock <- function(lock_key, expr, timeout_ms = 180000L) {
     key_str <- as.character(lock_key)[1L]
     if (length(key_str) != 1L || is.na(key_str) || !nzchar(key_str)) {
         key_str <- "default"
     }
     timeout_int <- suppressWarnings(as.integer(timeout_ms)[1L])
     if (length(timeout_int) != 1L || is.na(timeout_int) || timeout_int < 0L) {
-        timeout_int <- 60000L
+        timeout_int <- 180000L
     }
     if (requireNamespace("filelock", quietly = TRUE)) {
         base_dir <- if (base::exists("TEMP_DIR", inherits = TRUE)) base::get("TEMP_DIR", inherits = TRUE) else tempdir()

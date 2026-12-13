@@ -106,14 +106,17 @@ pandora_interp_base_theme <- function(st) {
 
 pandora_interp_save_svg <- function(plot_obj, st, tmp_hash, width_mult = 1.0, height_mult = 1.0) {
     cache_dir <- if (exists("resolve_plots_cache_dir", mode = "function")) resolve_plots_cache_dir() else tempdir(check = TRUE)
-    tmp_path <- tempfile(pattern = tmp_hash, tmpdir = cache_dir, fileext = ".svg")
+    p_svg <- pandora_alloc_atomic_svg(cache_dir, tmp_hash)
+    on.exit(unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE), add = TRUE)
     w_in <- max(5, min(36, st$plotSize * st$aspectRatio * width_mult))
     h_in <- max(4.5, min(36, st$plotSize * height_mult))
-    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(tmp_path, width = w_in, height = h_in, pointsize = 12, family = "sans", bg = "white") else grDevices::svg(tmp_path, width = w_in, height = h_in, pointsize = 12, onefile = TRUE, family = "sans", bg = "white", antialias = "default")
-    on.exit(if (grDevices::dev.cur() > 1L) grDevices::dev.off(), add = TRUE)
+    if (exists("pandora_open_svg", mode = "function")) pandora_open_svg(p_svg$tmp_svg, width = w_in, height = h_in, pointsize = 12, family = "sans", bg = "white") else grDevices::svg(p_svg$tmp_svg, width = w_in, height = h_in, pointsize = 12, onefile = TRUE, family = "sans", bg = "white", antialias = "default")
+    svg_dev <- grDevices::dev.cur()
+    on.exit(if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE), add = TRUE)
     suppressWarnings(print(plot_obj))
-    grDevices::dev.off()
-    tmp_path
+    if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
+    committed <- pandora_commit_atomic_svg(p_svg, convert_png = FALSE)
+    committed$final_svg
 }
 
 # ------------------------------------------------------------------------------

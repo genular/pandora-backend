@@ -87,7 +87,13 @@ calculate_tsne <- function(dataset, settings, fileHeader, removeGroups = TRUE){
     detected_cores <- parallel::detectCores(logical = FALSE)
     if (is.na(detected_cores) || detected_cores < 1L) detected_cores <- 1L
     env_max_cores <- suppressWarnings(as.integer(Sys.getenv("PANDORA_MAX_CORES", unset = "")))
-    cpu_cores <- if (!is.na(env_max_cores) && env_max_cores >= 1L) min(detected_cores, env_max_cores) else detected_cores
+    cpu_cores <- if (!is.na(env_max_cores) && env_max_cores >= 1L) {
+        min(detected_cores, env_max_cores)
+    } else if (exists("pandora_max_psock_cores", mode = "function")) {
+        min(detected_cores, pandora_max_psock_cores())
+    } else {
+        min(detected_cores, 4L)
+    }
     message(paste("==> Using CPU cores:", cpu_cores))
     
     info.norm <- dataset
@@ -1598,19 +1604,46 @@ auto_simon_ml <- function(dataset_ml, settings, manage_cluster = TRUE) {
     min_cls_tr <- min(cls_counts_tr[cls_counts_tr > 0])
     cv_folds <- max(2L, min(5L, as.integer(min_cls_tr)))
 
+    old_rng_threads <- options(ranger.num.threads = 1L)
+    on.exit(options(old_rng_threads), add = TRUE)
+
     if (isTRUE(manage_cluster)) {
         detected_cores <- parallel::detectCores(logical = TRUE)
         if (is.na(detected_cores) || detected_cores < 2L) detected_cores <- 2L
-        env_max_cores <- suppressWarnings(as.integer(Sys.getenv("PANDORA_MAX_CORES", unset = "")))
-        worker_cores <- max(1L, detected_cores - 1L)
-        if (!is.na(env_max_cores) && env_max_cores >= 1L) {
-            worker_cores <- min(worker_cores, env_max_cores)
+        max_allowed <- if (exists("pandora_max_psock_cores", mode = "function")) {
+            pandora_max_psock_cores()
+        } else {
+            env_mc <- suppressWarnings(as.integer(Sys.getenv("PANDORA_MAX_CORES", unset = ""))[1L])
+            if (!is.na(env_mc) && env_mc >= 1L) min(env_mc, 2L) else 2L
         }
+        worker_cores <- min(max(1L, detected_cores - 1L), max_allowed)
 
         cl <- NULL
         if (worker_cores > 1L) {
-            cl <- parallel::makePSOCKcluster(worker_cores)
-            doParallel::registerDoParallel(cl)
+            cl <- tryCatch(parallel::makePSOCKcluster(worker_cores), error = function(e) NULL)
+            if (!is.null(cl)) {
+                try(parallel::clusterEvalQ(cl, {
+                    Sys.setenv(
+                        OMP_NUM_THREADS = "1",
+                        OPENBLAS_NUM_THREADS = "1",
+                        MKL_NUM_THREADS = "1",
+                        R_DATATABLE_NUM_THREADS = "1"
+                    )
+                    if (requireNamespace("data.table", quietly = TRUE)) {
+                        try(data.table::setDTthreads(1L), silent = TRUE)
+                    }
+                    options(
+                        ranger.num.threads = 1L,
+                        device = function(...) {
+                            dots <- list(...)
+                            dots$file <- NULL
+                            do.call(grDevices::pdf, c(list(file = NULL), dots))
+                        }
+                    )
+                    NULL
+                }), silent = TRUE)
+                doParallel::registerDoParallel(cl)
+            }
         }
         on.exit({
             if (!is.null(cl)) {
@@ -1644,12 +1677,19 @@ auto_simon_ml <- function(dataset_ml, settings, manage_cluster = TRUE) {
                         caret::multiClassSummary
                 )
 
+                extra_train_args <- list()
+                if (identical(model_name, "ranger")) {
+                    extra_train_args$num.threads <- 1L
+                } else if (grepl("^xgb", model_name)) {
+                    extra_train_args$nthread <- 1L
+                }
+
                 use_wrapped <- length(pp_split$assay_all) > 0L && exists("pandoraCaretWrap", mode = "function")
                 if (use_wrapped) {
                     orig_info <- tryCatch(caret::getModelInfo(model_name, regex = FALSE)[[1L]], error = function(e) NULL)
                     if (!is.null(orig_info)) {
                         wrapped_spec <- pandoraCaretWrap(orig_info, pp_split)
-                        trained_model <- caret::train(
+                        trained_model <- do.call(caret::train, c(list(
                             train_formula,
                             data = trainData,
                             method = wrapped_spec,
@@ -1657,9 +1697,9 @@ auto_simon_ml <- function(dataset_ml, settings, manage_cluster = TRUE) {
                             metric = train_metric,
                             preProcess = NULL,
                             na.action = stats::na.pass
-                        )
+                        ), extra_train_args))
                     } else {
-                        trained_model <- caret::train(
+                        trained_model <- do.call(caret::train, c(list(
                             train_formula,
                             data = trainData,
                             method = model_name,
@@ -1667,10 +1707,10 @@ auto_simon_ml <- function(dataset_ml, settings, manage_cluster = TRUE) {
                             metric = train_metric,
                             preProcess = pp_split$caret_all,
                             na.action = stats::na.pass
-                        )
+                        ), extra_train_args))
                     }
                 } else {
-                    trained_model <- caret::train(
+                    trained_model <- do.call(caret::train, c(list(
                         train_formula,
                         data = trainData,
                         method = model_name,
@@ -1678,7 +1718,7 @@ auto_simon_ml <- function(dataset_ml, settings, manage_cluster = TRUE) {
                         metric = train_metric,
                         preProcess = pp_split$caret_all,
                         na.action = stats::na.pass
-                    )
+                    ), extra_train_args))
                 }
                 
                 predictions <- predict(trained_model, newdata = testData, na.action = stats::na.pass)
@@ -1843,15 +1883,39 @@ pick_best_cluster_simon <- function(dataset, tsne_clust, tsne_calc, settings) {
     # Hoist a single shared PSOCK cluster across all candidate Louvain clusterings
     detected_cores <- parallel::detectCores(logical = TRUE)
     if (is.na(detected_cores) || detected_cores < 2L) detected_cores <- 2L
-    env_max_cores <- suppressWarnings(as.integer(Sys.getenv("PANDORA_MAX_CORES", unset = "")))
-    worker_cores <- min(4L, max(1L, detected_cores - 1L))
-    if (!is.na(env_max_cores) && env_max_cores >= 1L) {
-        worker_cores <- min(worker_cores, env_max_cores)
+    max_allowed <- if (exists("pandora_max_psock_cores", mode = "function")) {
+        pandora_max_psock_cores()
+    } else {
+        env_mc <- suppressWarnings(as.integer(Sys.getenv("PANDORA_MAX_CORES", unset = ""))[1L])
+        if (!is.na(env_mc) && env_mc >= 1L) min(env_mc, 2L) else 2L
     }
+    worker_cores <- min(max(1L, detected_cores - 1L), max_allowed)
     shared_cl <- NULL
     if (worker_cores > 1L) {
         shared_cl <- tryCatch(parallel::makePSOCKcluster(worker_cores), error = function(e) NULL)
-        if (!is.null(shared_cl)) doParallel::registerDoParallel(shared_cl)
+        if (!is.null(shared_cl)) {
+            try(parallel::clusterEvalQ(shared_cl, {
+                Sys.setenv(
+                    OMP_NUM_THREADS = "1",
+                    OPENBLAS_NUM_THREADS = "1",
+                    MKL_NUM_THREADS = "1",
+                    R_DATATABLE_NUM_THREADS = "1"
+                )
+                if (requireNamespace("data.table", quietly = TRUE)) {
+                    try(data.table::setDTthreads(1L), silent = TRUE)
+                }
+                options(
+                    ranger.num.threads = 1L,
+                    device = function(...) {
+                        dots <- list(...)
+                        dots$file <- NULL
+                        do.call(grDevices::pdf, c(list(file = NULL), dots))
+                    }
+                )
+                NULL
+            }), silent = TRUE)
+            doParallel::registerDoParallel(shared_cl)
+        }
     }
     on.exit({
         if (!is.null(shared_cl)) {

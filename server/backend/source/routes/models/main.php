@@ -133,6 +133,13 @@ $app->get('/backend/queue/exploration/list', function (Request $request, Respons
 		$queueDetails = $DatasetQueue->getDetailsByID($queueID, $effectiveOwnerUid);
 
 		if ($queueDetails !== false) {
+			$qExploreStatus = isset($queueDetails["status"]) ? (int) $queueDetails["status"] : 0;
+			if (in_array($qExploreStatus, [1, 3, 4, 8], true)) {
+				$sqMap = \PANDORA\Models\TelemetryService::buildServerQueueMap($this->get('Medoo\Medoo')->pdo);
+				$queueDetails["serverQueue"] = $sqMap[(int) $queueID] ?? null;
+			} else {
+				$queueDetails["serverQueue"] = null;
+			}
 			$DatasetResamplesMappings = $this->get('PANDORA\Dataset\DatasetResamplesMappings');
 			$queueDetails["outcomeMappings"] =  $DatasetResamplesMappings->getMappingsForQueue($queueID);
 
@@ -492,6 +499,7 @@ $app->get('/backend/queue/details', function (Request $request, Response $respon
 
 	/** @var \PANDORA\System\AdminService $AdminService */
 	$AdminService = $this->get('PANDORA\System\AdminService');
+	$serverQueueMapCache = null;
 
 	foreach ($queueIDs as $rawQueueID) {
 		$queueID = intval($rawQueueID);
@@ -597,10 +605,20 @@ $app->get('/backend/queue/details', function (Request $request, Response $respon
 				$imbalanceSampling = "none";
 			}
 
+			$qDetailStatus = intval($queueDetails["status"] ?? 0);
+			$detailServerQueue = null;
+			if (in_array($qDetailStatus, [1, 3, 4, 8], true)) {
+				if ($serverQueueMapCache === null) {
+					$serverQueueMapCache = \PANDORA\Models\TelemetryService::buildServerQueueMap($this->get('Medoo\Medoo')->pdo);
+				}
+				$detailServerQueue = $serverQueueMapCache[$queueID] ?? null;
+			}
+
 			$queueSummaries[$queueID] = [
 				"queueID" => $queueID,
 				"queueName" => (string) ($queueDetails["queueName"] ?? ""),
-				"status" => intval($queueDetails["status"] ?? 0),
+				"status" => $qDetailStatus,
+				"serverQueue" => $detailServerQueue,
 				"created" => $queueDetails["created"] ?? null,
 				"updated" => $queueDetails["updated"] ?? null,
 				"queueProcessingTime" => intval($queueDetails["queueProcessingTime"] ?? 0),

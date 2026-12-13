@@ -531,7 +531,8 @@ echo "Installation of advanced dependencies START"
 	    /mnt/runtime/php_sessions \
 	    /mnt/runtime/uploads \
 	    /mnt/runtime/locks \
-	    /mnt/runtime/extract
+	    /mnt/runtime/extract \
+	    /mnt/runtime/tmp
 	chown -hR genular:www-data /mnt/data /mnt/usrdata /mnt/runtime
 	chmod 2771 /mnt/usrdata
 	chmod 2770 /mnt/data /mnt/runtime \
@@ -541,7 +542,8 @@ echo "Installation of advanced dependencies START"
 	    /mnt/runtime/php_sessions \
 	    /mnt/runtime/uploads \
 	    /mnt/runtime/locks \
-	    /mnt/runtime/extract
+	    /mnt/runtime/extract \
+	    /mnt/runtime/tmp
 
 __EOS__
 )
