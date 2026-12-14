@@ -51,6 +51,15 @@ default:
         # Optional private scratch/runtime directory outside /tmp (e.g. /mnt/runtime or
         # /var/www/genular/pandora-backend/runtime, mode 2770); defaults to <dirname(data_path)>/runtime
         runtime_path: ""
+        # Free-bytes-driven ENOSPC circuit breaker and LRU cache budgets (env overrides:
+        # PANDORA_DISK_MIN_FREE_WARN_MB, PANDORA_DISK_MIN_FREE_CRITICAL_MB,
+        # PANDORA_PLOTS_CACHE_MAX_MB, PANDORA_EXTRACT_CACHE_MAX_MB, PANDORA_PHP_CACHE_MAX_MB)
+        limits:
+            disk_min_free_warn_mb: 5120
+            disk_min_free_critical_mb: 2048
+            plots_cache_max_mb: 8192
+            extract_cache_max_mb: 4096
+            php_cache_max_mb: 512
         s3:
             key: PLACEHOLDER # Example: "OPERNifgfgdMYUQhVZo"
             secret: PLACEHOLDER # Example: "IYTydVkuCrdfgfdggnEXMOlbibuxJdaAfowLTWQH"

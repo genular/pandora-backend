@@ -55,12 +55,24 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
             settings$selectedOutcomeOptionsIDs <- c(0)
         }
 
+        panel <- tolower(trimws(as.character(settings$panel %||% "all")[1L]))
+        if (is.na(panel) || !nzchar(panel)) {
+            panel <- "all"
+        }
+        panel_slug <- tolower(gsub("[^a-z0-9_-]+", "_", panel))
+        if (!nzchar(panel_slug)) panel_slug <- "all"
+        if (nchar(panel_slug) > 48L) {
+            panel_slug <- paste0(substr(panel_slug, 1L, 24L), "_", substr(digest::digest(panel, algo = "md5", serialize = FALSE), 1L, 12L))
+        }
+        render_pub_plots <- !identical(panel, "interactive")
+
         force_refresh <- isTRUE(if (is.list(settings)) settings$forceRefresh else FALSE) ||
             isTRUE(if ("forceRefresh" %in% names(args)) args$forceRefresh else FALSE) ||
             identical(tolower(trimws(as.character(if ("forceRefresh" %in% names(args)) args$forceRefresh else "")[1])), "true")
         settings_for_hash <- settings
         if (is.list(settings_for_hash)) {
             settings_for_hash$forceRefresh <- NULL
+            settings_for_hash$panel <- NULL
         }
         settings_hash_str <- jsonlite::toJSON(settings_for_hash, auto_unbox = TRUE, null = "null")
         norm_model_ids <- paste(sort(suppressWarnings(as.integer(unlist(modelsIDs)))), collapse = ",")
@@ -80,7 +92,7 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
                 pr_curves = list(),
                 pr_comparison = list()
             ),
-            saveObjectHash = pandora_make_scoped_hash(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_exploration_modelsummary_v4"), uid = req$uid, hex_len = 32L)
+            saveObjectHash = pandora_make_scoped_hash(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_exploration_modelsummary_v5"), uid = req$uid, hex_len = 32L)
         )
 
         cache_dir <- if (exists("resolve_plots_cache_dir", mode = "function")) {
@@ -90,7 +102,7 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
         } else {
             tempdir(check = TRUE)
         }
-        resp_cache_path <- file.path(cache_dir, paste0("model_summary_mc_resp_v4_", plot_unique_hash[["saveObjectHash"]], ".rds"))
+        resp_cache_path <- file.path(cache_dir, paste0("model_summary_mc_resp_v5_", plot_unique_hash[["saveObjectHash"]], "_", panel_slug, ".rds"))
         try_serve_cached_ms_mc <- function() {
             if (!file.exists(resp_cache_path)) {
                 return(NULL)
@@ -98,6 +110,10 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
             resp_check <- tryCatch(readRDS(resp_cache_path), error = function(e) NULL)
             if (is.list(resp_check) && isTRUE(resp_check$success)) {
                 if (is.list(resp_check$message)) {
+                    if (exists("pandora_verify_response_assets", mode = "function") &&
+                        !isTRUE(pandora_verify_response_assets(resp_check$message, cache_dir = cache_dir))) {
+                        return(NULL)
+                    }
                     soh <- resp_check$message$saveObjectHash
                     if (is.character(soh) && length(soh) == 1L && !is.na(soh) && nzchar(soh)) {
                         rdata_p <- file.path(cache_dir, paste0(soh, ".Rdata"))
@@ -118,6 +134,23 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
             }
         }
 
+        render_ms_slot <- function(h_val, render_fn) {
+            if (!isTRUE(render_pub_plots)) {
+                return(NULL)
+            }
+            if (!isTRUE(force_refresh)) {
+                existing <- pandora_existing_plot_asset_ref(h_val, cache_dir = cache_dir, require_png = TRUE)
+                if (!is.null(existing)) {
+                    return(existing)
+                }
+            }
+            tmp_p <- tryCatch(render_fn(), error = function(e) FALSE)
+            if (isFALSE(tmp_p) || is.null(tmp_p) || !is.character(tmp_p) || !file.exists(tmp_p)) {
+                return(FALSE)
+            }
+            pandora_publish_plot_asset(tmp_p, asset_hash = h_val, convert_png = TRUE, cache_dir = cache_dir, force_png = isTRUE(force_refresh))
+        }
+
         run_ms_mc_cold <- function() {
             if (isTRUE(force_refresh)) {
                 if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
@@ -128,6 +161,9 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
                     return(resp_check)
                 }
             }
+
+            res.data$panel <- panel
+            res.data$publicationReady <- isTRUE(render_pub_plots)
 
         ## 1st - Get all saved models for selected IDs
         modelsDetails <- db.apps.getModelsDetailsData(modelsIDs)
@@ -263,14 +299,14 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
 
                         sub_tr <- sprintf("Training CV - RMSE=%.3f, MAE=%.3f, R^2=%.3f, r=%.3f, rho=%.3f", m_tr$RMSE, m_tr$MAE, m_tr$Rsquared, m_tr$PearsonR, m_tr$SpearmanRho)
                         h_op <- digest::digest(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_reg_tr_op_", method), algo = "md5", serialize = FALSE)
-                        p_op <- tryCatch(plot_regression_obs_pred(tr_df, m_tr_row, paste0("Observed vs. Predicted - ", method), sub_tr, settings, h_op), error = function(e) FALSE)
-                        res.data$training$obs_pred[[method]] <- if (!isFALSE(p_op) && file.exists(p_op)) optimizeSVGFile(p_op) else FALSE
-                        res.data$training$obs_pred_png[[method]] <- if (!isFALSE(p_op) && file.exists(p_op)) convertSVGtoPNG(p_op) else FALSE
+                        ref_op <- render_ms_slot(h_op, function() plot_regression_obs_pred(tr_df, m_tr_row, paste0("Observed vs. Predicted - ", method), sub_tr, settings, h_op))
+                        res.data$training$obs_pred[[method]] <- ref_op
+                        res.data$training$obs_pred_png[[method]] <- ref_op
 
                         h_rs <- digest::digest(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_reg_tr_res_", method), algo = "md5", serialize = FALSE)
-                        p_rs <- tryCatch(plot_regression_residuals(tr_df, paste0("Residuals vs. Predicted - ", method), sub_tr, settings, h_rs), error = function(e) FALSE)
-                        res.data$training$residuals_pred[[method]] <- if (!isFALSE(p_rs) && file.exists(p_rs)) optimizeSVGFile(p_rs) else FALSE
-                        res.data$training$residuals_pred_png[[method]] <- if (!isFALSE(p_rs) && file.exists(p_rs)) convertSVGtoPNG(p_rs) else FALSE
+                        ref_rs <- render_ms_slot(h_rs, function() plot_regression_residuals(tr_df, paste0("Residuals vs. Predicted - ", method), sub_tr, settings, h_rs))
+                        res.data$training$residuals_pred[[method]] <- ref_rs
+                        res.data$training$residuals_pred_png[[method]] <- ref_rs
                     }
                 }
 
@@ -301,14 +337,14 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
 
                         sub_te <- sprintf("Testing set - RMSE=%.3f, MAE=%.3f, R^2=%.3f, r=%.3f, rho=%.3f", m_te$RMSE, m_te$MAE, m_te$Rsquared, m_te$PearsonR, m_te$SpearmanRho)
                         h_op <- digest::digest(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_reg_te_op_", method), algo = "md5", serialize = FALSE)
-                        p_op <- tryCatch(plot_regression_obs_pred(te_df, m_te_row, paste0("Observed vs. Predicted - ", method), sub_te, settings, h_op), error = function(e) FALSE)
-                        res.data$testing$obs_pred[[method]] <- if (!isFALSE(p_op) && file.exists(p_op)) optimizeSVGFile(p_op) else FALSE
-                        res.data$testing$obs_pred_png[[method]] <- if (!isFALSE(p_op) && file.exists(p_op)) convertSVGtoPNG(p_op) else FALSE
+                        ref_op <- render_ms_slot(h_op, function() plot_regression_obs_pred(te_df, m_te_row, paste0("Observed vs. Predicted - ", method), sub_te, settings, h_op))
+                        res.data$testing$obs_pred[[method]] <- ref_op
+                        res.data$testing$obs_pred_png[[method]] <- ref_op
 
                         h_rs <- digest::digest(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_reg_te_res_", method), algo = "md5", serialize = FALSE)
-                        p_rs <- tryCatch(plot_regression_residuals(te_df, paste0("Residuals vs. Predicted - ", method), sub_te, settings, h_rs), error = function(e) FALSE)
-                        res.data$testing$residuals_pred[[method]] <- if (!isFALSE(p_rs) && file.exists(p_rs)) optimizeSVGFile(p_rs) else FALSE
-                        res.data$testing$residuals_pred_png[[method]] <- if (!isFALSE(p_rs) && file.exists(p_rs)) convertSVGtoPNG(p_rs) else FALSE
+                        ref_rs <- render_ms_slot(h_rs, function() plot_regression_residuals(te_df, paste0("Residuals vs. Predicted - ", method), sub_te, settings, h_rs))
+                        res.data$testing$residuals_pred[[method]] <- ref_rs
+                        res.data$testing$residuals_pred_png[[method]] <- ref_rs
                     }
                 }
 
@@ -327,36 +363,32 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
                 tr_comb <- do.call(rbind, tr_all)
                 tr_met_comb <- do.call(rbind, tr_metrics_rows)
                 h_cmp_op <- digest::digest(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_reg_tr_cmp_op"), algo = "md5", serialize = FALSE)
-                p_cmp_op <- tryCatch(plot_regression_obs_pred(tr_comb, tr_met_comb, "Observed vs. Predicted (Model Comparison)", "Training Cross-Validation", settings, h_cmp_op), error = function(e) FALSE)
-                svg_op <- if (!isFALSE(p_cmp_op) && file.exists(p_cmp_op)) optimizeSVGFile(p_cmp_op) else FALSE
-                png_op <- if (!isFALSE(p_cmp_op) && file.exists(p_cmp_op)) convertSVGtoPNG(p_cmp_op) else FALSE
-                res.data$training$comparison[["obs_pred"]] <- svg_op
-                res.data$training$comparison_png[["obs_pred"]] <- png_op
-                res.data$training$comparison[["comparison"]] <- svg_op
-                res.data$training$comparison_png[["comparison"]] <- png_op
+                ref_op <- render_ms_slot(h_cmp_op, function() plot_regression_obs_pred(tr_comb, tr_met_comb, "Observed vs. Predicted (Model Comparison)", "Training Cross-Validation", settings, h_cmp_op))
+                res.data$training$comparison[["obs_pred"]] <- ref_op
+                res.data$training$comparison_png[["obs_pred"]] <- ref_op
+                res.data$training$comparison[["comparison"]] <- ref_op
+                res.data$training$comparison_png[["comparison"]] <- ref_op
 
                 h_cmp_rs <- digest::digest(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_reg_tr_cmp_res"), algo = "md5", serialize = FALSE)
-                p_cmp_rs <- tryCatch(plot_regression_residuals(tr_comb, "Residuals vs. Predicted (Model Comparison)", "Training Cross-Validation", settings, h_cmp_rs), error = function(e) FALSE)
-                res.data$training$comparison[["residuals_pred"]] <- if (!isFALSE(p_cmp_rs) && file.exists(p_cmp_rs)) optimizeSVGFile(p_cmp_rs) else FALSE
-                res.data$training$comparison_png[["residuals_pred"]] <- if (!isFALSE(p_cmp_rs) && file.exists(p_cmp_rs)) convertSVGtoPNG(p_cmp_rs) else FALSE
+                ref_rs <- render_ms_slot(h_cmp_rs, function() plot_regression_residuals(tr_comb, "Residuals vs. Predicted (Model Comparison)", "Training Cross-Validation", settings, h_cmp_rs))
+                res.data$training$comparison[["residuals_pred"]] <- ref_rs
+                res.data$training$comparison_png[["residuals_pred"]] <- ref_rs
             }
 
             if (length(te_all) >= 1L) {
                 te_comb <- do.call(rbind, te_all)
                 te_met_comb <- do.call(rbind, te_metrics_rows)
                 h_cmp_op <- digest::digest(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_reg_te_cmp_op"), algo = "md5", serialize = FALSE)
-                p_cmp_op <- tryCatch(plot_regression_obs_pred(te_comb, te_met_comb, "Observed vs. Predicted (Model Comparison)", "Testing Hold-Out Partition", settings, h_cmp_op), error = function(e) FALSE)
-                svg_op <- if (!isFALSE(p_cmp_op) && file.exists(p_cmp_op)) optimizeSVGFile(p_cmp_op) else FALSE
-                png_op <- if (!isFALSE(p_cmp_op) && file.exists(p_cmp_op)) convertSVGtoPNG(p_cmp_op) else FALSE
-                res.data$testing$comparison[["obs_pred"]] <- svg_op
-                res.data$testing$comparison_png[["obs_pred"]] <- png_op
-                res.data$testing$comparison[["comparison"]] <- svg_op
-                res.data$testing$comparison_png[["comparison"]] <- png_op
+                ref_op <- render_ms_slot(h_cmp_op, function() plot_regression_obs_pred(te_comb, te_met_comb, "Observed vs. Predicted (Model Comparison)", "Testing Hold-Out Partition", settings, h_cmp_op))
+                res.data$testing$comparison[["obs_pred"]] <- ref_op
+                res.data$testing$comparison_png[["obs_pred"]] <- ref_op
+                res.data$testing$comparison[["comparison"]] <- ref_op
+                res.data$testing$comparison_png[["comparison"]] <- ref_op
 
                 h_cmp_rs <- digest::digest(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_reg_te_cmp_res"), algo = "md5", serialize = FALSE)
-                p_cmp_rs <- tryCatch(plot_regression_residuals(te_comb, "Residuals vs. Predicted (Model Comparison)", "Testing Hold-Out Partition", settings, h_cmp_rs), error = function(e) FALSE)
-                res.data$testing$comparison[["residuals_pred"]] <- if (!isFALSE(p_cmp_rs) && file.exists(p_cmp_rs)) optimizeSVGFile(p_cmp_rs) else FALSE
-                res.data$testing$comparison_png[["residuals_pred"]] <- if (!isFALSE(p_cmp_rs) && file.exists(p_cmp_rs)) convertSVGtoPNG(p_cmp_rs) else FALSE
+                ref_rs <- render_ms_slot(h_cmp_rs, function() plot_regression_residuals(te_comb, "Residuals vs. Predicted (Model Comparison)", "Testing Hold-Out Partition", settings, h_cmp_rs))
+                res.data$testing$comparison[["residuals_pred"]] <- ref_rs
+                res.data$testing$comparison_png[["residuals_pred"]] <- ref_rs
             }
 
             if (length(reg_rank_rows) > 0L) {
@@ -499,9 +531,9 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
                 )
                 if (!is.null(surv_pred$test) && is.data.frame(surv_pred$test) && nrow(surv_pred$test) >= 2L) {
                     h_km_te <- digest::digest(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_surv_km_te_", method), algo = "md5", serialize = FALSE)
-                    p_km_te <- tryCatch(plot_survival_km_with_nar(surv_pred$test, stats_te, paste0("Testing Survival - ", method), settings, h_km_te), error = function(e) FALSE)
-                    res.data$testing$km_curve[[method]] <- if (!isFALSE(p_km_te) && file.exists(p_km_te)) optimizeSVGFile(p_km_te) else FALSE
-                    res.data$testing$km_curve_png[[method]] <- if (!isFALSE(p_km_te) && file.exists(p_km_te)) convertSVGtoPNG(p_km_te) else FALSE
+                    ref_km_te <- render_ms_slot(h_km_te, function() plot_survival_km_with_nar(surv_pred$test, stats_te, paste0("Testing Survival - ", method), settings, h_km_te))
+                    res.data$testing$km_curve[[method]] <- ref_km_te
+                    res.data$testing$km_curve_png[[method]] <- ref_km_te
                 } else {
                     res.data$testing$km_curve[[method]] <- FALSE
                     res.data$testing$km_curve_png[[method]] <- FALSE
@@ -517,9 +549,9 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
                 )
                 if (!is.null(surv_pred$train) && is.data.frame(surv_pred$train) && nrow(surv_pred$train) >= 2L) {
                     h_km_tr <- digest::digest(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_surv_km_tr_", method), algo = "md5", serialize = FALSE)
-                    p_km_tr <- tryCatch(plot_survival_km_with_nar(surv_pred$train, stats_tr, paste0("Training Survival - ", method), settings, h_km_tr), error = function(e) FALSE)
-                    res.data$training$km_curve[[method]] <- if (!isFALSE(p_km_tr) && file.exists(p_km_tr)) optimizeSVGFile(p_km_tr) else FALSE
-                    res.data$training$km_curve_png[[method]] <- if (!isFALSE(p_km_tr) && file.exists(p_km_tr)) convertSVGtoPNG(p_km_tr) else FALSE
+                    ref_km_tr <- render_ms_slot(h_km_tr, function() plot_survival_km_with_nar(surv_pred$train, stats_tr, paste0("Training Survival - ", method), settings, h_km_tr))
+                    res.data$training$km_curve[[method]] <- ref_km_tr
+                    res.data$training$km_curve_png[[method]] <- ref_km_tr
                 } else {
                     res.data$training$km_curve[[method]] <- FALSE
                     res.data$training$km_curve_png[[method]] <- FALSE
@@ -527,9 +559,9 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
 
                 if (!is.null(coef_tbl) && is.data.frame(coef_tbl) && nrow(coef_tbl) >= 1L) {
                     h_hr <- digest::digest(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_surv_hr_", method), algo = "md5", serialize = FALSE)
-                    p_hr <- tryCatch(plot_survival_hr_forest(coef_tbl, method, paste0("Cox Hazard Ratios - ", method), settings, h_hr), error = function(e) FALSE)
-                    res.data$testing$hr_forest[[method]] <- if (!isFALSE(p_hr) && file.exists(p_hr)) optimizeSVGFile(p_hr) else FALSE
-                    res.data$testing$hr_forest_png[[method]] <- if (!isFALSE(p_hr) && file.exists(p_hr)) convertSVGtoPNG(p_hr) else FALSE
+                    ref_hr <- render_ms_slot(h_hr, function() plot_survival_hr_forest(coef_tbl, method, paste0("Cox Hazard Ratios - ", method), settings, h_hr))
+                    res.data$testing$hr_forest[[method]] <- ref_hr
+                    res.data$testing$hr_forest_png[[method]] <- ref_hr
                 } else {
                     res.data$testing$hr_forest[[method]] <- FALSE
                     res.data$testing$hr_forest_png[[method]] <- FALSE
@@ -720,11 +752,12 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
                     )
 
                     if (!is.null(results$roc_data) && nrow(results$roc_data) > 0) {
-                        plot_unique_hash[["training"]]$auc_roc[[method]] <- digest::digest(paste0(resampleID, "_",args$settings,"_training_auc_roc_", method), algo="md5", serialize=F)
-                        tmp_path <- plot_auc_roc_multiclass_training_single(results$roc_data, results$auc_labels, settings, plot_unique_hash[["training"]]$auc_roc[[method]], method, ci_ribbon_df = results$ci_ribbon_df)
+                        plot_unique_hash[["training"]]$auc_roc[[method]] <- digest::digest(paste0(resampleID, "_", settings_hash_str, "_training_auc_roc_", method), algo="md5", serialize=F)
+                        h_tr_roc <- plot_unique_hash[["training"]]$auc_roc[[method]]
+                        ref_tr_roc <- render_ms_slot(h_tr_roc, function() plot_auc_roc_multiclass_training_single(results$roc_data, results$auc_labels, settings, h_tr_roc, method, ci_ribbon_df = results$ci_ribbon_df))
 
-                        res.data$training$auc_roc[[method]] <- optimizeSVGFile(tmp_path)
-                        res.data$training$auc_roc_png[[method]] <- convertSVGtoPNG(tmp_path)
+                        res.data$training$auc_roc[[method]] <- ref_tr_roc
+                        res.data$training$auc_roc_png[[method]] <- ref_tr_roc
                         struct_cls_tr[[method]]$rocCurves <- downsample_roc_points(results$roc_data)
                         if (!is.null(results$delong_ci)) {
                             res.data$delongCI$training[[method]] <- results$delong_ci
@@ -792,13 +825,11 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
 
                         if (length(tr_pr_dfs) > 0L) {
                             tr_pr_df_all <- do.call(rbind, tr_pr_dfs)
-                            plot_unique_hash[["training"]]$pr_curves[[method]] <- digest::digest(paste0(resampleID, "_", args$settings, "_training_pr_", method), algo = "md5", serialize = FALSE)
-                            p_pr <- tryCatch(
-                                plot_pr_curves(tr_pr_df_all, tr_pr_lbls, tr_prev, paste0("Precision-Recall Curves for ", method), "Training CV - One-vs-All", settings, plot_unique_hash[["training"]]$pr_curves[[method]]),
-                                error = function(e) FALSE
-                            )
-                            res.data$training$pr_curves[[method]] <- if (!isFALSE(p_pr) && file.exists(p_pr)) optimizeSVGFile(p_pr) else FALSE
-                            res.data$training$pr_curves_png[[method]] <- if (!isFALSE(p_pr) && file.exists(p_pr)) convertSVGtoPNG(p_pr) else FALSE
+                            plot_unique_hash[["training"]]$pr_curves[[method]] <- digest::digest(paste0(resampleID, "_", settings_hash_str, "_training_pr_", method), algo = "md5", serialize = FALSE)
+                            h_tr_pr <- plot_unique_hash[["training"]]$pr_curves[[method]]
+                            ref_tr_pr <- render_ms_slot(h_tr_pr, function() plot_pr_curves(tr_pr_df_all, tr_pr_lbls, tr_prev, paste0("Precision-Recall Curves for ", method), "Training CV - One-vs-All", settings, h_tr_pr))
+                            res.data$training$pr_curves[[method]] <- ref_tr_pr
+                            res.data$training$pr_curves_png[[method]] <- ref_tr_pr
                         } else {
                             res.data$training$pr_curves[[method]] <- FALSE
                             res.data$training$pr_curves_png[[method]] <- FALSE
@@ -830,11 +861,12 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
                         error = function(e) { cat("===> WARNING: roc_training_multi failed:", conditionMessage(e), "\n"); list(roc_data = NULL) }
                     )
                     if (!is.null(results$roc_data) && nrow(results$roc_data) > 0) {
-                        plot_unique_hash[["training"]]$auc_roc_multiclass[[method]] <- digest::digest(paste0(resampleID, "_",args$settings,"_training_auc_roc_multiclass_", method), algo="md5", serialize=F)
-                        tmp_path <- plot_auc_roc_multiclass_training(results$roc_data, settings, plot_unique_hash[["training"]]$auc_roc_multiclass[[method]], method, ci_ribbon_df = results$ci_ribbon_df)
+                        plot_unique_hash[["training"]]$auc_roc_multiclass[[method]] <- digest::digest(paste0(resampleID, "_", settings_hash_str, "_training_auc_roc_multiclass_", method), algo="md5", serialize=F)
+                        h_tr_mc <- plot_unique_hash[["training"]]$auc_roc_multiclass[[method]]
+                        ref_tr_mc <- render_ms_slot(h_tr_mc, function() plot_auc_roc_multiclass_training(results$roc_data, settings, h_tr_mc, method, ci_ribbon_df = results$ci_ribbon_df))
 
-                        res.data$training$auc_roc_multiclass[[method]] <- optimizeSVGFile(tmp_path)
-                        res.data$training$auc_roc_multiclass_png[[method]] <- convertSVGtoPNG(tmp_path)
+                        res.data$training$auc_roc_multiclass[[method]] <- ref_tr_mc
+                        res.data$training$auc_roc_multiclass_png[[method]] <- ref_tr_mc
                         if (!is.null(results$delong_ci)) {
                             res.data$delongCI$training[[paste0(method, "_multiclass")]] <- results$delong_ci
                         }
@@ -864,11 +896,12 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
                     )
 
                     if (!is.null(results$roc_data) && nrow(results$roc_data) > 0) {
-                        plot_unique_hash[["testing"]]$auc_roc[[method]] <- digest::digest(paste0(resampleID, "_",args$settings,"_testing_auc_roc_", method), algo="md5", serialize=F)
-                        tmp_path <- plot_auc_roc_multiclass_testing_single(results$roc_data, results$auc_labels, settings, plot_unique_hash[["testing"]]$auc_roc[[method]], method, ci_ribbon_df = results$ci_ribbon_df)
+                        plot_unique_hash[["testing"]]$auc_roc[[method]] <- digest::digest(paste0(resampleID, "_", settings_hash_str, "_testing_auc_roc_", method), algo="md5", serialize=F)
+                        h_te_roc <- plot_unique_hash[["testing"]]$auc_roc[[method]]
+                        ref_te_roc <- render_ms_slot(h_te_roc, function() plot_auc_roc_multiclass_testing_single(results$roc_data, results$auc_labels, settings, h_te_roc, method, ci_ribbon_df = results$ci_ribbon_df))
 
-                        res.data$testing$auc_roc[[method]] <- optimizeSVGFile(tmp_path)
-                        res.data$testing$auc_roc_png[[method]] <- convertSVGtoPNG(tmp_path)
+                        res.data$testing$auc_roc[[method]] <- ref_te_roc
+                        res.data$testing$auc_roc_png[[method]] <- ref_te_roc
                         struct_cls_te[[method]]$rocCurves <- downsample_roc_points(results$roc_data)
                         if (!is.null(results$delong_ci)) {
                             res.data$delongCI$testing[[method]] <- results$delong_ci
@@ -956,13 +989,11 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
 
                     if (length(te_pr_dfs) > 0L) {
                         te_pr_df_all <- do.call(rbind, te_pr_dfs)
-                        plot_unique_hash[["testing"]]$pr_curves[[method]] <- digest::digest(paste0(resampleID, "_", args$settings, "_testing_pr_", method), algo = "md5", serialize = FALSE)
-                        p_pr <- tryCatch(
-                            plot_pr_curves(te_pr_df_all, te_pr_lbls, te_prev, paste0("Precision-Recall Curves for ", method), "Testing set - One-vs-All", settings, plot_unique_hash[["testing"]]$pr_curves[[method]]),
-                            error = function(e) FALSE
-                        )
-                        res.data$testing$pr_curves[[method]] <- if (!isFALSE(p_pr) && file.exists(p_pr)) optimizeSVGFile(p_pr) else FALSE
-                        res.data$testing$pr_curves_png[[method]] <- if (!isFALSE(p_pr) && file.exists(p_pr)) convertSVGtoPNG(p_pr) else FALSE
+                        plot_unique_hash[["testing"]]$pr_curves[[method]] <- digest::digest(paste0(resampleID, "_", settings_hash_str, "_testing_pr_", method), algo = "md5", serialize = FALSE)
+                        h_te_pr <- plot_unique_hash[["testing"]]$pr_curves[[method]]
+                        ref_te_pr <- render_ms_slot(h_te_pr, function() plot_pr_curves(te_pr_df_all, te_pr_lbls, te_prev, paste0("Precision-Recall Curves for ", method), "Testing set - One-vs-All", settings, h_te_pr))
+                        res.data$testing$pr_curves[[method]] <- ref_te_pr
+                        res.data$testing$pr_curves_png[[method]] <- ref_te_pr
                     } else {
                         res.data$testing$pr_curves[[method]] <- FALSE
                         res.data$testing$pr_curves_png[[method]] <- FALSE
@@ -987,11 +1018,12 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
                     )
 
                     if (!is.null(results$roc_data) && nrow(results$roc_data) > 0) {
-                        plot_unique_hash[["testing"]]$auc_roc_multiclass[[method]] <- digest::digest(paste0(resampleID, "_",args$settings,"_testing_auc_roc_multiclass_", method), algo="md5", serialize=F)
-                        tmp_path <- plot_auc_roc_multiclass_testing(results$roc_data, settings, plot_unique_hash[["testing"]]$auc_roc_multiclass[[method]], method, ci_ribbon_df = results$ci_ribbon_df)
+                        plot_unique_hash[["testing"]]$auc_roc_multiclass[[method]] <- digest::digest(paste0(resampleID, "_", settings_hash_str, "_testing_auc_roc_multiclass_", method), algo="md5", serialize=F)
+                        h_te_mc <- plot_unique_hash[["testing"]]$auc_roc_multiclass[[method]]
+                        ref_te_mc <- render_ms_slot(h_te_mc, function() plot_auc_roc_multiclass_testing(results$roc_data, settings, h_te_mc, method, ci_ribbon_df = results$ci_ribbon_df))
 
-                        res.data$testing$auc_roc_multiclass[[method]] <- optimizeSVGFile(tmp_path)
-                        res.data$testing$auc_roc_multiclass_png[[method]] <- convertSVGtoPNG(tmp_path)
+                        res.data$testing$auc_roc_multiclass[[method]] <- ref_te_mc
+                        res.data$testing$auc_roc_multiclass_png[[method]] <- ref_te_mc
                         if (!is.null(results$delong_ci)) {
                             res.data$delongCI$testing[[paste0(method, "_multiclass")]] <- results$delong_ci
                         }
@@ -1028,7 +1060,7 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
 
         if(!is.null(trainingPredictions) && has_outcome_comparison){
             print(paste0("===> INFO: Plotting ROC Training"))
-            plot_unique_hash[["training"]]$comparison[["comparison"]] <- digest::digest(paste0(resampleID, "_", norm_model_ids, "_", args$settings, "_training_comparison_comparison_v3"), algo="md5", serialize=F)
+            plot_unique_hash[["training"]]$comparison[["comparison"]] <- digest::digest(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_training_comparison_comparison_v3"), algo="md5", serialize=F)
             primary_code <- as.character(outcome_mapping_primary$class_remapped[1])
 
             if (!is.null(trainingPredictions[[primary_code]]) && any(is.finite(suppressWarnings(as.numeric(trainingPredictions[[primary_code]]))))) {
@@ -1046,21 +1078,16 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
                 if (length(tr_cmp_ci) > 0L) res.data$delongCI$training$comparison <- tr_cmp_ci
             }
 
-            tmp_path <- tryCatch({
+            h_tr_cmp <- plot_unique_hash[["training"]]$comparison[["comparison"]]
+            ref_tr_cmp <- render_ms_slot(h_tr_cmp, function() {
                 if (!is.null(trainingPredictions[[primary_code]]) && any(is.finite(suppressWarnings(as.numeric(trainingPredictions[[primary_code]]))))) {
-                    plot_auc_roc_training_probabilities(trainingPredictions, outcome_mapping_primary, outcome_mapping_secondary, settings, plot_unique_hash[["training"]]$comparison[["comparison"]])
+                    plot_auc_roc_training_probabilities(trainingPredictions, outcome_mapping_primary, outcome_mapping_secondary, settings, h_tr_cmp)
                 } else {
-                    plot_auc_roc_class_labels(trainingPredictions, outcome_mapping_primary, outcome_mapping_secondary, settings, plot_unique_hash[["training"]]$comparison[["comparison"]])
+                    plot_auc_roc_class_labels(trainingPredictions, outcome_mapping_primary, outcome_mapping_secondary, settings, h_tr_cmp)
                 }
-            }, error = function(e) { cat("===> WARNING: training comparison ROC failed:", conditionMessage(e), "\n"); FALSE })
-
-            if (!isFALSE(tmp_path) && !is.null(tmp_path) && file.exists(tmp_path)) {
-                res.data$training$comparison[["comparison"]] <- optimizeSVGFile(tmp_path)
-                res.data$training$comparison_png[["comparison"]] <- convertSVGtoPNG(tmp_path)
-            } else {
-                res.data$training$comparison[["comparison"]] <- FALSE
-                res.data$training$comparison_png[["comparison"]] <- FALSE
-            }
+            })
+            res.data$training$comparison[["comparison"]] <- ref_tr_cmp
+            res.data$training$comparison_png[["comparison"]] <- ref_tr_cmp
         }else{
             print(paste0("===> INFO: Skipping: plot_auc_roc_training"))
             res.data$training$comparison[["comparison"]] <- FALSE
@@ -1074,13 +1101,11 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
             tr_pr_prev <- tr_pr_comp_list[[1L]]$summary$prevalenceBaseline
             res.data$prCurves$comparison$training <- lapply(tr_pr_comp_list, function(x) x$summary)
 
-            plot_unique_hash[["training"]]$pr_comparison[["comparison"]] <- digest::digest(paste0(resampleID, "_", args$settings, "_training_pr_comparison"), algo = "md5", serialize = FALSE)
-            p_pr_cmp <- tryCatch(
-                plot_pr_curves(tr_pr_comb_df, tr_pr_comb_lbls, tr_pr_prev, paste0("PR Curves by Model - Positive class: ", outcome_mapping_primary$class_original[1]), "Training set - Model Comparison", settings, plot_unique_hash[["training"]]$pr_comparison[["comparison"]]),
-                error = function(e) FALSE
-            )
-            res.data$training$pr_comparison[["comparison"]] <- if (!isFALSE(p_pr_cmp) && file.exists(p_pr_cmp)) optimizeSVGFile(p_pr_cmp) else FALSE
-            res.data$training$pr_comparison_png[["comparison"]] <- if (!isFALSE(p_pr_cmp) && file.exists(p_pr_cmp)) convertSVGtoPNG(p_pr_cmp) else FALSE
+            plot_unique_hash[["training"]]$pr_comparison[["comparison"]] <- digest::digest(paste0(resampleID, "_", settings_hash_str, "_training_pr_comparison"), algo = "md5", serialize = FALSE)
+            h_tr_prc <- plot_unique_hash[["training"]]$pr_comparison[["comparison"]]
+            ref_tr_prc <- render_ms_slot(h_tr_prc, function() plot_pr_curves(tr_pr_comb_df, tr_pr_comb_lbls, tr_pr_prev, paste0("PR Curves by Model - Positive class: ", outcome_mapping_primary$class_original[1]), "Training set - Model Comparison", settings, h_tr_prc))
+            res.data$training$pr_comparison[["comparison"]] <- ref_tr_prc
+            res.data$training$pr_comparison_png[["comparison"]] <- ref_tr_prc
         } else {
             res.data$training$pr_comparison[["comparison"]] <- FALSE
             res.data$training$pr_comparison_png[["comparison"]] <- FALSE
@@ -1095,7 +1120,7 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
 
         if(!is.null(testingPredictions) && has_outcome_comparison){
             print(paste0("===> INFO: Plotting ROC Testing"))
-            plot_unique_hash[["testing"]]$comparison[["comparison"]] <- digest::digest(paste0(resampleID, "_", norm_model_ids, "_", args$settings, "_testing_comparison_comparison_v4"), algo="md5", serialize=F)
+            plot_unique_hash[["testing"]]$comparison[["comparison"]] <- digest::digest(paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_testing_comparison_comparison_v4"), algo="md5", serialize=F)
             primary_code <- as.character(outcome_mapping_primary$class_remapped[1])
 
             if (testingPredictionsHasProb) {
@@ -1118,21 +1143,16 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
                 if (length(te_cmp_ci) > 0L) res.data$delongCI$testing$comparison <- te_cmp_ci
             }
 
-            tmp_path <- tryCatch({
+            h_te_cmp <- plot_unique_hash[["testing"]]$comparison[["comparison"]]
+            ref_te_cmp <- render_ms_slot(h_te_cmp, function() {
                 if (testingPredictionsHasProb) {
-                    plot_auc_roc_testing_probabilities(testingPredictionsProb, outcome_mapping_primary, outcome_mapping_secondary, settings, plot_unique_hash[["testing"]]$comparison[["comparison"]])
+                    plot_auc_roc_testing_probabilities(testingPredictionsProb, outcome_mapping_primary, outcome_mapping_secondary, settings, h_te_cmp)
                 } else {
-                    plot_auc_roc_class_labels(testingPredictionsRaw, outcome_mapping_primary, outcome_mapping_secondary, settings, plot_unique_hash[["testing"]]$comparison[["comparison"]])
+                    plot_auc_roc_class_labels(testingPredictionsRaw, outcome_mapping_primary, outcome_mapping_secondary, settings, h_te_cmp)
                 }
-            }, error = function(e) { cat("===> WARNING: testing comparison ROC failed:", conditionMessage(e), "\n"); FALSE })
-
-            if (!isFALSE(tmp_path) && !is.null(tmp_path) && file.exists(tmp_path)) {
-                res.data$testing$comparison[["comparison"]] <- optimizeSVGFile(tmp_path)
-                res.data$testing$comparison_png[["comparison"]] <- convertSVGtoPNG(tmp_path)
-            } else {
-                res.data$testing$comparison[["comparison"]] <- FALSE
-                res.data$testing$comparison_png[["comparison"]] <- FALSE
-            }
+            })
+            res.data$testing$comparison[["comparison"]] <- ref_te_cmp
+            res.data$testing$comparison_png[["comparison"]] <- ref_te_cmp
         }else{
             print(paste0("===> INFO: Skipping: plot_auc_roc_testing"))
             res.data$testing$comparison[["comparison"]] <- FALSE
@@ -1146,13 +1166,11 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
             te_pr_prev <- te_pr_comp_list[[1L]]$summary$prevalenceBaseline
             res.data$prCurves$comparison$testing <- lapply(te_pr_comp_list, function(x) x$summary)
 
-            plot_unique_hash[["testing"]]$pr_comparison[["comparison"]] <- digest::digest(paste0(resampleID, "_", args$settings, "_testing_pr_comparison"), algo = "md5", serialize = FALSE)
-            p_pr_cmp <- tryCatch(
-                plot_pr_curves(te_pr_comb_df, te_pr_comb_lbls, te_pr_prev, paste0("PR Curves by Model - Positive class: ", outcome_mapping_primary$class_original[1]), "Testing set - Model Comparison", settings, plot_unique_hash[["testing"]]$pr_comparison[["comparison"]]),
-                error = function(e) FALSE
-            )
-            res.data$testing$pr_comparison[["comparison"]] <- if (!isFALSE(p_pr_cmp) && file.exists(p_pr_cmp)) optimizeSVGFile(p_pr_cmp) else FALSE
-            res.data$testing$pr_comparison_png[["comparison"]] <- if (!isFALSE(p_pr_cmp) && file.exists(p_pr_cmp)) convertSVGtoPNG(p_pr_cmp) else FALSE
+            plot_unique_hash[["testing"]]$pr_comparison[["comparison"]] <- digest::digest(paste0(resampleID, "_", settings_hash_str, "_testing_pr_comparison"), algo = "md5", serialize = FALSE)
+            h_te_prc <- plot_unique_hash[["testing"]]$pr_comparison[["comparison"]]
+            ref_te_prc <- render_ms_slot(h_te_prc, function() plot_pr_curves(te_pr_comb_df, te_pr_comb_lbls, te_pr_prev, paste0("PR Curves by Model - Positive class: ", outcome_mapping_primary$class_original[1]), "Testing set - Model Comparison", settings, h_te_prc))
+            res.data$testing$pr_comparison[["comparison"]] <- ref_te_prc
+            res.data$testing$pr_comparison_png[["comparison"]] <- ref_te_prc
         } else {
             res.data$testing$pr_comparison[["comparison"]] <- FALSE
             res.data$testing$pr_comparison_png[["comparison"]] <- FALSE
@@ -1206,6 +1224,6 @@ pandora$handle$plots$modelsummary$renderPlot$multiClass <- expression(
         return(final_response)
         }
 
-        return(pandora_with_cache_lock(paste0("model_summary_mc:", plot_unique_hash[["saveObjectHash"]]), run_ms_mc_cold()))
+        return(pandora_with_cache_lock(paste0("model_summary_mc_v5:", plot_unique_hash[["saveObjectHash"]], ":", panel_slug), run_ms_mc_cold()))
     }
 )

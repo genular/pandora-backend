@@ -254,8 +254,13 @@ class Helpers {
      */
     public function remapHeadersToOriginal($headerDetails) {
         $remapToOriginal = [];
+        if (!is_array($headerDetails)) {
+            return $remapToOriginal;
+        }
         foreach ($headerDetails as $key => $value) {
-            $remapToOriginal[$value["remapped"]] = $value["original"];
+            if (is_array($value) && isset($value["remapped"], $value["original"])) {
+                $remapToOriginal[$value["remapped"]] = $value["original"];
+            }
         }
         return $remapToOriginal;
     }
@@ -576,6 +581,141 @@ class Helpers {
 	    return $csv;
 	}
 	/**
+	 * Execute the minimal C/R data.table fast CSV profiler and header rewriter via shell-less proc_open.
+	 *
+	 * @param string $filePath
+	 * @param array  $pathParts
+	 * @return array{status: string, result?: array, errorCode?: string, catalog_rds_local?: ?string, catalog_tsv_local?: ?string}|null
+	 */
+	private function runFastCsvProfile(string $filePath, array $pathParts): ?array {
+	    $backendRoot = realpath(__DIR__ . '/../../../..');
+	    if ($backendRoot === false || $backendRoot === '') {
+	        $backendRoot = dirname(__DIR__, 4);
+	    }
+	    $scriptPath = $backendRoot . '/server/includes/scripts/fast_ingest_cli.R';
+	    if (!is_file($scriptPath) || is_link($scriptPath)) {
+	        return null;
+	    }
+	    $rscriptBin = is_executable('/usr/bin/Rscript') ? '/usr/bin/Rscript' : $this->which_cmd('Rscript');
+	    if (!is_string($rscriptBin) || $rscriptBin === '' || !is_executable($rscriptBin)) {
+	        return null;
+	    }
+
+	    try {
+	        $runtimeTmp = self::resolveRuntimePath(null, 'tmp');
+	    } catch (\Throwable $e) {
+	        return null;
+	    }
+
+	    $token = getmypid() . '_' . bin2hex(random_bytes(6));
+	    $specPath = $runtimeTmp . '/fast_profile_spec_' . $token . '.json';
+	    $outPath = $runtimeTmp . '/fast_profile_out_' . $token . '.json';
+	    $rewrittenCsv = $pathParts['dirname'] . '/' . $pathParts['basename'] . '.rewritten.' . $token . '.tmp';
+	    $catalogRdsTmp = $pathParts['dirname'] . '/' . $pathParts['basename'] . '.catalog.rds.tmp';
+	    $catalogTsvTmp = $pathParts['dirname'] . '/' . $pathParts['basename'] . '.catalog.tsv.gz.tmp';
+
+	    $spec = [
+	        'input_csv' => $filePath,
+	        'output_csv' => $rewrittenCsv,
+	        'catalog_rds' => $catalogRdsTmp,
+	        'catalog_tsv_gz' => $catalogTsvTmp,
+	        'inline_threshold' => 500,
+	        'n_threads' => 4,
+	    ];
+	    $specJson = json_encode($spec, JSON_UNESCAPED_SLASHES);
+	    if (!is_string($specJson) || @file_put_contents($specPath, $specJson, LOCK_EX) === false) {
+	        @unlink($specPath);
+	        return null;
+	    }
+	    @chmod($specPath, 0660);
+
+	    $cleanupOutputs = static function () use ($rewrittenCsv, $catalogRdsTmp, $catalogTsvTmp): void {
+	        foreach ([$rewrittenCsv, $catalogRdsTmp, $catalogTsvTmp] as $p) {
+	            if (is_file($p) || is_link($p)) {
+	                @unlink($p);
+	            }
+	        }
+	    };
+
+	    $exitCode = -1;
+	    $stderr = '';
+	    $decoded = null;
+	    try {
+	        $cmd = [$rscriptBin, '--vanilla', $scriptPath, 'profile', $specPath, $outPath];
+	        $descriptors = [
+	            0 => ['pipe', 'r'],
+	            1 => ['pipe', 'w'],
+	            2 => ['pipe', 'w'],
+	        ];
+	        $proc = @proc_open($cmd, $descriptors, $pipes, null, null, ['bypass_shell' => true]);
+	        if (!is_resource($proc)) {
+	            $cleanupOutputs();
+	            return null;
+	        }
+	        fclose($pipes[0]);
+	        stream_get_contents($pipes[1]);
+	        $stderr = (string) stream_get_contents($pipes[2]);
+	        fclose($pipes[1]);
+	        fclose($pipes[2]);
+	        $exitCode = (int) proc_close($proc);
+
+	        if ($exitCode === 0 && is_file($outPath) && !is_link($outPath)) {
+	            $rawOut = @file_get_contents($outPath);
+	            if (is_string($rawOut) && $rawOut !== '') {
+	                $parsed = json_decode($rawOut, true);
+	                if (is_array($parsed)) {
+	                    $decoded = $parsed;
+	                }
+	            }
+	        }
+	    } finally {
+	        if (is_file($specPath) || is_link($specPath)) {
+	            @unlink($specPath);
+	        }
+	        if (is_file($outPath) || is_link($outPath)) {
+	            @unlink($outPath);
+	        }
+	    }
+
+	    if (!is_array($decoded) || !array_key_exists('success', $decoded)) {
+	        $this->logger->addWarning('==> WARN: fast_ingest_cli.R profile fallback (exit=' . $exitCode . '): ' . substr(trim($stderr), 0, 240));
+	        $cleanupOutputs();
+	        return null;
+	    }
+
+	    if (empty($decoded['success'])) {
+	        $errCode = isset($decoded['errorCode']) && is_string($decoded['errorCode']) ? trim($decoded['errorCode']) : '';
+	        $cleanupOutputs();
+	        if ($errCode === 'delimiters_check') {
+	            return ['status' => 'rejected', 'errorCode' => 'delimiters_check'];
+	        }
+	        $this->logger->addWarning('==> WARN: fast_ingest_cli.R profile returned error (' . $errCode . '): ' . substr((string) ($decoded['message'] ?? ''), 0, 240));
+	        return null;
+	    }
+
+	    if (!is_file($rewrittenCsv) || is_link($rewrittenCsv)) {
+	        $cleanupOutputs();
+	        return null;
+	    }
+
+	    if (!@rename($rewrittenCsv, $filePath)) {
+	        if (!@copy($rewrittenCsv, $filePath)) {
+	            $cleanupOutputs();
+	            return null;
+	        }
+	        @unlink($rewrittenCsv);
+	    }
+	    @chmod($filePath, 0660);
+
+	    return [
+	        'status' => 'ok',
+	        'result' => $decoded,
+	        'catalog_rds_local' => (!is_link($catalogRdsTmp) && is_file($catalogRdsTmp)) ? $catalogRdsTmp : null,
+	        'catalog_tsv_local' => (!is_link($catalogTsvTmp) && is_file($catalogTsvTmp)) ? $catalogTsvTmp : null,
+	    ];
+	}
+
+	/**
 	 * [validateCSVFileHeader description]
 	 * @param  [type] $filePath
 	 * @return [type]           [description]
@@ -601,6 +741,9 @@ class Helpers {
 	        'file_hash' => hash_file('sha256', $filePath),
 	        'rows_total' => null,
 	        'columns_total' => null,
+	        'catalog_path' => null,
+	        'catalog_rds_local' => null,
+	        'catalog_tsv_local' => null,
 	        'details' => array("header" => array("original" => "", "formatted" => [])),
 	        'message' => []
 	    );
@@ -609,6 +752,69 @@ class Helpers {
 	    if (file_exists($filePath) && $data['item_type'] === 1 && $data['extension'] === '.csv') {
 	        $this->logger->addDebug("==> Valid CSV file confirmed for header check.");
 
+	        // Fast C/R data.table CSV profiler & sidecar column catalog writer
+	        $fastProfile = $this->runFastCsvProfile($filePath, $path_parts);
+	        if (is_array($fastProfile)) {
+	            if ($fastProfile['status'] === 'rejected') {
+	                array_push($data['message'], $fastProfile['errorCode'] ?? 'delimiters_check');
+	                $this->logger->addDebug("==> Completed validateCSVFileHeader (rejected by fast profiler).");
+	                return $data;
+	            }
+	            if ($fastProfile['status'] === 'ok' && isset($fastProfile['result']) && is_array($fastProfile['result'])) {
+	                $res = $fastProfile['result'];
+	                $rowsTotal = isset($res['rows_total']) ? (int) $res['rows_total'] : 0;
+	                $colsTotal = isset($res['columns_total']) ? (int) $res['columns_total'] : 0;
+	                $sparsity = isset($res['sparsity']) && is_numeric($res['sparsity']) ? (float) $res['sparsity'] : 0.0;
+
+	                $data['rows_total'] = $rowsTotal;
+	                $data['columns_total'] = $colsTotal;
+	                $data['sparsity'] = $sparsity;
+	                $data['is_wide'] = !empty($res['is_wide']);
+	                if (!empty($res['rewritten_sha256']) && is_string($res['rewritten_sha256'])) {
+	                    $data['file_hash'] = $res['rewritten_sha256'];
+	                } else {
+	                    $data['file_hash'] = hash_file('sha256', $filePath);
+	                }
+	                if (isset($res['rewritten_size']) && is_numeric($res['rewritten_size'])) {
+	                    $data['filesize'] = (int) $res['rewritten_size'];
+	                } else {
+	                    $data['filesize'] = filesize($filePath);
+	                }
+
+	                $detailsObj = (isset($res['details']) && is_array($res['details'])) ? $res['details'] : [];
+	                $detailsObj['schema_version'] = isset($detailsObj['schema_version']) ? (int) $detailsObj['schema_version'] : 2;
+	                $detailsObj['rows_total'] = $rowsTotal;
+	                $detailsObj['columns_total'] = $colsTotal;
+	                $detailsObj['sparsity'] = $sparsity;
+	                if (!isset($detailsObj['header']) || !is_array($detailsObj['header'])) {
+	                    $detailsObj['header'] = [];
+	                }
+	                if (!array_key_exists('original', $detailsObj['header'])) {
+	                    $detailsObj['header']['original'] = '';
+	                }
+	                if (!array_key_exists('truncated', $detailsObj['header'])) {
+	                    $detailsObj['header']['truncated'] = !empty($res['is_wide']);
+	                }
+	                if (!isset($detailsObj['header']['preview']) || !is_array($detailsObj['header']['preview'])) {
+	                    $detailsObj['header']['preview'] = [];
+	                }
+	                if (!isset($detailsObj['header']['non_numeric']) || !is_array($detailsObj['header']['non_numeric'])) {
+	                    $detailsObj['header']['non_numeric'] = [];
+	                }
+	                if (!isset($detailsObj['header']['formatted']) || !is_array($detailsObj['header']['formatted'])) {
+	                    $detailsObj['header']['formatted'] = [];
+	                }
+
+	                $data['details'] = $detailsObj;
+	                $data['catalog_rds_local'] = $fastProfile['catalog_rds_local'] ?? null;
+	                $data['catalog_tsv_local'] = $fastProfile['catalog_tsv_local'] ?? null;
+
+	                $this->logger->addDebug("==> Completed validateCSVFileHeader via fast C/R profiler ({$rowsTotal} rows x {$colsTotal} cols).");
+	                return $data;
+	            }
+	        }
+
+	        // Fallback: Pure-PHP streaming CSV header validation & unique counting
 	        // Open the original file for reading and a per-request temporary file for writing
 	        $fileHandle = fopen($filePath, 'r');
 	        $tempFilePath = $filePath . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
@@ -755,6 +961,13 @@ class Helpers {
 	                    : false;
 	                $data['details']["header"]["formatted"][$itemKey] = $itemValue;
 	            }
+
+	            $data['file_hash'] = hash_file('sha256', $filePath);
+	            $data['filesize'] = filesize($filePath);
+	            $data['details']['rows_total'] = $data['rows_total'];
+	            $data['details']['columns_total'] = $data['columns_total'];
+	            $data['details']['header']['truncated'] = false;
+	            $data['details']['header']['preview'] = array_slice(array_values($data['details']['header']['formatted']), 0, 50);
 
 	        } else {
 	            $this->logger->addWarning("==> Invalid header: less than 3 columns found.");

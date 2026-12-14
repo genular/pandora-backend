@@ -1017,3 +1017,485 @@ $app->get('/backend/queue/{id}/telemetry', function (Request $request, Response 
 
 	return $response->withJson(["success" => true, "message" => $telemetry]);
 });
+
+/**
+ * Retrieve normalized queue configuration for 1-click Clone & Tweak workflows.
+ * Verifies source file presence in DB & on disk and provides safe fallbacks for legacy queues.
+ */
+$app->get('/backend/queue/{queueID:[0-9]+}/config', function (Request $request, Response $response, array $args) {
+	$user_details = $request->getAttribute('user');
+	$user_id = is_array($user_details) ? (int) ($user_details['user_id'] ?? 0) : 0;
+	if ($user_id <= 0) {
+		return $response->withJson([
+			"success" => false,
+			"errorCode" => "UNAUTHORIZED",
+			"message" => "Authentication required.",
+		], 401);
+	}
+
+	$queueID = isset($args['queueID']) ? (int) $args['queueID'] : 0;
+	if ($queueID <= 0) {
+		return $response->withJson([
+			"success" => false,
+			"errorCode" => "QUEUE_NOT_FOUND",
+			"message" => "Analysis task not found or access denied.",
+		], 404);
+	}
+
+	/** @var \PANDORA\System\AdminService $AdminService */
+	$AdminService = $this->get('PANDORA\System\AdminService');
+	/** @var \PANDORA\Dataset\DatasetQueue $DatasetQueue */
+	$DatasetQueue = $this->get('PANDORA\Dataset\DatasetQueue');
+	$effectiveOwnerUid = $AdminService->resolveEffectiveQueueOwner($user_id, $queueID);
+	$queueRow = $DatasetQueue->getDetailsByID($queueID, $effectiveOwnerUid);
+
+	if ($queueRow === false || !is_array($queueRow)) {
+		return $response->withJson([
+			"success" => false,
+			"errorCode" => "QUEUE_NOT_FOUND",
+			"message" => "Analysis task not found or access denied.",
+		], 404);
+	}
+
+	$warnings = [];
+	$config = $this->get('Noodlehaus\Config');
+	/** @var \PANDORA\Users\UsersFiles $UsersFiles */
+	$UsersFiles = $this->get('PANDORA\Users\UsersFiles');
+
+	// Verify source dataset record in users_files and archive presence on disk
+	$ufid = isset($queueRow['ufid']) && is_numeric($queueRow['ufid']) ? (int) $queueRow['ufid'] : 0;
+	$fileRow = ($ufid > 0)
+		? $UsersFiles->getFileDetails(
+			$ufid,
+			['id', 'uid', 'item_type', 'file_path', 'display_filename', 'extension', 'rows_total', 'columns_total', 'catalog_path', 'details'],
+			false
+		)
+		: false;
+
+	$dbExists = is_array($fileRow) && !empty($fileRow['id']);
+	$diskExists = false;
+	$uploadDirectory = null;
+	$rowsTotal = null;
+	$columnsTotal = null;
+	$displayFilename = '';
+	$cleanExtension = '';
+	$basename = '';
+	$itemType = null;
+
+	if ($dbExists) {
+		$rawFilePath = isset($fileRow['file_path']) ? trim(str_replace('\\', '/', (string) $fileRow['file_path']), '/') : '';
+		if ($rawFilePath !== '') {
+			$fullFilePath = \PANDORA\System\FileSystem::resolveLocalStoragePath($config, $rawFilePath);
+			$diskExists = ($fullFilePath !== null && is_file($fullFilePath));
+
+			$dirPath = dirname($rawFilePath);
+			if ($dirPath !== '.' && $dirPath !== '') {
+				$strippedDir = preg_replace('#^users/\d+/#', '', $dirPath);
+				$uploadDirectory = ($strippedDir !== null && $strippedDir !== '') ? $strippedDir : $dirPath;
+			}
+		}
+
+		$displayFilename = (string) ($fileRow['display_filename'] ?? '');
+		$rawExtension = trim((string) ($fileRow['extension'] ?? ''));
+		$cleanExtension = ltrim($rawExtension, '.');
+		$basename = $displayFilename;
+		if ($displayFilename !== '' && $cleanExtension !== '') {
+			$dotExt = '.' . $cleanExtension;
+			if (strlen($displayFilename) < strlen($dotExt) || strcasecmp(substr($displayFilename, -strlen($dotExt)), $dotExt) !== 0) {
+				$basename = $displayFilename . $dotExt;
+			}
+		}
+		if (isset($fileRow['item_type']) && is_numeric($fileRow['item_type'])) {
+			$itemType = (int) $fileRow['item_type'];
+		}
+
+		$fileDetails = [];
+		if (isset($fileRow['details'])) {
+			if (is_array($fileRow['details'])) {
+				$fileDetails = $fileRow['details'];
+			} elseif (is_string($fileRow['details']) && trim($fileRow['details']) !== '') {
+				$decodedFileDetails = json_decode($fileRow['details'], true);
+				if (is_array($decodedFileDetails)) {
+					$fileDetails = $decodedFileDetails;
+				}
+			}
+		}
+
+		if (isset($fileRow['rows_total']) && is_numeric($fileRow['rows_total']) && (int) $fileRow['rows_total'] > 0) {
+			$rowsTotal = (int) $fileRow['rows_total'];
+		} elseif (isset($fileDetails['rows_total']) && is_numeric($fileDetails['rows_total']) && (int) $fileDetails['rows_total'] > 0) {
+			$rowsTotal = (int) $fileDetails['rows_total'];
+		}
+
+		if (isset($fileRow['columns_total']) && is_numeric($fileRow['columns_total']) && (int) $fileRow['columns_total'] > 0) {
+			$columnsTotal = (int) $fileRow['columns_total'];
+		} elseif (isset($fileDetails['columns_total']) && is_numeric($fileDetails['columns_total']) && (int) $fileDetails['columns_total'] > 0) {
+			$columnsTotal = (int) $fileDetails['columns_total'];
+		} elseif (isset($fileDetails['header']['formatted']) && is_array($fileDetails['header']['formatted']) && count($fileDetails['header']['formatted']) > 0) {
+			$columnsTotal = count($fileDetails['header']['formatted']);
+		} elseif (isset($fileDetails['header']['original']) && is_string($fileDetails['header']['original']) && trim($fileDetails['header']['original']) !== '') {
+			$rawHeaderLine = $fileDetails['header']['original'];
+			$headerDelim = (strpos($rawHeaderLine, "\t") !== false && strpos($rawHeaderLine, ',') === false) ? "\t" : ',';
+			$parsedHeaderCols = str_getcsv($rawHeaderLine, $headerDelim, '"', '');
+			if (is_array($parsedHeaderCols) && count($parsedHeaderCols) > 0) {
+				$columnsTotal = count($parsedHeaderCols);
+			}
+		}
+	}
+
+	$sourceExists = ($dbExists && $diskExists);
+	if (!$sourceExists) {
+		$warnings[] = 'SOURCE_FILE_MISSING';
+	}
+
+	$sourceFile = [
+		'id' => $ufid > 0 ? $ufid : null,
+		'exists' => $sourceExists,
+		'dbExists' => $dbExists,
+		'diskExists' => $diskExists,
+		'display_filename' => $displayFilename,
+		'basename' => $basename,
+		'extension' => $cleanExtension,
+		'item_type' => $itemType,
+		'upload_directory' => $uploadDirectory,
+		'rows_total' => $rowsTotal,
+		'columns_total' => $columnsTotal,
+	];
+
+	// Safely decode dataset_queue.selectedOptions JSON
+	$rawQueueOpts = [];
+	$rawSelectedOptionsStr = isset($queueRow['selectedOptions']) && is_string($queueRow['selectedOptions'])
+		? trim($queueRow['selectedOptions'])
+		: '';
+	if ($rawSelectedOptionsStr !== '') {
+		$decodedQueueOpts = json_decode($rawSelectedOptionsStr, true);
+		if (is_array($decodedQueueOpts)) {
+			$rawQueueOpts = $decodedQueueOpts;
+		} else {
+			$warnings[] = 'SELECTED_OPTIONS_CORRUPT';
+		}
+	}
+
+	// Load associated dataset_resamples ordered by id ASC for legacy fallbacks
+	/** @var \Medoo\Medoo $database */
+	$database = $this->get('Medoo\Medoo');
+	$resampleRows = $database->select('dataset_resamples', [
+		'id [Int]',
+		'data_source [Int]',
+		'problemType',
+		'selectedOptions',
+	], [
+		'dqid' => $queueID,
+		'ORDER' => ['id' => 'ASC'],
+	]);
+	if (!is_array($resampleRows)) {
+		$resampleRows = [];
+	}
+
+	$decodedResampleOpts = [];
+	foreach ($resampleRows as $rIdx => $rRow) {
+		$rOpts = [];
+		if (isset($rRow['selectedOptions']) && is_string($rRow['selectedOptions']) && trim($rRow['selectedOptions']) !== '') {
+			$tmpROpts = json_decode($rRow['selectedOptions'], true);
+			if (is_array($tmpROpts)) {
+				$rOpts = $tmpROpts;
+			}
+		}
+		$decodedResampleOpts[$rIdx] = $rOpts;
+	}
+
+	// Normalize column entries (single object, array of objects, or strings) into consistent arrays
+	$normalizeColumnArray = static function ($raw): array {
+		if ($raw === null || $raw === '' || $raw === false) {
+			return [];
+		}
+		if (is_string($raw)) {
+			$trimmed = trim($raw);
+			return $trimmed !== '' ? [['original' => $trimmed, 'remapped' => $trimmed]] : [];
+		}
+		if (!is_array($raw)) {
+			return [];
+		}
+		if (array_key_exists('remapped', $raw) || array_key_exists('original', $raw)) {
+			$rem = isset($raw['remapped']) && is_scalar($raw['remapped']) ? trim((string) $raw['remapped']) : '';
+			$orig = isset($raw['original']) && is_scalar($raw['original']) ? trim((string) $raw['original']) : '';
+			return ($rem !== '' || $orig !== '') ? [$raw] : [];
+		}
+		$out = [];
+		foreach ($raw as $item) {
+			if (is_array($item)) {
+				$rem = isset($item['remapped']) && is_scalar($item['remapped']) ? trim((string) $item['remapped']) : '';
+				$orig = isset($item['original']) && is_scalar($item['original']) ? trim((string) $item['original']) : '';
+				if ($rem !== '' || $orig !== '') {
+					$out[] = $item;
+				}
+			} elseif (is_string($item)) {
+				$trimmed = trim($item);
+				if ($trimmed !== '') {
+					$out[] = ['original' => $trimmed, 'remapped' => $trimmed];
+				}
+			}
+		}
+		return array_values($out);
+	};
+
+	$features = $normalizeColumnArray($rawQueueOpts['features'] ?? []);
+	$excludeFeatures = $normalizeColumnArray($rawQueueOpts['excludeFeatures'] ?? []);
+	$outcome = $normalizeColumnArray($rawQueueOpts['outcome'] ?? []);
+	$classes = $normalizeColumnArray($rawQueueOpts['classes'] ?? []);
+	$formula = $normalizeColumnArray($rawQueueOpts['formula'] ?? []);
+	$timeSeriesRaw = $rawQueueOpts['time_series'] ?? ($rawQueueOpts['timeSeriesDate'] ?? ($rawQueueOpts['timeColumn'] ?? []));
+	$timeSeries = $normalizeColumnArray($timeSeriesRaw);
+	$survivalTimeColumn = $normalizeColumnArray($rawQueueOpts['survivalTimeColumn'] ?? []);
+	$groupColumn = $normalizeColumnArray($rawQueueOpts['groupColumn'] ?? []);
+	$batchColumn = $normalizeColumnArray($rawQueueOpts['batchColumn'] ?? []);
+	$residualizeCovariates = $normalizeColumnArray($rawQueueOpts['residualizeCovariates'] ?? []);
+
+	$preProcess = [];
+	$rawPreProcess = $rawQueueOpts['preProcess'] ?? [];
+	if (is_string($rawPreProcess) && trim($rawPreProcess) !== '') {
+		$rawPreProcess = [$rawPreProcess];
+	}
+	if (is_array($rawPreProcess)) {
+		foreach ($rawPreProcess as $pp) {
+			if (is_scalar($pp)) {
+				$token = trim((string) $pp);
+				if ($token !== '' && !in_array($token, $preProcess, true)) {
+					$preProcess[] = $token;
+				}
+			}
+		}
+	}
+
+	$partitionSplit = (isset($rawQueueOpts['partitionSplit']) && is_numeric($rawQueueOpts['partitionSplit']) && (int) $rawQueueOpts['partitionSplit'] > 0)
+		? (int) round((float) $rawQueueOpts['partitionSplit'])
+		: 75;
+
+	// Resolve modelProcessingTimeLimit in clamped minutes [1, 120], fallback 5
+	$modelProcessingTimeLimit = null;
+	if (isset($rawQueueOpts['modelProcessingTimeLimit']) && is_numeric($rawQueueOpts['modelProcessingTimeLimit'])) {
+		$rawLimitVal = (float) $rawQueueOpts['modelProcessingTimeLimit'];
+		if ($rawLimitVal > 0) {
+			$minutesVal = ($rawLimitVal > 120) ? (int) round($rawLimitVal / 60.0) : (int) round($rawLimitVal);
+			$modelProcessingTimeLimit = max(1, min(120, $minutesVal));
+		}
+	}
+	if ($modelProcessingTimeLimit === null) {
+		foreach ($decodedResampleOpts as $rOpts) {
+			if (isset($rOpts['modelProcessingTimeLimit']) && is_numeric($rOpts['modelProcessingTimeLimit'])) {
+				$secVal = (float) $rOpts['modelProcessingTimeLimit'];
+				if ($secVal > 0) {
+					$modelProcessingTimeLimit = max(1, min(120, (int) round($secVal / 60.0)));
+					break;
+				}
+			}
+		}
+	}
+	if ($modelProcessingTimeLimit === null) {
+		$modelProcessingTimeLimit = 5;
+	}
+
+	// Resolve outcomeMode with fallbacks to dataset_resamples.selectedOptions / problemType
+	$validOutcomeModes = ['classification', 'regression', 'survival'];
+	$outcomeMode = null;
+	if (isset($rawQueueOpts['outcomeMode']) && is_scalar($rawQueueOpts['outcomeMode'])) {
+		$candidateMode = strtolower(trim((string) $rawQueueOpts['outcomeMode']));
+		if (in_array($candidateMode, $validOutcomeModes, true)) {
+			$outcomeMode = $candidateMode;
+		}
+	}
+	if ($outcomeMode === null) {
+		foreach ($resampleRows as $rIdx => $rRow) {
+			$rOpts = $decodedResampleOpts[$rIdx] ?? [];
+			if (isset($rOpts['outcomeMode']) && is_scalar($rOpts['outcomeMode'])) {
+				$cand = strtolower(trim((string) $rOpts['outcomeMode']));
+				if (in_array($cand, $validOutcomeModes, true)) {
+					$outcomeMode = $cand;
+					break;
+				}
+			}
+			if (isset($rRow['problemType']) && $rRow['problemType'] !== '' && is_numeric($rRow['problemType'])) {
+				$pt = (int) $rRow['problemType'];
+				if ($pt === 1) {
+					$outcomeMode = 'classification';
+					break;
+				} elseif ($pt === 2) {
+					$outcomeMode = 'regression';
+					break;
+				} elseif ($pt === 3 || $pt === 4) {
+					$outcomeMode = 'survival';
+					break;
+				}
+			}
+		}
+	}
+	if ($outcomeMode === null) {
+		$outcomeMode = 'classification';
+	}
+
+	$allowedBatchMethods = ['none', 'eb_combat', 'location_only', 'ols_residualize', 'combat_plus_ols'];
+	$batchAdjustMethod = isset($rawQueueOpts['batchAdjustMethod']) && is_scalar($rawQueueOpts['batchAdjustMethod'])
+		? strtolower(trim((string) $rawQueueOpts['batchAdjustMethod']))
+		: 'none';
+	if (!in_array($batchAdjustMethod, $allowedBatchMethods, true)) {
+		$batchAdjustMethod = 'none';
+	}
+
+	$rawCvConfig = (isset($rawQueueOpts['cvConfig']) && is_array($rawQueueOpts['cvConfig'])) ? $rawQueueOpts['cvConfig'] : null;
+	if ($rawCvConfig === null) {
+		foreach ($decodedResampleOpts as $rOpts) {
+			if (isset($rOpts['cvConfig']) && is_array($rOpts['cvConfig'])) {
+				$rawCvConfig = $rOpts['cvConfig'];
+				break;
+			}
+		}
+	}
+	$cvMethod = (is_array($rawCvConfig) && isset($rawCvConfig['method']) && is_scalar($rawCvConfig['method']))
+		? strtolower(trim((string) $rawCvConfig['method']))
+		: 'repeatedcv';
+	if (!in_array($cvMethod, ['repeatedcv', 'cv'], true)) {
+		$cvMethod = 'repeatedcv';
+	}
+	$cvFolds = (is_array($rawCvConfig) && isset($rawCvConfig['folds']) && is_numeric($rawCvConfig['folds']))
+		? max(3, min(10, (int) $rawCvConfig['folds']))
+		: 10;
+	$defaultCvRepeats = ($cvMethod === 'cv') ? 1 : 2;
+	$cvRepeats = (is_array($rawCvConfig) && isset($rawCvConfig['repeats']) && is_numeric($rawCvConfig['repeats']))
+		? max(1, min(5, (int) $rawCvConfig['repeats']))
+		: $defaultCvRepeats;
+	if ($cvMethod === 'cv') {
+		$cvRepeats = 1;
+	}
+	$cvConfig = [
+		'method' => $cvMethod,
+		'folds' => $cvFolds,
+		'repeats' => $cvRepeats,
+	];
+
+	$imbalanceSampling = isset($rawQueueOpts['imbalanceSampling']) && is_scalar($rawQueueOpts['imbalanceSampling'])
+		? strtolower(trim((string) $rawQueueOpts['imbalanceSampling']))
+		: 'none';
+	if (!in_array($imbalanceSampling, ['none', 'down', 'up', 'smote'], true)) {
+		$imbalanceSampling = 'none';
+	}
+	$permuteLabels = filter_var($rawQueueOpts['permuteLabels'] ?? false, FILTER_VALIDATE_BOOLEAN);
+
+	// Decode configured package IDs and resolve internal_ids via ModelsPackages
+	$rawPkgs = json_decode((string) ($queueRow['packages'] ?? ''), true);
+	$packageIDs = [];
+	$seenPkgIds = [];
+	if (is_array($rawPkgs)) {
+		foreach ($rawPkgs as $pEntry) {
+			$pid = is_array($pEntry)
+				? (int) ($pEntry['packageID'] ?? ($pEntry['id'] ?? 0))
+				: (is_numeric($pEntry) ? (int) $pEntry : 0);
+			if ($pid > 0 && !isset($seenPkgIds[$pid])) {
+				$seenPkgIds[$pid] = true;
+				$packageIDs[] = $pid;
+			}
+		}
+	}
+
+	$packageInternalIDs = [];
+	if (!empty($packageIDs)) {
+		/** @var \PANDORA\Models\ModelsPackages $ModelsPackages */
+		$ModelsPackages = $this->get('PANDORA\Models\ModelsPackages');
+		$pkgRows = $ModelsPackages->getPackages([0, 1], $packageIDs);
+		$internalById = [];
+		if (is_array($pkgRows)) {
+			foreach ($pkgRows as $pRow) {
+				$pId = isset($pRow['id']) ? (int) $pRow['id'] : 0;
+				$internalId = isset($pRow['internal_id']) ? trim((string) $pRow['internal_id']) : '';
+				if ($pId > 0 && $internalId !== '') {
+					$internalById[$pId] = $internalId;
+				}
+			}
+		}
+		$seenInternals = [];
+		foreach ($packageIDs as $pid) {
+			if (isset($internalById[$pid]) && !isset($seenInternals[$internalById[$pid]])) {
+				$seenInternals[$internalById[$pid]] = true;
+				$packageInternalIDs[] = $internalById[$pid];
+			}
+		}
+	}
+
+	// Determine filterFeatures (explicit boolean if persisted, else clean inference)
+	if (array_key_exists('filterFeatures', $rawQueueOpts) && is_bool($rawQueueOpts['filterFeatures'])) {
+		$filterFeatures = $rawQueueOpts['filterFeatures'];
+	} else {
+		$hasAllToken = false;
+		foreach ($features as $fEntry) {
+			if (is_array($fEntry) && isset($fEntry['remapped']) && strtoupper(trim((string) $fEntry['remapped'])) === 'ALL') {
+				$hasAllToken = true;
+				break;
+			}
+		}
+		if ($hasAllToken || count($features) === 0) {
+			$filterFeatures = true;
+		} elseif (count($excludeFeatures) > 0) {
+			$filterFeatures = true;
+		} elseif ($columnsTotal !== null && $columnsTotal > 0) {
+			$nonPredictorKeys = [];
+			$nonPredictorFallbackCount = 0;
+			foreach ([$outcome, $classes, $survivalTimeColumn, $groupColumn, $batchColumn, $timeSeries, $formula, $residualizeCovariates] as $roleList) {
+				foreach ($roleList as $roleCol) {
+					$rKey = (is_array($roleCol) && isset($roleCol['remapped']) && trim((string) $roleCol['remapped']) !== '')
+						? trim((string) $roleCol['remapped'])
+						: '';
+					if ($rKey !== '') {
+						$nonPredictorKeys[$rKey] = true;
+					} else {
+						$nonPredictorFallbackCount++;
+					}
+				}
+			}
+			$nonPredictorCount = count($nonPredictorKeys) + $nonPredictorFallbackCount;
+			$filterFeatures = (count($features) >= max(1, $columnsTotal - $nonPredictorCount - 1));
+		} else {
+			$filterFeatures = false;
+		}
+	}
+	$featureSelectionMode = $filterFeatures ? 'ALL' : 'SUBSET';
+
+	$extraction = !empty($queueRow['queueExtraction']) && (int) $queueRow['queueExtraction'] === 1;
+	$backwardSelection = !empty($queueRow['backwardSelection']) && (int) $queueRow['backwardSelection'] === 1;
+
+	return $response->withJson([
+		'success' => true,
+		'config' => [
+			'queueID' => (int) $queueRow['id'],
+			'queueName' => (string) ($queueRow['queueName'] ?? ''),
+			'status' => (int) ($queueRow['status'] ?? 0),
+			'created' => $queueRow['created'] ?? null,
+			'sourceFile' => $sourceFile,
+			'packageIDs' => $packageIDs,
+			'packageInternalIDs' => $packageInternalIDs,
+			'extraction' => $extraction,
+			'backwardSelection' => $backwardSelection,
+			'filterFeatures' => $filterFeatures,
+			'featureSelectionMode' => $featureSelectionMode,
+			'modelProcessingTimeLimit' => $modelProcessingTimeLimit,
+			'selectedOptions' => [
+				'features' => $features,
+				'excludeFeatures' => $excludeFeatures,
+				'outcome' => $outcome,
+				'classes' => $classes,
+				'formula' => $formula,
+				'time_series' => $timeSeries,
+				'preProcess' => $preProcess,
+				'partitionSplit' => $partitionSplit,
+				'outcomeMode' => $outcomeMode,
+				'survivalTimeColumn' => $survivalTimeColumn,
+				'groupColumn' => $groupColumn,
+				'batchColumn' => $batchColumn,
+				'batchAdjustMethod' => $batchAdjustMethod,
+				'residualizeCovariates' => $residualizeCovariates,
+				'cvConfig' => $cvConfig,
+				'imbalanceSampling' => $imbalanceSampling,
+				'permuteLabels' => $permuteLabels,
+			],
+			'warnings' => $warnings,
+		],
+	]);
+});

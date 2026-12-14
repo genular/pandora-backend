@@ -100,7 +100,7 @@ pandora_resolve_user_artifact <- function(uid, object_hash, preferred_exts = NUL
         }
     }
 
-    # 2. Controlled fallback: strictly within the caller's uid_<uid> plots cache directory and mtime <= 24h
+    # 2. Controlled fallback: strictly within the caller's uid_<uid> plots cache directory and mtime <= 48h
     user_dir <- sub("/+$", "", normalizePath(get_plots_cache_dir(uid = uid_int), winslash = "/", mustWork = FALSE))
     expected_suffix <- paste0("/uid_", uid_int)
     if (!endsWith(user_dir, expected_suffix) || !dir.exists(user_dir)) {
@@ -113,7 +113,7 @@ pandora_resolve_user_artifact <- function(uid, object_hash, preferred_exts = NUL
             real_cand <- normalizePath(cand, winslash = "/", mustWork = TRUE)
             fi <- file.info(real_cand)
             age_sec <- suppressWarnings(as.numeric(difftime(now_ts, fi$mtime, units = "secs")))
-            if (is.finite(age_sec) && age_sec <= 86400) {
+            if (is.finite(age_sec) && age_sec <= 172800) {
                 return(list(path = real_cand, ext = ext, mime = pandora_infer_artifact_mime(ext), registered = FALSE))
             }
         }

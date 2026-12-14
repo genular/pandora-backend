@@ -153,36 +153,23 @@ pandora$handle$plots$editing$cohort$exportCsv <- expression(
         }
 
         # Map column names from fileHeader$remapped -> fileHeader$original (preserving unique non-empty names)
-        if ("details" %in% names(selectedFileDetails) &&
-            !is.na(selectedFileDetails[1, ]$details) &&
-            nzchar(as.character(selectedFileDetails[1, ]$details))) {
-            fh_raw <- tryCatch(jsonlite::fromJSON(as.character(selectedFileDetails[1, ]$details)), error = function(e) NULL)
-            if (!is.null(fh_raw) && !is.null(fh_raw$header) && !is.null(fh_raw$header$formatted)) {
-                fh_df <- tryCatch({
-                    if (is.data.frame(fh_raw$header$formatted)) {
-                        fh_raw$header$formatted
-                    } else {
-                        plyr::ldply(fh_raw$header$formatted, data.frame)
-                    }
-                }, error = function(e) NULL)
-                if (is.data.frame(fh_df) && all(c("remapped", "original") %in% names(fh_df))) {
-                    remap_vec <- as.character(fh_df$remapped)
-                    orig_vec <- trimws(as.character(fh_df$original))
-                    cur_names <- names(dataset)
-                    new_names <- cur_names
-                    mi <- match(cur_names, remap_vec)
-                    has_m <- !is.na(mi) & !is.na(orig_vec[mi]) & nzchar(orig_vec[mi])
-                    new_names[has_m] <- orig_vec[mi[has_m]]
-                    empty_m <- is.na(new_names) | !nzchar(trimws(new_names))
-                    if (any(empty_m)) {
-                        new_names[empty_m] <- paste0("column_", which(empty_m))
-                    }
-                    if (anyDuplicated(new_names)) {
-                        new_names <- make.unique(new_names, sep = "_")
-                    }
-                    names(dataset) <- new_names
-                }
+        fh_df <- tryCatch(pandora_load_file_header(selectedFileDetails), error = function(e) NULL)
+        if (is.data.frame(fh_df) && nrow(fh_df) > 0L && all(c("remapped", "original") %in% names(fh_df))) {
+            remap_vec <- as.character(fh_df$remapped)
+            orig_vec <- trimws(as.character(fh_df$original))
+            cur_names <- names(dataset)
+            new_names <- cur_names
+            mi <- match(cur_names, remap_vec)
+            has_m <- !is.na(mi) & !is.na(orig_vec[mi]) & nzchar(orig_vec[mi])
+            new_names[has_m] <- orig_vec[mi[has_m]]
+            empty_m <- is.na(new_names) | !nzchar(trimws(new_names))
+            if (any(empty_m)) {
+                new_names[empty_m] <- paste0("column_", which(empty_m))
             }
+            if (anyDuplicated(new_names)) {
+                new_names <- make.unique(new_names, sep = "_")
+            }
+            names(dataset) <- new_names
         }
 
         n_total <- nrow(dataset)
@@ -448,39 +435,26 @@ pandora$handle$plots$editing$cohort$inspect <- expression(
         col_original <- trimws(col_remapped)
         col_position <- seq_len(n_cols)
 
-        if ("details" %in% names(selectedFileDetails) &&
-            !is.na(selectedFileDetails[1, ]$details) &&
-            nzchar(as.character(selectedFileDetails[1, ]$details))) {
-            fh_raw <- tryCatch(jsonlite::fromJSON(as.character(selectedFileDetails[1, ]$details)), error = function(e) NULL)
-            if (!is.null(fh_raw) && !is.null(fh_raw$header) && !is.null(fh_raw$header$formatted)) {
-                fh_df <- tryCatch({
-                    if (is.data.frame(fh_raw$header$formatted)) {
-                        fh_raw$header$formatted
-                    } else {
-                        plyr::ldply(fh_raw$header$formatted, data.frame)
-                    }
-                }, error = function(e) NULL)
-                if (is.data.frame(fh_df) && all(c("remapped", "original") %in% names(fh_df))) {
-                    remap_vec <- as.character(fh_df$remapped)
-                    orig_vec <- trimws(as.character(fh_df$original))
-                    pos_vec <- if ("position" %in% names(fh_df)) suppressWarnings(as.integer(as.numeric(fh_df$position))) else rep(NA_integer_, nrow(fh_df))
-                    mi <- match(col_remapped, remap_vec)
-                    if (all(is.na(mi))) {
-                        mi_orig <- match(col_original, orig_vec)
-                        has_o <- !is.na(mi_orig)
-                        if (any(has_o)) {
-                            valid_r <- has_o & !is.na(remap_vec[mi_orig]) & nzchar(trimws(remap_vec[mi_orig]))
-                            col_remapped[valid_r] <- remap_vec[mi_orig[valid_r]]
-                            valid_p <- has_o & !is.na(pos_vec[mi_orig])
-                            col_position[valid_p] <- pos_vec[mi_orig[valid_p]]
-                        }
-                    } else {
-                        has_m <- !is.na(mi) & !is.na(orig_vec[mi]) & nzchar(orig_vec[mi])
-                        col_original[has_m] <- orig_vec[mi[has_m]]
-                        valid_p <- !is.na(mi) & !is.na(pos_vec[mi])
-                        col_position[valid_p] <- pos_vec[mi[valid_p]]
-                    }
+        fh_df <- tryCatch(pandora_load_file_header(selectedFileDetails), error = function(e) NULL)
+        if (is.data.frame(fh_df) && nrow(fh_df) > 0L && all(c("remapped", "original") %in% names(fh_df))) {
+            remap_vec <- as.character(fh_df$remapped)
+            orig_vec <- trimws(as.character(fh_df$original))
+            pos_vec <- if ("position" %in% names(fh_df)) suppressWarnings(as.integer(as.numeric(fh_df$position))) else rep(NA_integer_, nrow(fh_df))
+            mi <- match(col_remapped, remap_vec)
+            if (all(is.na(mi))) {
+                mi_orig <- match(col_original, orig_vec)
+                has_o <- !is.na(mi_orig)
+                if (any(has_o)) {
+                    valid_r <- has_o & !is.na(remap_vec[mi_orig]) & nzchar(trimws(remap_vec[mi_orig]))
+                    col_remapped[valid_r] <- remap_vec[mi_orig[valid_r]]
+                    valid_p <- has_o & !is.na(pos_vec[mi_orig])
+                    col_position[valid_p] <- pos_vec[mi_orig[valid_p]]
                 }
+            } else {
+                has_m <- !is.na(mi) & !is.na(orig_vec[mi]) & nzchar(orig_vec[mi])
+                col_original[has_m] <- orig_vec[mi[has_m]]
+                valid_p <- !is.na(mi) & !is.na(pos_vec[mi])
+                col_position[valid_p] <- pos_vec[mi[valid_p]]
             }
         }
         empty_orig <- is.na(col_original) | !nzchar(col_original)

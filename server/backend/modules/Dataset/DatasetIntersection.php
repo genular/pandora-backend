@@ -76,6 +76,211 @@ class DatasetIntersection {
         return in_array($trimmed, ["", "na", "nan", "n/a", "null", "#n/a", "nil"], true);
     }
 
+    /** Pre-flight dataset health error codes emitted by fast_ingest_cli.R intersect */
+    private const PREFLIGHT_ERROR_CODES = [
+        'OUTCOME_SINGLE_CLASS' => true,
+        'OUTCOME_TOO_MANY_CLASSES' => true,
+        'OUTCOME_RARE_CLASS_UNSPLITABLE' => true,
+        'GROUP_OUTCOME_CONFOUNDED' => true,
+        'NO_VALID_PREDICTORS' => true,
+        'INSUFFICIENT_SAMPLES' => true,
+        'INVALID_REGRESSION_OUTCOME' => true,
+        'INVALID_SURVIVAL_OUTCOME' => true,
+        'INVALID_OUTCOME_COLUMN' => true,
+    ];
+
+    /**
+     * Fast C/R data.table dataset intersection, resample CSV generation, and pre-flight
+     * dataset health verification via shell-less `fast_ingest_cli.R intersect`.
+     *
+     * @param string               $inputCsv
+     * @param string               $outputDir
+     * @param array<int, string>   $selectedFeatures
+     * @param string               $outcomeCol
+     * @param array<string, mixed> $options
+     * @return array<string, mixed>
+     */
+    public function fastIntersectAndGenerateResamples(
+        string $inputCsv,
+        string $outputDir,
+        array $selectedFeatures,
+        string $outcomeCol,
+        array $options = []
+    ): array {
+        $backendRoot = realpath(__DIR__ . '/../../../..');
+        if ($backendRoot === false || $backendRoot === '') {
+            $backendRoot = dirname(__DIR__, 4);
+        }
+        $scriptPath = $backendRoot . '/server/includes/scripts/fast_ingest_cli.R';
+        if (!is_file($scriptPath) || is_link($scriptPath)) {
+            return ['available' => false, 'success' => false, 'errorCode' => 'FAST_INGEST_UNAVAILABLE', 'message' => 'Fast ingest CLI script not found.'];
+        }
+        $rscriptBin = is_executable('/usr/bin/Rscript') ? '/usr/bin/Rscript' : $this->Helpers->which_cmd('Rscript');
+        if (!is_string($rscriptBin) || $rscriptBin === '' || !is_executable($rscriptBin)) {
+            return ['available' => false, 'success' => false, 'errorCode' => 'FAST_INGEST_UNAVAILABLE', 'message' => 'Rscript binary not available.'];
+        }
+
+        try {
+            $runtimeTmp = Helpers::resolveRuntimePath($this->Config, 'tmp');
+        } catch (\Throwable $e) {
+            return ['available' => false, 'success' => false, 'errorCode' => 'FAST_INGEST_UNAVAILABLE', 'message' => 'Runtime tmp directory unavailable.'];
+        }
+
+        if (!is_dir($outputDir) && !@mkdir($outputDir, 0770, true) && !is_dir($outputDir)) {
+            return ['available' => false, 'success' => false, 'errorCode' => 'FAST_INGEST_UNAVAILABLE', 'message' => 'Failed to create resample output directory.'];
+        }
+
+        $token = getmypid() . '_' . bin2hex(random_bytes(6));
+        $specPath = $runtimeTmp . '/fast_intersect_spec_' . $token . '.json';
+        $outPath = $runtimeTmp . '/fast_intersect_out_' . $token . '.json';
+
+        $outcomeMode = isset($options['outcomeMode']) ? strtolower(trim((string) $options['outcomeMode'])) : 'classification';
+        if (!in_array($outcomeMode, ['classification', 'regression', 'survival'], true)) {
+            $outcomeMode = 'classification';
+        }
+        $partitionSplit = isset($options['partitionSplit']) && is_numeric($options['partitionSplit']) ? (float) $options['partitionSplit'] : 75.0;
+        if ($partitionSplit <= 0 || $partitionSplit >= 100) {
+            $partitionSplit = 75.0;
+        }
+        $cvFolds = isset($options['cvFolds']) && is_numeric($options['cvFolds']) ? max(2, min(20, (int) $options['cvFolds'])) : 10;
+
+        $spec = [
+            'input_csv' => $inputCsv,
+            'output_dir' => $outputDir,
+            'selected_features' => array_values(array_map('strval', $selectedFeatures)),
+            'outcome_col' => (string) $outcomeCol,
+            'classes_cols' => array_values(array_map('strval', (array) ($options['classesCols'] ?? []))),
+            'time_series_cols' => array_values(array_map('strval', (array) ($options['timeSeriesCols'] ?? []))),
+            'survival_time_col' => (!empty($options['survivalTimeColumn']) && is_string($options['survivalTimeColumn'])) ? trim($options['survivalTimeColumn']) : null,
+            'group_col' => (!empty($options['groupColumn']) && is_string($options['groupColumn'])) ? trim($options['groupColumn']) : null,
+            'batch_col' => (!empty($options['batchColumn']) && is_string($options['batchColumn'])) ? trim($options['batchColumn']) : null,
+            'residualize_cols' => array_values(array_map('strval', (array) ($options['residualizeCols'] ?? []))),
+            'outcome_mode' => $outcomeMode,
+            'partition_split' => $partitionSplit,
+            'cv_folds' => $cvFolds,
+            'extraction' => !empty($options['extraction']),
+            'impute' => !empty($options['impute']),
+            'n_threads' => isset($options['nThreads']) && is_numeric($options['nThreads']) ? max(1, min(8, (int) $options['nThreads'])) : 4,
+        ];
+
+        $specJson = json_encode($spec, JSON_UNESCAPED_SLASHES);
+        if (!is_string($specJson) || @file_put_contents($specPath, $specJson, LOCK_EX) === false) {
+            @unlink($specPath);
+            return ['available' => false, 'success' => false, 'errorCode' => 'FAST_INGEST_UNAVAILABLE', 'message' => 'Failed to write intersect spec file.'];
+        }
+        @chmod($specPath, 0660);
+
+        $exitCode = -1;
+        $stderr = '';
+        $decoded = null;
+        try {
+            $cmd = [$rscriptBin, '--vanilla', $scriptPath, 'intersect', $specPath, $outPath];
+            $descriptors = [
+                0 => ['pipe', 'r'],
+                1 => ['pipe', 'w'],
+                2 => ['pipe', 'w'],
+            ];
+            $proc = @proc_open($cmd, $descriptors, $pipes, null, null, ['bypass_shell' => true]);
+            if (!is_resource($proc)) {
+                return ['available' => false, 'success' => false, 'errorCode' => 'FAST_INGEST_UNAVAILABLE', 'message' => 'proc_open failed.'];
+            }
+            fclose($pipes[0]);
+            stream_get_contents($pipes[1]);
+            $stderr = (string) stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $exitCode = (int) proc_close($proc);
+
+            if ($exitCode === 0 && is_file($outPath) && !is_link($outPath)) {
+                $rawOut = @file_get_contents($outPath);
+                if (is_string($rawOut) && $rawOut !== '') {
+                    $parsed = json_decode($rawOut, true);
+                    if (is_array($parsed)) {
+                        $decoded = $parsed;
+                    }
+                }
+            }
+        } finally {
+            if (is_file($specPath) || is_link($specPath)) {
+                @unlink($specPath);
+            }
+            if (is_file($outPath) || is_link($outPath)) {
+                @unlink($outPath);
+            }
+        }
+
+        if (!is_array($decoded) || !array_key_exists('success', $decoded)) {
+            $this->logger->addWarning('==> WARN: fast_ingest_cli.R intersect fallback (exit=' . $exitCode . '): ' . substr(trim($stderr), 0, 240));
+            return ['available' => false, 'success' => false, 'errorCode' => 'FAST_INGEST_CLI_FAILED', 'message' => 'Fast intersect CLI failed unexpectedly.'];
+        }
+
+        $diagnostics = (isset($decoded['diagnostics']) && is_array($decoded['diagnostics'])) ? $decoded['diagnostics'] : [];
+        if (isset($diagnostics['warnings']) && !is_array($diagnostics['warnings'])) {
+            $diagnostics['warnings'] = [];
+        }
+
+        if (empty($decoded['success'])) {
+            $errCode = isset($decoded['errorCode']) && is_string($decoded['errorCode']) ? trim($decoded['errorCode']) : 'PREFLIGHT_FAILED';
+            $errMsg = isset($decoded['message']) && is_string($decoded['message']) ? trim($decoded['message']) : 'Dataset failed pre-flight health checks.';
+            if (isset(self::PREFLIGHT_ERROR_CODES[$errCode])) {
+                return [
+                    'available' => true,
+                    'success' => false,
+                    'errorCode' => $errCode,
+                    'message' => $errMsg,
+                    'diagnostics' => $diagnostics,
+                ];
+            }
+            $this->logger->addWarning('==> WARN: fast_ingest_cli.R intersect error (' . $errCode . '): ' . substr($errMsg, 0, 240));
+            return ['available' => false, 'success' => false, 'errorCode' => $errCode, 'message' => $errMsg];
+        }
+
+        $rawResamples = isset($decoded['resamples']) && is_array($decoded['resamples']) ? $decoded['resamples'] : [];
+        if (isset($rawResamples['file_path'])) {
+            $rawResamples = [$rawResamples];
+        }
+
+        $normalized = [];
+        foreach ($rawResamples as $rItem) {
+            if (!is_array($rItem) || empty($rItem['file_path']) || !is_string($rItem['file_path'])) {
+                continue;
+            }
+            $rPath = $rItem['file_path'];
+            if (is_link($rPath) || !is_file($rPath)) {
+                continue;
+            }
+            $feats = $rItem['features'] ?? [];
+            if (is_string($feats)) {
+                $feats = [$feats];
+            } elseif (!is_array($feats)) {
+                $feats = [];
+            }
+            $nSamples = isset($rItem['samples_total']) ? (int) $rItem['samples_total'] : 0;
+            $nFeats = isset($rItem['features_total']) ? (int) $rItem['features_total'] : count($feats);
+            $dp = isset($rItem['datapoints']) ? (int) $rItem['datapoints'] : ($nSamples * $nFeats);
+            $normalized[] = [
+                'totalFeatures' => $nFeats,
+                'listFeatures' => array_values(array_map('strval', $feats)),
+                'listSamples' => $nSamples > 0 ? ['1-' . $nSamples] : [],
+                'totalSamples' => $nSamples,
+                'samplesTraining' => isset($rItem['samples_training']) ? (int) $rItem['samples_training'] : 0,
+                'samplesTesting' => isset($rItem['samples_testing']) ? (int) $rItem['samples_testing'] : 0,
+                'totalDatapoints' => $dp,
+                'isSelected' => true,
+                'isValid' => true,
+                'message' => [],
+                'resamplePath' => $rPath,
+            ];
+        }
+
+        return [
+            'available' => true,
+            'success' => true,
+            'diagnostics' => $diagnostics,
+            'resamples' => $normalized,
+        ];
+    }
+
     /**
      * Create new Resample Dataset from Intersect Calculation
      * Creates new CSV files from original file and keeps only columns and samples for specific intersection
@@ -246,6 +451,7 @@ class DatasetIntersection {
 
         $reader->setHeaderOffset(0);
         $dataHeader = $reader->getHeader();
+        $dataHeaderIndex = array_flip($dataHeader);
         // file_put_contents("/mnt/genular/pandora-backend/SHARED_DATA/uploads/data", implode(',', $dataHeader));
         // exit;
         $this->outcomeColumn = $outcome["remapped"];
@@ -343,9 +549,9 @@ class DatasetIntersection {
                     ) {
                         continue;
                     }
-                    // Map column name to column number
+                    // Map column name to column number in O(1)
                     if (!isset($headerMapping[$recordID])) {
-                        $headerMapping[$recordID] = array_search($recordID, $dataHeader);
+                        $headerMapping[$recordID] = $dataHeaderIndex[$recordID] ?? false;
                     }
                     $isNumeric = is_numeric($recordValue);
                     $isMissing = !$isNumeric && $this->isMissingToken($recordValue);

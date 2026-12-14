@@ -191,12 +191,12 @@ pandora$handle$plots$exploration$learningCurve <- expression(
                 targetSizes = target_sizes,
                 scaleMode = scale_mode,
                 seed = seed,
-                v = 1L
+                v = 2L
             ),
             uid = req_uid,
             hex_len = 40L
         )
-        rds_path <- file.path(cache_dir, paste0("learning_curve_resp_v1_", cache_key, ".rds"))
+        rds_path <- file.path(cache_dir, paste0("learning_curve_resp_v2_", cache_key, ".rds"))
 
         try_read_cached <- function() {
             if (isTRUE(force_refresh) || !file.exists(rds_path)) {
@@ -213,7 +213,10 @@ pandora$handle$plots$exploration$learningCurve <- expression(
             } else {
                 ""
             }
-            if (is.list(cached) && nzchar(csv_p) && file.exists(csv_p) && nzchar(svg_p) && file.exists(svg_p)) {
+            if (is.list(cached) &&
+                nzchar(csv_p) && file.exists(csv_p) &&
+                nzchar(svg_p) && file.exists(svg_p) &&
+                isTRUE(pandora_verify_response_assets(cached, cache_dir = cache_dir))) {
                 try(pandora_register_temp_artifact(req_uid, csv_p, "text/csv; charset=utf-8", cached$saveCsvHash), silent = TRUE)
                 try(pandora_register_temp_artifact(req_uid, svg_p, "image/svg+xml", cached$plotSvgHash), silent = TRUE)
                 return(list(success = TRUE, message = cached))

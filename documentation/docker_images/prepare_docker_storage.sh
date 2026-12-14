@@ -9,7 +9,7 @@ BACKEND_DIR="/var/www/genular/pandora-backend"
 CONFIG_FILE="${BACKEND_DIR}/config.yml"
 
 ensure_runtime_tree() {
-	local base_dir="$1"
+	local base_dir="${1%/}"
 	sudo mkdir -p \
 		"${base_dir}" \
 		"${base_dir}/downloads" \
@@ -18,6 +18,7 @@ ensure_runtime_tree() {
 		"${base_dir}/php_sessions" \
 		"${base_dir}/uploads" \
 		"${base_dir}/locks" \
+		"${base_dir}/locks/cancel" \
 		"${base_dir}/extract" \
 		"${base_dir}/tmp"
 	sudo chown -R genular:www-data "${base_dir}"
@@ -29,8 +30,17 @@ ensure_runtime_tree() {
 		"${base_dir}/php_sessions" \
 		"${base_dir}/uploads" \
 		"${base_dir}/locks" \
+		"${base_dir}/locks/cancel" \
 		"${base_dir}/extract" \
 		"${base_dir}/tmp"
+	# Atomically maintain /mnt/runtime_active symlink for Nginx X-Accel-Redirect plots_cache streaming
+	local runtime_link_tmp="/mnt/.runtime_active.tmp.$$"
+	if sudo ln -sfn "${base_dir}" "${runtime_link_tmp}" && sudo mv -Tf "${runtime_link_tmp}" /mnt/runtime_active; then
+		:
+	else
+		sudo rm -f "${runtime_link_tmp}" 2>/dev/null || true
+		sudo ln -sfn "${base_dir}" /mnt/runtime_active
+	fi
 }
 
 needs_storage_post_install() {

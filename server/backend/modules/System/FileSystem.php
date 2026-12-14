@@ -34,6 +34,8 @@ class FileSystem {
 	private $temp_dir = "/tmp";
 	private $storage_type = "remote";
 	private $targz = false;
+	/** @var \Noodlehaus\Config|null */
+	private static $fallbackConfigCache = null;
 
 	public function __construct(
 		Medoo $database,
@@ -313,6 +315,50 @@ class FileSystem {
 		}
 	}
 	/**
+	 * Safely resolve a relative storage path (e.g. sibling .catalog.tsv.gz) inside local data storage,
+	 * rejecting path traversal, NUL bytes, symlinks, and escapes outside data_path.
+	 */
+	public static function resolveLocalStoragePath(?\Noodlehaus\Config $config, string $relativePath): ?string {
+		$rel = ltrim(str_replace('\\', '/', trim($relativePath)), '/');
+		if ($rel === '' || strpos($rel, '..') !== false || strpos($rel, "\0") !== false) {
+			return null;
+		}
+		if ($config === null) {
+			if (self::$fallbackConfigCache === null) {
+				self::$fallbackConfigCache = SystemReadinessService::loadConfigSafely();
+			}
+			$config = self::$fallbackConfigCache;
+		}
+		if ($config === null) {
+			return null;
+		}
+		$rawDataPath = (string) $config->get('default.storage.local.data_path', '');
+		if ($rawDataPath === '' || stripos($rawDataPath, 'PLACEHOLDER') === 0) {
+			return null;
+		}
+		$dataRoot = realpath($rawDataPath);
+		if ($dataRoot === false || !is_dir($dataRoot)) {
+			return null;
+		}
+		$candidate = $dataRoot . DIRECTORY_SEPARATOR . $rel;
+		if (is_link($candidate) || !is_file($candidate) || !is_readable($candidate)) {
+			return null;
+		}
+		$real = realpath($candidate);
+		if ($real === false || strpos($real, $dataRoot . DIRECTORY_SEPARATOR) !== 0) {
+			return null;
+		}
+		return $real;
+	}
+
+	/**
+	 * Instance wrapper around resolveLocalStoragePath() for reading local storage artifacts such as .catalog.tsv.gz.
+	 */
+	public function resolveDataLocalPath(string $relativePath): ?string {
+		return self::resolveLocalStoragePath($this->Config, $relativePath);
+	}
+
+	/**
 	 * [deleteFileByID description]
 	 * @param  [type] $file_id          [description]
 	 * @param  [type] $remote_file_path [description]
@@ -324,8 +370,20 @@ class FileSystem {
 			"id" => $file_id,
 		]);
 		if ($data->rowCount() > 0) {
-			if ($this->filesystem->has($remote_file_path)) {
+			if (is_string($remote_file_path) && $remote_file_path !== '' && $this->filesystem->has($remote_file_path)) {
 				$response = $this->filesystem->delete($remote_file_path);
+			}
+			// Remove sibling wide-omics column catalogs if present alongside <hash>.tar.gz
+			if (is_string($remote_file_path) && $remote_file_path !== '' && preg_match('/\.tar\.gz$/i', $remote_file_path) === 1) {
+				$stem = (string) preg_replace('/\.tar\.gz$/i', '', $remote_file_path);
+				foreach ([$stem . '.catalog.rds', $stem . '.catalog.tsv.gz'] as $siblingPath) {
+					try {
+						if ($this->filesystem->has($siblingPath)) {
+							$this->filesystem->delete($siblingPath);
+						}
+					} catch (\Throwable $ignored) {
+					}
+				}
 			}
 		}
 
@@ -380,8 +438,10 @@ class FileSystem {
 
 	/**
 	 * Upload file on storage filesystem jailed strictly under users/<uid>/.
+	 * When $details contains local sidecar catalog paths (`catalog_tsv_local` / `catalog_rds_local`),
+	 * uploads them right alongside the archive and populates `catalog_path` & `catalog_rds_path`.
 	 */
-	public function uploadFile($user_id, $file_from, $upload_directory, bool $allowSystemPrefix = false) {
+	public function uploadFile($user_id, $file_from, $upload_directory, bool $allowSystemPrefix = false, ?array &$details = null) {
 	    $uid = (int) $user_id;
 	    if ($uid <= 0 || is_link($file_from) || !is_file($file_from)) {
 	        throw new \RuntimeException("Invalid upload source or user.");
@@ -418,6 +478,51 @@ class FileSystem {
 	    } finally {
 	        if (is_resource($stream)) {
 	            fclose($stream);
+	        }
+	    }
+
+	    // Upload optional sibling wide-omics sidecar catalogs (.catalog.tsv.gz & .catalog.rds) beside the archive
+	    if (is_array($details)) {
+	        $remoteDir = dirname($file_to);
+	        $remoteBase = basename($file_to);
+	        $remoteStem = (string) preg_replace('/\.tar\.gz$/i', '', $remoteBase);
+
+	        $sidecars = [
+	            'catalog_tsv_local' => ['suffix' => '.catalog.tsv.gz', 'topKey' => 'catalog_path', 'detKey' => 'catalog_path'],
+	            'catalog_rds_local' => ['suffix' => '.catalog.rds', 'topKey' => 'catalog_rds_path', 'detKey' => 'catalog_rds_path'],
+	        ];
+	        foreach ($sidecars as $localKey => $meta) {
+	            $localPath = isset($details[$localKey]) && is_string($details[$localKey]) ? $details[$localKey] : '';
+	            if ($localPath === '' || is_link($localPath) || !is_file($localPath)) {
+	                continue;
+	            }
+	            $remoteSibling = $remoteDir . '/' . $remoteStem . $meta['suffix'];
+	            $sStream = @fopen($localPath, 'rb');
+	            if ($sStream !== false) {
+	                try {
+	                    if ($this->filesystem->putStream($remoteSibling, $sStream)) {
+	                        if ($this->storage_type === 'local') {
+	                            $absLocal = self::resolveLocalStoragePath($this->Config, $remoteSibling);
+	                            if ($absLocal !== null) {
+	                                @chmod($absLocal, 0660);
+	                            }
+	                        }
+	                        $details[$meta['topKey']] = $remoteSibling;
+	                        if (!isset($details['details']) || !is_array($details['details'])) {
+	                            $details['details'] = [];
+	                        }
+	                        $details['details'][$meta['detKey']] = $remoteSibling;
+	                    }
+	                } catch (\Throwable $e) {
+	                    $this->logger->addWarning("==> WARN: Failed to upload sibling catalog {$remoteSibling}: " . $e->getMessage());
+	                } finally {
+	                    if (is_resource($sStream)) {
+	                        fclose($sStream);
+	                    }
+	                }
+	            }
+	            @unlink($localPath);
+	            $details[$localKey] = null;
 	        }
 	    }
 

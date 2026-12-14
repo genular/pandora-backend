@@ -1416,21 +1416,19 @@ run_learning_curve_engine <- function(
     }
     csv_hash <- paste0("lc_forecast_", cache_key)
     csv_path <- file.path(cache_dir, paste0(csv_hash, ".csv"))
-    svg_hash <- paste0("lc_curve_", cache_key)
-    svg_path <- file.path(cache_dir, paste0(svg_hash, ".svg"))
 
-    plot_svg <- NULL
-    plot_png <- NULL
-    plot_png_uri <- NULL
+    plot_ref <- NULL
+    plot_svg_hash <- NULL
     if (isTRUE(write_artifacts)) {
         export_df <- do.call(rbind, export_rows)
         rownames(export_df) <- NULL
         perm_atomic_write_csv(export_df, csv_path)
         pair <- lc_render_plot(models_out, metric_eff, unit_label, pilot_units, alpha, outcome_display, cache_key, cache_dir)
-        plot_svg <- pair$svg
-        plot_png <- pair$png
-        if (!is.null(plot_png) && nzchar(plot_png)) {
-            plot_png_uri <- if (startsWith(plot_png, "data:image/")) plot_png else paste0("data:image/png;base64,", plot_png)
+        plot_ref <- if (is.list(pair$asset)) pair$asset else if (is.list(pair$svg)) pair$svg else NULL
+        if (is.list(plot_ref) && is.character(plot_ref$svgHash) && nzchar(plot_ref$svgHash)) {
+            plot_svg_hash <- plot_ref$svgHash
+        } else if (is.character(pair$svgHash) && length(pair$svgHash) == 1L && nzchar(pair$svgHash)) {
+            plot_svg_hash <- pair$svgHash
         }
     }
 
@@ -1475,12 +1473,13 @@ run_learning_curve_engine <- function(
         cjCurve = cj_curve,
         models = models_out,
         plots = list(
-            learningCurve = plot_svg,
-            learningCurvePng = plot_png,
-            learningCurvePngDataUri = plot_png_uri
+            learningCurve = plot_ref,
+            learningCurvePng = plot_ref,
+            learningCurvePngDataUri = NULL
         ),
-        plotSvgHash = if (isTRUE(write_artifacts) && file.exists(svg_path)) svg_hash else NULL,
-        plotPngDataUri = plot_png_uri,
+        plotSvgHash = plot_svg_hash,
+        plotPngDataUri = NULL,
+        plotAsset = plot_ref,
         saveCsvHash = if (isTRUE(write_artifacts) && file.exists(csv_path)) csv_hash else NULL,
         warnings = I(unique(as.character(warnings_vec)))
     )

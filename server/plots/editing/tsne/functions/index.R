@@ -79,7 +79,9 @@ calculate_tsne <- function(dataset, settings, fileHeader, removeGroups = TRUE){
 
     # Check if GPU is available and RAPIDS cuML is accessible (guard reticulate errors)
     gpu_available <- tryCatch(
-        isTRUE(reticulate::py_module_available("cuml")) && isTRUE(reticulate::py_module_available("cupy")),
+        requireNamespace("reticulate", quietly = TRUE) &&
+            isTRUE(reticulate::py_module_available("cuml")) &&
+            isTRUE(reticulate::py_module_available("cupy")),
         error = function(e) FALSE
     )
 
@@ -384,7 +386,7 @@ plot_tsne <- function(info.norm, groupingVariable = NULL, settings, tmp_hash){
         if (num_groups <= 8L) {
             plot_palette <- tsne_build_palette(num_groups, settings$colorPalette)
         } else {
-            plot_palette <- viridis(num_groups, option = "D")
+            plot_palette <- viridisLite::viridis(num_groups, option = "D")
         }
         
         plotData <- ggplot(info.norm, aes(x = tsne1, y = tsne2, colour = .data[[groupingVariable]])) +

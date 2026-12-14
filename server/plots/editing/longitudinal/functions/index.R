@@ -168,7 +168,7 @@ long_atomic_save_rds <- function(obj, path) {
 }
 
 #' @title Map dataset headers between remapped and original names
-long_apply_header_map <- function(dataset, details_str) {
+long_apply_header_map <- function(dataset, file_details) {
     cur_names <- names(dataset)
     new_names <- cur_names
     alias_keys <- character(0)
@@ -177,25 +177,13 @@ long_apply_header_map <- function(dataset, details_str) {
     remap_vec <- character(0)
     orig_vec <- character(0)
 
-    if (!is.null(details_str) && length(details_str) >= 1L &&
-        !is.na(details_str[1L]) && nzchar(as.character(details_str[1L]))) {
-        fh_raw <- tryCatch(jsonlite::fromJSON(as.character(details_str[1L])), error = function(e) NULL)
-        if (!is.null(fh_raw) && !is.null(fh_raw$header) && !is.null(fh_raw$header$formatted)) {
-            fh_df <- tryCatch({
-                if (is.data.frame(fh_raw$header$formatted)) {
-                    fh_raw$header$formatted
-                } else {
-                    plyr::ldply(fh_raw$header$formatted, data.frame)
-                }
-            }, error = function(e) NULL)
-            if (is.data.frame(fh_df) && all(c("remapped", "original") %in% names(fh_df))) {
-                remap_vec <- as.character(fh_df$remapped)
-                orig_vec <- trimws(as.character(fh_df$original))
-                mi <- match(cur_names, remap_vec)
-                has_m <- !is.na(mi) & !is.na(orig_vec[mi]) & nzchar(orig_vec[mi])
-                new_names[has_m] <- orig_vec[mi[has_m]]
-            }
-        }
+    fh_df <- tryCatch(pandora_load_file_header(file_details), error = function(e) NULL)
+    if (is.data.frame(fh_df) && nrow(fh_df) > 0L && all(c("remapped", "original") %in% names(fh_df))) {
+        remap_vec <- as.character(fh_df$remapped)
+        orig_vec <- trimws(as.character(fh_df$original))
+        mi <- match(cur_names, remap_vec)
+        has_m <- !is.na(mi) & !is.na(orig_vec[mi]) & nzchar(orig_vec[mi])
+        new_names[has_m] <- orig_vec[mi[has_m]]
     }
 
     empty_m <- is.na(new_names) | !nzchar(trimws(new_names))
@@ -1511,7 +1499,7 @@ long_compute_analysis <- function(
 #' @title Build strictly ASCII ggplot2 spaghetti + median/IQR trajectory facet plot
 long_render_trajectory_plot <- function(trajectories, baseline_level, transform_mode, outcome_col = NULL, cache_dir = tempdir(), cache_key = "preview") {
     if (is.null(trajectories) || length(trajectories) == 0L) {
-        return(list(svg = NULL, png = NULL))
+        return(list(svg = NULL, png = NULL, asset = NULL))
     }
 
     line_rows <- list()
@@ -1589,7 +1577,7 @@ long_render_trajectory_plot <- function(trajectories, baseline_level, transform_
     }
 
     if (length(line_rows) == 0L && length(sum_rows) == 0L) {
-        return(list(svg = NULL, png = NULL))
+        return(list(svg = NULL, png = NULL, asset = NULL))
     }
 
     lines_df <- if (length(line_rows) > 0L) do.call(rbind, line_rows) else data.frame(feature = character(0), donor = character(0), group = character(0), time_label = character(0), value = numeric(0), stringsAsFactors = FALSE)
@@ -1748,61 +1736,31 @@ long_render_trajectory_plot <- function(trajectories, baseline_level, transform_
 
     dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE, mode = "0770")
     safe_key <- long_clean_token(cache_key, "preview", 64L)
-    svg_path <- file.path(cache_dir, paste0("long_traj_", safe_key, "_", Sys.getpid(), ".svg"))
-    tmp_svg <- paste0(svg_path, ".tmp.", sample.int(900000L, 1L) + 99999L)
-    png_path <- sub("\\.svg$", ".png", svg_path)
+    p_svg <- pandora_alloc_atomic_svg(cache_dir, safe_key, prefix = "long_traj_")
     dev_open <- FALSE
 
     on.exit({
         if (dev_open && grDevices::dev.cur() > 1L) try(grDevices::dev.off(), silent = TRUE)
-        for (fp in c(tmp_svg, svg_path, png_path)) {
+        for (fp in c(p_svg$tmp_svg, p_svg$tmp_png)) {
             if (file.exists(fp)) try(unlink(fp), silent = TRUE)
         }
     }, add = TRUE)
 
     tryCatch({
-        pandora_open_svg(tmp_svg, width = w, height = h, pointsize = 11, family = "sans", bg = "white")
+        pandora_open_svg(p_svg$tmp_svg, width = w, height = h, pointsize = 11, family = "sans", bg = "white")
         dev_open <- TRUE
         suppressWarnings(print(p))
         grDevices::dev.off()
         dev_open <- FALSE
-        if (!isTRUE(file.rename(tmp_svg, svg_path))) {
-            file.copy(tmp_svg, svg_path, overwrite = TRUE)
-            unlink(tmp_svg)
-        }
-        svg_b64 <- if (exists("optimizeSVGFile", mode = "function")) {
-            val <- optimizeSVGFile(svg_path)
-            if (isFALSE(val)) NULL else as.character(val)
-        } else {
-            raw_svg <- readBin(svg_path, "raw", n = file.info(svg_path)$size)
-            enc <- as.character(RCurl::base64Encode(raw_svg, "txt"))
-            attributes(enc) <- NULL
-            enc
-        }
-        png_b64 <- if (exists("convertSVGtoPNG", mode = "function")) {
-            convertSVGtoPNG(svg_path, dpi = 150)
-        } else {
-            rsvg_bin <- Sys.which("rsvg-convert")
-            if (nzchar(rsvg_bin)) {
-                status <- suppressWarnings(system2(rsvg_bin, c("-d", "150", "-p", "150", "-f", "png", "-o", png_path, svg_path), stdout = FALSE, stderr = FALSE))
-                if (identical(as.integer(status), 0L) && file.exists(png_path) && file.info(png_path)$size > 0) {
-                    raw_png <- readBin(png_path, "raw", n = file.info(png_path)$size)
-                    enc_p <- as.character(RCurl::base64Encode(raw_png, "txt"))
-                    attributes(enc_p) <- NULL
-                    enc_p
-                } else {
-                    NULL
-                }
-            } else {
-                NULL
-            }
-        }
+        comm <- pandora_commit_atomic_svg(p_svg, convert_png = TRUE, return_b64 = FALSE)
+        ref <- if (is.list(comm$asset_ref)) comm$asset_ref else NULL
         list(
-            svg = if (!is.null(svg_b64) && nzchar(svg_b64)) svg_b64 else NULL,
-            png = if (!is.null(png_b64) && nzchar(png_b64)) as.character(png_b64) else NULL
+            svg = ref,
+            png = ref,
+            asset = ref
         )
     }, error = function(e) {
         warning(paste0("==> WARNING: Failed to render longitudinal trajectory plot: ", conditionMessage(e)))
-        list(svg = NULL, png = NULL)
+        list(svg = NULL, png = NULL, asset = NULL)
     })
 }

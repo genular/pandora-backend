@@ -1,11 +1,3 @@
-p_load(ggplot2)
-p_load(RColorBrewer)
-p_load(digest)
-p_load(parallel)
-p_load(pROC)
-p_load(R.utils)
-p_load(data.table)
-
 # NEVER attach `pls` (avoids masking stats::loadings); use pls::plsr() via namespace only.
 
 if (is.null(pandora$handle$plots$exploration)) {

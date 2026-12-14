@@ -30,6 +30,8 @@ class ResumableUpload {
 	protected $Helpers;
 
 	protected $errors = [];
+	/** @var array<string, mixed>|null */
+	protected $lastStorageCheck = null;
 	private $temp_dir;
 
 	public function __construct(
@@ -47,6 +49,15 @@ class ResumableUpload {
 
 	public function getErrors(): array {
 		return is_array($this->errors) ? $this->errors : [$this->errors];
+	}
+
+	/**
+	 * Return the last failed StorageHealthService::checkWritableCapacity() result, if any.
+	 *
+	 * @return array<string, mixed>|null
+	 */
+	public function getLastStorageCheck(): ?array {
+		return $this->lastStorageCheck;
 	}
 
 	/**
@@ -191,9 +202,112 @@ class ResumableUpload {
 	}
 
 	/**
+	 * Stream-safe UTF-8 probe (first 64 KB) + BOM strip + chunked conversion if non-UTF8,
+	 * keeping PHP-FPM peak RAM strictly O(1) even on multi-hundred-MB wide-omics CSVs.
+	 */
+	private function normalizeTextFileUtf8Stream(string $savePath): void {
+		$in = @fopen($savePath, 'rb');
+		if ($in === false) {
+			return;
+		}
+		$probe = fread($in, 65536);
+		if (!is_string($probe) || $probe === '') {
+			fclose($in);
+			return;
+		}
+		$atEof = feof($in);
+		$hasBom = (strncmp($probe, "\xEF\xBB\xBF", 3) === 0);
+		$checkSlice = $hasBom ? substr($probe, 3) : $probe;
+
+		if (!$atEof && $checkSlice !== '') {
+			$cLen = strlen($checkSlice);
+			$trim = 0;
+			for ($k = 1; $k <= 3 && $k <= $cLen; $k++) {
+				$b = ord($checkSlice[$cLen - $k]);
+				if ($b < 0x80) {
+					break;
+				}
+				if (($b & 0xC0) === 0xC0) {
+					$expected = ($b >= 0xF0) ? 4 : (($b >= 0xE0) ? 3 : 2);
+					if ($k < $expected) {
+						$trim = $k;
+					}
+					break;
+				}
+			}
+			if ($trim > 0) {
+				$checkSlice = substr($checkSlice, 0, $cLen - $trim);
+			}
+		}
+
+		$isValidUtf8 = ($checkSlice === '') || mb_check_encoding($checkSlice, 'UTF-8');
+		if ($isValidUtf8 && !$hasBom) {
+			fclose($in);
+			return;
+		}
+
+		$tmpOut = $savePath . '.utf8.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
+		$out = @fopen($tmpOut, 'wb');
+		if ($out === false) {
+			fclose($in);
+			return;
+		}
+
+		$ok = true;
+		fseek($in, $hasBom ? 3 : 0);
+		if ($isValidUtf8) {
+			// Stream-copy without UTF-8 BOM
+			while (!feof($in)) {
+				$buf = fread($in, 65536);
+				if ($buf === false) {
+					$ok = false;
+					break;
+				}
+				if ($buf !== '' && fwrite($out, $buf) !== strlen($buf)) {
+					$ok = false;
+					break;
+				}
+			}
+		} else {
+			// Single-byte legacy encoding (Windows-1252 / ISO-8859-1): 64 KB chunks never split codepoints
+			$srcEnc = mb_detect_encoding($checkSlice, ['Windows-1252', 'ISO-8859-1'], true);
+			if (!is_string($srcEnc) || $srcEnc === '') {
+				$srcEnc = 'Windows-1252';
+			}
+			while (!feof($in)) {
+				$buf = fread($in, 65536);
+				if ($buf === false) {
+					$ok = false;
+					break;
+				}
+				if ($buf !== '') {
+					$conv = mb_convert_encoding($buf, 'UTF-8', $srcEnc);
+					if (!is_string($conv) || fwrite($out, $conv) !== strlen($conv)) {
+						$ok = false;
+						break;
+					}
+				}
+			}
+		}
+
+		fclose($in);
+		fclose($out);
+
+		if ($ok) {
+			@chmod($tmpOut, 0660);
+			if (!@rename($tmpOut, $savePath)) {
+				@unlink($tmpOut);
+			}
+		} else {
+			@unlink($tmpOut);
+		}
+	}
+
+	/**
 	 * Moves a single uploaded file into an isolated per-request staging directory under the caller's upload directory.
 	 */
 	public function moveUploadedFile($tmp_file_path, $filename, int $uid = 0) {
+		$this->lastStorageCheck = null;
 		$parsed = $this->parseAllowedFilename((string) $filename);
 		if ($parsed === false) {
 			$this->errors[] = 'Unsupported or invalid file extension.';
@@ -207,6 +321,14 @@ class ResumableUpload {
 		$size = @filesize($tmp_file_path);
 		if ($size === false || $size > self::MAX_TOTAL_BYTES) {
 			$this->errors[] = 'Uploaded file exceeds maximum allowed size.';
+			return false;
+		}
+
+		$estMultiplier = in_array($parsed['ext'], ['.csv.gz', '.tsv.gz'], true) ? 5 : 3;
+		$cap = StorageHealthService::checkWritableCapacity($this->Config, (int) $size * $estMultiplier, 'upload');
+		if (!$cap['allowed']) {
+			$this->lastStorageCheck = $cap;
+			$this->errors[] = $cap['message'];
 			return false;
 		}
 
@@ -243,14 +365,8 @@ class ResumableUpload {
 			$extension = $plainExt;
 		}
 
-		if (in_array($extension, ['.csv', '.tsv', '.txt'], true) && @filesize($savePath) <= 67108864) {
-			$raw = @file_get_contents($savePath);
-			if (is_string($raw) && !mb_check_encoding($raw, 'UTF-8')) {
-				$converted = mb_convert_encoding($raw, 'UTF-8', 'UTF-8, ISO-8859-1, Windows-1252');
-				if (is_string($converted)) {
-					file_put_contents($savePath, $converted, LOCK_EX);
-				}
-			}
+		if (in_array($extension, ['.csv', '.tsv', '.txt'], true)) {
+			$this->normalizeTextFileUtf8Stream($savePath);
 		}
 
 		return $savePath;
@@ -261,6 +377,7 @@ class ResumableUpload {
 	 */
 	public function resumableUpload($tmp_file_path, $filename, $post, int $uid = 0) {
 		$this->errors = [];
+		$this->lastStorageCheck = null;
 		$successes = [];
 		$warnings = [];
 
@@ -296,6 +413,14 @@ class ResumableUpload {
 		if ($tmpSize === false || $tmpSize > self::MAX_CHUNK_BYTES) {
 			$this->errors[] = ['text' => 'Chunk size exceeds allowed limit'];
 			return ['final' => false, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings];
+		}
+
+		$estChunkNeed = max((int) $tmpSize * 2, ($totalSize > 0 ? $totalSize : (int) $tmpSize) * 2);
+		$cap = StorageHealthService::checkWritableCapacity($this->Config, $estChunkNeed, 'upload');
+		if (!$cap['allowed']) {
+			$this->lastStorageCheck = $cap;
+			$this->errors[] = ['text' => $cap['message'], 'errorCode' => 'DISK_FULL'];
+			return ['final' => false, 'storageError' => $cap, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings];
 		}
 
 		$userDir = $this->resolveUserBaseDir($uid);
@@ -348,6 +473,15 @@ class ResumableUpload {
 		}
 
 		if ($present === $totalChunks && ($totalSize === 0 || $loaded_size >= $totalSize)) {
+			$asmMultiplier = in_array($extension, ['.csv.gz', '.tsv.gz'], true) ? 5 : 3;
+			$asmCap = StorageHealthService::checkWritableCapacity($this->Config, (int) $loaded_size * $asmMultiplier, 'upload');
+			if (!$asmCap['allowed']) {
+				$this->lastStorageCheck = $asmCap;
+				$this->cleanUp($realFolder, $userDir);
+				$this->errors[] = ['text' => $asmCap['message'], 'errorCode' => 'DISK_FULL'];
+				return ['final' => false, 'storageError' => $asmCap, 'successes' => $successes, 'errors' => $this->errors, 'warnings' => $warnings];
+			}
+
 			$new_path = $this->createFileFromChunks($realFolder, $userDir, $partPrefix, $base, $extension, $totalChunks);
 			if ($new_path !== false && count($this->errors) === 0) {
 				$this->cleanUp($realFolder, $userDir);
@@ -425,7 +559,12 @@ class ResumableUpload {
 				$this->errors[] = 'Invalid or oversized gzip file';
 				return false;
 			}
+			$this->normalizeTextFileUtf8Stream($plainPath);
 			return $plainPath;
+		}
+
+		if (in_array($extension, ['.csv', '.tsv', '.txt'], true)) {
+			$this->normalizeTextFileUtf8Stream($destPath);
 		}
 
 		return $destPath;

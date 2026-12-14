@@ -1,7 +1,3 @@
-p_load(jsonlite)
-p_load(digest)
-p_load(data.table)
-
 if (is.null(pandora$handle$plots)) {
     pandora$handle$plots <- list()
 }

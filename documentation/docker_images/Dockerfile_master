@@ -37,6 +37,7 @@ RUN mkdir -p /mnt/data /mnt/usrdata \
         /mnt/runtime/php_sessions \
         /mnt/runtime/uploads \
         /mnt/runtime/locks \
+        /mnt/runtime/locks/cancel \
         /mnt/runtime/extract \
         /mnt/runtime/tmp \
     && chown -R genular:www-data /mnt/data /mnt/usrdata /mnt/runtime \
@@ -48,6 +49,7 @@ RUN mkdir -p /mnt/data /mnt/usrdata \
         /mnt/runtime/php_sessions \
         /mnt/runtime/uploads \
         /mnt/runtime/locks \
+        /mnt/runtime/locks/cancel \
         /mnt/runtime/extract \
         /mnt/runtime/tmp
 
@@ -159,7 +161,7 @@ RUN su - genular -s /bin/bash -c 'set -e \
         sed -i 's/^[[:space:]]*skip-bind-address/# skip-bind-address/' /etc/mysql/mariadb.conf.d/50-server.cnf; \
         sed -i -E 's/^[[:space:]]*#?[[:space:]]*bind-address[[:space:]]*=.*/bind-address\t\t= 127.0.0.1/' /etc/mysql/mariadb.conf.d/50-server.cnf; \
     fi \
-    && chmod 0755 /var/www/genular/pandora-backend/cron/run_slot.sh /var/www/genular/pandora-backend/cron/maintenance.sh /var/www/genular/pandora-backend/cron/exec_isolated.sh /var/www/genular/pandora-backend/cron/run_model_worker.R /var/www/genular/pandora-backend/cron/run_preprocess_worker.R \
+    && chmod 0755 /var/www/genular/pandora-backend/cron/run_slot.sh /var/www/genular/pandora-backend/cron/maintenance.sh /var/www/genular/pandora-backend/cron/exec_isolated.sh /var/www/genular/pandora-backend/cron/run_model_worker.R /var/www/genular/pandora-backend/cron/run_preprocess_worker.R /var/www/genular/pandora-backend/server/includes/scripts/fast_ingest_cli.R /var/www/genular/pandora-backend/server/includes/scripts/run_isolated_plumber_job.R \
     && MISSING_R_PKGS="$(/usr/bin/Rscript --vanilla -e 'req <- c("svglite","filelock","irlba","RSpectra","matrixStats","processx"); cat(req[!vapply(req, requireNamespace, logical(1L), quietly = TRUE)], sep = " ")')" \
     && if [ -n "$MISSING_R_PKGS" ]; then \
         if printf ' %s ' "$MISSING_R_PKGS" | grep -q ' svglite '; then \

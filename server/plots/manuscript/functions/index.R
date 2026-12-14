@@ -833,6 +833,9 @@ build_markdown_and_html_report <- function(ctx, star_methods, tripod_res, bibtex
     writeLines(markdown_str, con = md_path, useBytes = TRUE)
 
     html_str <- tryCatch({
+        if (!requireNamespace("rmarkdown", quietly = TRUE)) {
+            stop("Package 'rmarkdown' is required for Pandoc HTML conversion.")
+        }
         rmarkdown::pandoc_convert(
             input = md_path,
             from = "markdown-raw_html-raw_attribute-raw_tex-native_divs-native_spans-yaml_metadata_block-tex_math_dollars",

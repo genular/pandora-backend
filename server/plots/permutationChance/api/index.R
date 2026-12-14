@@ -160,13 +160,13 @@ pandora$handle$plots$exploration$permutationChance <- expression(
                 includePlsda = include_plsda,
                 ncomp = ncomp,
                 seed = seed,
-                v = 3L
+                v = 4L
             ),
             uid = req_uid,
             hex_len = 40L
         )
         cache_dir <- get_plots_cache_dir(uid = req_uid)
-        rds_path <- file.path(cache_dir, paste0("perm_chance_resp_v3_", cache_key, ".rds"))
+        rds_path <- file.path(cache_dir, paste0("perm_chance_resp_v4_", cache_key, ".rds"))
 
         try_read_cached <- function() {
             if (isTRUE(force_refresh) || !file.exists(rds_path)) {
@@ -185,10 +185,16 @@ pandora$handle$plots$exploration$permutationChance <- expression(
             } else {
                 vip_csv_c <- ""
             }
+            dist_ref <- if (is.list(cached) && is.list(cached$plots)) cached$plots$distributions else NULL
+            has_dist_plot <- is.list(dist_ref) && (
+                (is.character(dist_ref$svgHash) && length(dist_ref$svgHash) == 1L && nzchar(dist_ref$svgHash)) ||
+                (is.character(dist_ref$pngHash) && length(dist_ref$pngHash) == 1L && nzchar(dist_ref$pngHash))
+            )
             if (is.list(cached) &&
                 nzchar(raw_csv_c) && file.exists(raw_csv_c) &&
                 vip_ok &&
-                !is.null(cached$plots$distributions) && nzchar(cached$plots$distributions)) {
+                isTRUE(has_dist_plot) &&
+                isTRUE(pandora_verify_response_assets(cached, cache_dir = cache_dir))) {
                 cached$rawFoldsCsvPath <- NULL
                 cached$vipCumCsvPath <- NULL
                 try(pandora_register_temp_artifact(req_uid, raw_csv_c, "text/csv; charset=utf-8", cached$rawFoldsCsvHash), silent = TRUE)

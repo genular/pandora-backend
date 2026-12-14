@@ -931,6 +931,7 @@ class AdminService
         }
         $diskFree = @disk_free_space($dataPath);
         $diskTotal = @disk_total_space($dataPath);
+        $storageHealth = StorageHealthService::evaluate($this->Config, true);
 
         $recentQueues = $this->listQueues(['page' => 1, 'limit' => 6])['items'];
         $recentAudit = $this->readAuditLogs(1, 8)['items'];
@@ -970,6 +971,15 @@ class AdminService
                 'artifact_bytes' => (int) ($fileAgg['artifact_bytes'] ?? 0),
                 'disk_free_bytes' => $diskFree !== false ? (int) $diskFree : null,
                 'disk_total_bytes' => $diskTotal !== false ? (int) $diskTotal : null,
+                'status' => $storageHealth['status'],
+                'circuit_breaker_open' => $storageHealth['circuit_breaker_open'],
+                'min_free_bytes' => $storageHealth['min_free_bytes'],
+                'min_free_mb' => $storageHealth['min_free_mb'],
+                'warn_mb' => $storageHealth['warn_mb'],
+                'critical_mb' => $storageHealth['critical_mb'],
+                'mounts' => $storageHealth['mounts'],
+                'caches' => $storageHealth['caches'] ?? [],
+                'health' => $storageHealth,
                 'per_user' => $perUserStorage,
             ],
             'catalog' => [
@@ -1097,6 +1107,7 @@ class AdminService
                 'disk_total_bytes' => $diskTotal !== false ? (int) $diskTotal : null,
                 'storage_local_enabled' => $this->isLocalStorageMode(),
             ],
+            'storage' => StorageHealthService::evaluate($this->Config, true),
             'workers' => $this->probeWorkerPool(),
             'cron' => [
                 'log_exists' => is_file($cronLogPath),
@@ -2469,10 +2480,10 @@ class AdminService
         if ($isCsv && !empty($fileRow['file_path'])) {
             $localCsv = $this->FileSystem->downloadFile((string) $fileRow['file_path']);
             if ($localCsv && is_file($localCsv)) {
-                $headerMapping = [];
-                if (!empty($details['header']['formatted']) && is_array($details['header']['formatted'])) {
-                    $headerMapping = $this->Helpers->remapHeadersToOriginal($details['header']['formatted']);
-                }
+                $headerMapping = $this->UsersFiles->getFileHeaderCatalog($fileRow, [
+                    'limit' => 50,
+                    'asMapByRemapped' => true,
+                ]);
                 $fh = @fopen($localCsv, 'r');
                 if (is_resource($fh)) {
                     $rawHeaders = fgetcsv($fh);
@@ -2497,6 +2508,13 @@ class AdminService
             }
         }
 
+        $rowsTotalVal = (isset($fileRow['rows_total']) && $fileRow['rows_total'] !== null)
+            ? (int) $fileRow['rows_total']
+            : (isset($details['rows_total']) ? (int) $details['rows_total'] : (isset($details['rows']) ? (int) $details['rows'] : null));
+        $colsTotalVal = (isset($fileRow['columns_total']) && $fileRow['columns_total'] !== null)
+            ? (int) $fileRow['columns_total']
+            : (isset($details['columns_total']) ? (int) $details['columns_total'] : (isset($details['columns']) ? (int) $details['columns'] : count($headers)));
+
         return [
             'file' => [
                 'fileID' => (int) $fileRow['id'],
@@ -2507,14 +2525,14 @@ class AdminService
                 'extension' => (string) $fileRow['extension'],
                 'size' => (int) $fileRow['size'],
                 'created' => $fileRow['created'],
-                'rowsTotal' => isset($details['rows_total']) ? (int) $details['rows_total'] : (isset($details['rows']) ? (int) $details['rows'] : null),
-                'columnsTotal' => isset($details['columns_total']) ? (int) $details['columns_total'] : (isset($details['columns']) ? (int) $details['columns'] : count($headers)),
+                'rowsTotal' => $rowsTotalVal,
+                'columnsTotal' => $colsTotalVal,
                 'sparsity' => isset($details['sparsity']) ? round((float) $details['sparsity'], 4) : null,
                 'downloadUrl' => $downloadUrl ?: null,
             ],
             'is_csv' => $isCsv,
             'headers' => $headers,
-            'total_columns_truncated' => isset($details['columns_total']) && (int) $details['columns_total'] > count($headers),
+            'total_columns_truncated' => $colsTotalVal > count($headers),
             'rows' => $rows,
         ];
     }
@@ -2931,8 +2949,8 @@ class AdminService
                 throw new \RuntimeException('Source workspace file not found.');
             }
             $det = json_decode((string) ($fileRow['details'] ?? ''), true) ?: [];
-            $rowsCnt = max(6, (int) ($det['rows_total'] ?? ($det['rows'] ?? $rowsCnt)));
-            $colsCnt = max(6, (int) ($det['columns_total'] ?? ($det['columns'] ?? $colsCnt)));
+            $rowsCnt = max(6, (int) ($fileRow['rows_total'] ?? ($det['rows_total'] ?? ($det['rows'] ?? $rowsCnt))));
+            $colsCnt = max(6, (int) ($fileRow['columns_total'] ?? ($det['columns_total'] ?? ($det['columns'] ?? $colsCnt))));
             $sparsity = isset($det['sparsity']) ? (float) $det['sparsity'] : $sparsity;
             $hash = md5((string) ($fileRow['file_hash'] ?: ($fileRow['id'] . '_' . $title)));
 

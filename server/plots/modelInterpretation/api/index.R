@@ -84,18 +84,22 @@ pandora_interp_load_ranked_bundles <- function(resampleID, modelsIDs, settings =
     list(ok = TRUE, error = NULL, bundles = ranked)
 }
 
-pandora_interp_append_plot <- function(res_list, slot_name, method_key, item_key, tmp_path) {
+pandora_interp_append_plot <- function(res_list, slot_name, method_key, item_key, tmp_path, asset_hash = NULL, cache_dir = NULL) {
     if (is.null(tmp_path) || !file.exists(tmp_path)) {
+        return(res_list)
+    }
+    ref <- pandora_publish_plot_asset(tmp_path, asset_hash = asset_hash, convert_png = TRUE, cache_dir = cache_dir)
+    if (isFALSE(ref)) {
         return(res_list)
     }
     png_slot <- paste0(slot_name, "_png")
     if (is.null(res_list[[slot_name]])) res_list[[slot_name]] <- list()
     if (is.null(res_list[[slot_name]][[method_key]])) res_list[[slot_name]][[method_key]] <- list()
-    res_list[[slot_name]][[method_key]][[item_key]] <- optimizeSVGFile(tmp_path)
+    res_list[[slot_name]][[method_key]][[item_key]] <- ref
 
     if (is.null(res_list[[png_slot]])) res_list[[png_slot]] <- list()
     if (is.null(res_list[[png_slot]][[method_key]])) res_list[[png_slot]][[method_key]] <- list()
-    res_list[[png_slot]][[method_key]][[item_key]] <- convertSVGtoPNG(tmp_path)
+    res_list[[png_slot]][[method_key]][[item_key]] <- ref
     res_list
 }
 
@@ -215,11 +219,11 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
         }
 
         scoped_base_hash <- pandora_make_scoped_hash(
-            paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_exploration_interpretation_v5"),
+            paste0(resampleID, "_", norm_model_ids, "_", settings_hash_str, "_exploration_interpretation_v6"),
             uid = req$uid,
             hex_len = 32L
         )
-        resp_cache_path <- file.path(cache_dir, paste0("model_interp_resp_v5_", scoped_base_hash, ".rds"))
+        resp_cache_path <- file.path(cache_dir, paste0("model_interp_resp_v6_", scoped_base_hash, ".rds"))
 
         try_serve_cached_interp <- function() {
             if (!file.exists(resp_cache_path)) {
@@ -230,6 +234,10 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
                 # Re-register cached download artifacts so TTL stays fresh
                 msg_c <- resp_check$message
                 if (is.list(msg_c)) {
+                    if (exists("pandora_verify_response_assets", mode = "function") &&
+                        !isTRUE(pandora_verify_response_assets(msg_c, cache_dir = cache_dir))) {
+                        return(NULL)
+                    }
                     if (!is.null(msg_c$saveObjectHash) && nzchar(msg_c$saveObjectHash)) {
                         rdata_p <- file.path(cache_dir, paste0(msg_c$saveObjectHash, ".Rdata"))
                         if (file.exists(rdata_p)) {
@@ -256,7 +264,7 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
             }
         }
 
-        interp_lock_key <- paste0("model_interp_resp_v5_", scoped_base_hash)
+        interp_lock_key <- paste0("model_interp_resp_v6_", scoped_base_hash)
         run_interp_cold <- function() {
             if (isTRUE(force_refresh)) {
                 if (file.exists(resp_cache_path)) invisible(unlink(resp_cache_path))
@@ -542,15 +550,24 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
 
         if (length(render_tasks) > 0L) {
             run_render_task <- function(task) {
-                uniq_hash <- paste0(task$base_hash, "_", Sys.getpid(), "_", task$idx, "_")
-                svg_p <- tryCatch(task$render_fn(uniq_hash), error = function(e) NULL)
+                h_val <- task$base_hash
+                if (!isTRUE(force_refresh)) {
+                    existing_ref <- pandora_existing_plot_asset_ref(h_val, cache_dir = cache_dir, require_png = TRUE)
+                    if (!is.null(existing_ref)) {
+                        return(list(slots = task$slots, asset_ref = existing_ref))
+                    }
+                }
+                svg_p <- tryCatch(task$render_fn(h_val), error = function(e) NULL)
                 if (is.null(svg_p) || !file.exists(svg_p)) {
+                    return(NULL)
+                }
+                ref <- pandora_publish_plot_asset(svg_p, asset_hash = h_val, convert_png = TRUE, cache_dir = cache_dir, force_png = isTRUE(force_refresh))
+                if (isFALSE(ref)) {
                     return(NULL)
                 }
                 list(
                     slots = task$slots,
-                    svg_b64 = optimizeSVGFile(svg_p),
-                    png_b64 = convertSVGtoPNG(svg_p)
+                    asset_ref = ref
                 )
             }
             # Run ggplot2/svglite rendering sequentially inside the Plumber worker (never fork after ggplot2/svglite/databasePool init)
@@ -561,11 +578,11 @@ pandora$handle$plots$modelInterpretation$renderPlot <- expression(
                     png_slot <- paste0(sl$slot, "_png")
                     if (is.null(res.data[[sl$slot]])) res.data[[sl$slot]] <- list()
                     if (is.null(res.data[[sl$slot]][[sl$method]])) res.data[[sl$slot]][[sl$method]] <- list()
-                    res.data[[sl$slot]][[sl$method]][[sl$key]] <- rr$svg_b64
+                    res.data[[sl$slot]][[sl$method]][[sl$key]] <- rr$asset_ref
 
                     if (is.null(res.data[[png_slot]])) res.data[[png_slot]] <- list()
                     if (is.null(res.data[[png_slot]][[sl$method]])) res.data[[png_slot]][[sl$method]] <- list()
-                    res.data[[png_slot]][[sl$method]][[sl$key]] <- rr$png_b64
+                    res.data[[png_slot]][[sl$method]][[sl$key]] <- rr$asset_ref
                 }
             }
         }

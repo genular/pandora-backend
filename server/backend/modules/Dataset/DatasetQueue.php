@@ -197,6 +197,31 @@ class DatasetQueue {
 		$imbalanceSampling = $submitData["imbalanceSampling"] ?? "none";
 		$permuteLabels = !empty($submitData["permuteLabels"]);
 
+		// Persist modelProcessingTimeLimit in clamped minutes (1..120, default 5)
+		$modelProcessingTimeLimit = 5;
+		if (isset($submitData["modelProcessingTimeLimit"]) && is_numeric($submitData["modelProcessingTimeLimit"])) {
+			$rawTimeLimit = (int) round((float) $submitData["modelProcessingTimeLimit"]);
+			if ($rawTimeLimit >= 1) {
+				$modelProcessingTimeLimit = max(1, min(120, $rawTimeLimit));
+			}
+		}
+
+		// Preserve explicit filterFeatures boolean when provided by caller
+		$hasExplicitFilterFeatures = false;
+		$filterFeatures = null;
+		if (array_key_exists("filterFeatures", $submitData) && $submitData["filterFeatures"] !== null) {
+			if (is_bool($submitData["filterFeatures"])) {
+				$hasExplicitFilterFeatures = true;
+				$filterFeatures = $submitData["filterFeatures"];
+			} else {
+				$parsedFilterFeatures = filter_var($submitData["filterFeatures"], FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+				if ($parsedFilterFeatures !== null) {
+					$hasExplicitFilterFeatures = true;
+					$filterFeatures = $parsedFilterFeatures;
+				}
+			}
+		}
+
 		$selectedFilesHash = isset($submitData["selectedFilesHash"]) && is_scalar($submitData["selectedFilesHash"])
 			? (string) $submitData["selectedFilesHash"]
 			: implode(',', array_map('strval', (array) ($submitData["selectedFiles"] ?? [])));
@@ -204,7 +229,31 @@ class DatasetQueue {
 			? trim((string) $submitData["display_filename"])
 			: ('dataset_' . (string) ($submitData["selectedFiles"][0] ?? '0'));
 
-		$queueHashString = $user_id . $selectedFilesHash . json_encode($allSelectedFeatures) . json_encode($allOtherSelections) . json_encode($submitData["selectedPreProcess"]) . json_encode($submitData["selectedPartitionSplit"]) . json_encode($submitData["selectedPackages"]) . json_encode($submitData["backwardSelection"]) . json_encode($submitData["extraction"]) . $outcomeMode . $imbalanceSampling . ($permuteLabels ? "1" : "0") . json_encode($groupColumn) . json_encode($survivalTimeColumn) . json_encode($timeSeriesDate) . json_encode($batchColumn) . $batchAdjustMethod . json_encode($residualizeCovariates) . json_encode($cvConfig);
+		$selectedOptionsPayload = [
+			"features" => $submitData["selectedFeatures"] ?? [],
+			"excludeFeatures" => $submitData["excludeFeatures"] ?? [],
+			"outcome" => $submitData["selectedOutcome"] ?? [],
+			"classes" => $submitData["selectedClasses"] ?? [],
+			"formula" => $submitData["selectedFormula"] ?? [],
+			"time_series" => $timeSeriesDate,
+			"preProcess" => $submitData["selectedPreProcess"] ?? [],
+			"partitionSplit" => $submitData["selectedPartitionSplit"] ?? 75,
+			"outcomeMode" => $outcomeMode,
+			"survivalTimeColumn" => $survivalTimeColumn,
+			"groupColumn" => $groupColumn,
+			"batchColumn" => $batchColumn,
+			"batchAdjustMethod" => $batchAdjustMethod,
+			"residualizeCovariates" => $residualizeCovariates,
+			"cvConfig" => $cvConfig,
+			"imbalanceSampling" => $imbalanceSampling,
+			"permuteLabels" => $permuteLabels,
+			"modelProcessingTimeLimit" => $modelProcessingTimeLimit,
+		];
+		if ($hasExplicitFilterFeatures) {
+			$selectedOptionsPayload["filterFeatures"] = $filterFeatures;
+		}
+
+		$queueHashString = $user_id . $selectedFilesHash . json_encode($allSelectedFeatures) . json_encode($allOtherSelections) . json_encode($submitData["selectedPreProcess"] ?? []) . json_encode($submitData["selectedPartitionSplit"] ?? 75) . json_encode($submitData["selectedPackages"] ?? []) . json_encode($submitData["backwardSelection"] ?? false) . json_encode($submitData["extraction"] ?? false) . $outcomeMode . $imbalanceSampling . ($permuteLabels ? "1" : "0") . json_encode($groupColumn) . json_encode($survivalTimeColumn) . json_encode($timeSeriesDate) . json_encode($batchColumn) . $batchAdjustMethod . json_encode($residualizeCovariates) . json_encode($cvConfig) . (string) $modelProcessingTimeLimit . ($hasExplicitFilterFeatures ? ($filterFeatures ? "1" : "0") : "");
 		// TODO: development override
 		$queueHash = hash('sha256', $queueHashString . time());
 
@@ -218,23 +267,7 @@ class DatasetQueue {
 				"ufid" => $submitData["selectedFiles"][0],
 				"name" => $displayFilename,
 				"uniqueHash" => $queueHash,
-				"selectedOptions" => json_encode(["features" => $submitData["selectedFeatures"],
-					"excludeFeatures" => $submitData["excludeFeatures"],
-					"outcome" => $submitData["selectedOutcome"],
-					"classes" => $submitData["selectedClasses"],
-					"formula" => $submitData["selectedFormula"],
-					"time_series" => $timeSeriesDate,
-					"preProcess" => $submitData["selectedPreProcess"],
-					"partitionSplit" => $submitData["selectedPartitionSplit"],
-					"outcomeMode" => $outcomeMode,
-					"survivalTimeColumn" => $survivalTimeColumn,
-					"groupColumn" => $groupColumn,
-					"batchColumn" => $batchColumn,
-					"batchAdjustMethod" => $batchAdjustMethod,
-					"residualizeCovariates" => $residualizeCovariates,
-					"cvConfig" => $cvConfig,
-					"imbalanceSampling" => $imbalanceSampling,
-					"permuteLabels" => $permuteLabels]),
+				"selectedOptions" => json_encode($selectedOptionsPayload),
 				"impute" => intval($isImpute),
 				"extraction" => intval($submitData["extraction"]),
 				"backwardSelection" => intval($submitData["backwardSelection"]),

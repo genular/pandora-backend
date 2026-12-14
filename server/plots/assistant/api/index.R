@@ -192,39 +192,27 @@ pandora$handle$plots$assistant$analyze <- function(req, res) {
         ","
     }
 
-    apply_header_mapping <- function(df, details_obj) {
+    apply_header_mapping <- function(df, file_details_or_details) {
         cur_names <- names(df)
         new_names <- cur_names
         remap_lookup <- stats::setNames(character(0), character(0))
 
-        if (is.list(details_obj) && is.list(details_obj$header) && !is.null(details_obj$header$formatted)) {
-            fmt_hdr <- details_obj$header$formatted
-            fh_df <- tryCatch({
-                if (is.data.frame(fmt_hdr)) {
-                    as.data.frame(fmt_hdr, stringsAsFactors = FALSE)
-                } else if (is.list(fmt_hdr)) {
-                    as.data.frame(data.table::rbindlist(fmt_hdr, fill = TRUE), stringsAsFactors = FALSE)
-                } else {
-                    NULL
-                }
-            }, error = function(e) NULL)
-
-            if (is.data.frame(fh_df) && all(c("remapped", "original") %in% names(fh_df))) {
-                remap_vec <- as.character(fh_df$remapped)
-                orig_vec <- trimws(as.character(fh_df$original))
-                mi <- match(cur_names, remap_vec)
-                has_m <- !is.na(mi) & !is.na(orig_vec[mi]) & nzchar(orig_vec[mi])
-                new_names[has_m] <- orig_vec[mi[has_m]]
-                empty_m <- is.na(new_names) | !nzchar(trimws(new_names))
-                if (any(empty_m)) {
-                    new_names[empty_m] <- paste0("column_", which(empty_m))
-                }
-                if (anyDuplicated(new_names)) {
-                    new_names <- make.unique(new_names, sep = "_")
-                }
-                if (any(has_m)) {
-                    remap_lookup <- stats::setNames(new_names[has_m], cur_names[has_m])
-                }
+        fh_df <- tryCatch(pandora_load_file_header(file_details_or_details), error = function(e) NULL)
+        if (is.data.frame(fh_df) && nrow(fh_df) > 0L && all(c("remapped", "original") %in% names(fh_df))) {
+            remap_vec <- as.character(fh_df$remapped)
+            orig_vec <- trimws(as.character(fh_df$original))
+            mi <- match(cur_names, remap_vec)
+            has_m <- !is.na(mi) & !is.na(orig_vec[mi]) & nzchar(orig_vec[mi])
+            new_names[has_m] <- orig_vec[mi[has_m]]
+            empty_m <- is.na(new_names) | !nzchar(trimws(new_names))
+            if (any(empty_m)) {
+                new_names[empty_m] <- paste0("column_", which(empty_m))
+            }
+            if (anyDuplicated(new_names)) {
+                new_names <- make.unique(new_names, sep = "_")
+            }
+            if (any(has_m)) {
+                remap_lookup <- stats::setNames(new_names[has_m], cur_names[has_m])
             }
         }
 
@@ -477,7 +465,7 @@ pandora$handle$plots$assistant$analyze <- function(req, res) {
             }
         }
 
-        mapped <- apply_header_mapping(dataset, details_obj)
+        mapped <- apply_header_mapping(dataset, file_details)
         dataset <- mapped$df
         remap_lookup <- mapped$remap_lookup
         all_cols <- names(dataset)

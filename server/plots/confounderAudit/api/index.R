@@ -123,12 +123,12 @@ pandora$handle$plots$exploration$confounderAudit <- expression(
                 scoreScale = score_scale,
                 robustSE = robust_se,
                 stratifyNumeric = stratify_numeric,
-                v = 1L
+                v = 2L
             ),
             uid = req_uid,
             hex_len = 40L
         )
-        rds_path <- file.path(cache_dir, paste0("conf_audit_v1_", cache_key, ".rds"))
+        rds_path <- file.path(cache_dir, paste0("conf_audit_v2_", cache_key, ".rds"))
 
         try_read_cached <- function() {
             if (!identical(action_mode, "audit") || isTRUE(force_refresh) || !file.exists(rds_path)) {
@@ -150,7 +150,8 @@ pandora$handle$plots$exploration$confounderAudit <- expression(
                 svg_p <- file.path(cache_dir, paste0(cached$plotSvgHash, ".svg"))
                 svg_ok <- file.exists(svg_p)
             }
-            if (isTRUE(csv_ok) && isTRUE(svg_ok)) {
+            assets_ok <- isTRUE(pandora_verify_response_assets(cached, cache_dir = cache_dir))
+            if (isTRUE(csv_ok) && isTRUE(svg_ok) && isTRUE(assets_ok)) {
                 if (nzchar(csv_p)) {
                     try(pandora_register_temp_artifact(req_uid, csv_p, "text/csv; charset=utf-8", cached$saveCsvHash), silent = TRUE)
                 }

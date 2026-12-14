@@ -862,9 +862,9 @@ if [ "${MODS[pandora_api]}" == y ] || [ "${MODS[pandora_cron]}" == y ] || [ "${M
                 chmod 2770 "$GIT_BACKEND_LOCAL/server/backend/source/logs/users"
 
                 ## Create private runtime scratch directory (outside /tmp)
-                sudo mkdir -p "${B_CONF[data_path]}" "${B_CONF[runtime_path]}"/{downloads,plots_cache,php_cache,php_sessions,uploads,locks,extract,tmp}
+                sudo mkdir -p "${B_CONF[data_path]}" "${B_CONF[runtime_path]}"/{downloads,plots_cache,php_cache,php_sessions,uploads,locks,locks/cancel,extract,tmp}
                 sudo chown -hR "$USER:www-data" "${B_CONF[data_path]}" "${B_CONF[runtime_path]}" "$GIT_BACKEND_LOCAL/server/backend/source/logs"
-                sudo chmod 2770 "${B_CONF[data_path]}" "${B_CONF[runtime_path]}" "${B_CONF[runtime_path]}"/{downloads,plots_cache,php_cache,php_sessions,uploads,locks,extract,tmp} "$GIT_BACKEND_LOCAL/server/backend/source/logs" "$GIT_BACKEND_LOCAL/server/backend/source/logs/users"
+                sudo chmod 2770 "${B_CONF[data_path]}" "${B_CONF[runtime_path]}" "${B_CONF[runtime_path]}"/{downloads,plots_cache,php_cache,php_sessions,uploads,locks,locks/cancel,extract,tmp} "$GIT_BACKEND_LOCAL/server/backend/source/logs" "$GIT_BACKEND_LOCAL/server/backend/source/logs/users"
                 if command -v setfacl >/dev/null 2>&1; then
                     sudo setfacl -R -m "u:${USER}:rwx,g:www-data:rwx" -d -m "u:${USER}:rwx,g:www-data:rwx" "${B_CONF[data_path]}" "${B_CONF[runtime_path]}" "$GIT_BACKEND_LOCAL/server/backend/source/logs" 2>/dev/null || true
                 fi
@@ -873,6 +873,9 @@ if [ "${MODS[pandora_api]}" == y ] || [ "${MODS[pandora_cron]}" == y ] || [ "${M
                 chmod 0640 "/var/log/pandora-cron.log"
 
                 chmod 0750 "$GIT_BACKEND_LOCAL/cron/main.R"
+                if [ -f "$GIT_BACKEND_LOCAL/server/includes/scripts/fast_ingest_cli.R" ]; then
+                    chmod 0755 "$GIT_BACKEND_LOCAL/server/includes/scripts/fast_ingest_cli.R"
+                fi
 
                 sudo chown -hR "$USER:www-data" "/var/www/genular"
                 chmod 0640 "$GIT_BACKEND_LOCAL/config.yml"

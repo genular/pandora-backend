@@ -1,8 +1,3 @@
-p_load(jsonlite)
-p_load(digest)
-p_load(rmarkdown)
-p_load(knitr)
-
 if (is.null(pandora$handle$plots$exploration)) {
     pandora$handle$plots$exploration <- list()
 }

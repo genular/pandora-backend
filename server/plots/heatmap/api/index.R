@@ -4,7 +4,7 @@
 pandora$handle$plots$heatmap$renderPlot <- expression(
     function(req, res, ...){
         args <- as.list(match.call())
-        results <- list(status = FALSE, data = NULL, image = NULL)
+        results <- list(status = FALSE, data = NULL, image = NULL, image_png = NULL)
         plotUniqueHash <- ""
 
         resampleID <- 0
@@ -84,9 +84,9 @@ pandora$handle$plots$heatmap$renderPlot <- expression(
 
         tmp_dir <- get_plots_cache_dir()
         try_serve_cached <- function() {
-            cached_hit <- getPreviouslySavedResponse(list(image = plotUniqueHash), list(image = NULL), 1L)
+            cached_hit <- getPreviouslySavedResponse(list(image = plotUniqueHash), list(image = NULL, image_png = NULL), 2L, as_refs = TRUE)
             if (is.list(cached_hit) && isTRUE(cached_hit$success)) {
-                return(list(status = TRUE, image = cached_hit$message$image))
+                return(list(status = TRUE, image = cached_hit$message$image, image_png = cached_hit$message$image_png))
             }
             NULL
         }
@@ -223,12 +223,13 @@ pandora$handle$plots$heatmap$renderPlot <- expression(
             grid::popViewport()
             if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-            committed <- pandora_commit_atomic_svg(p_svg, convert_png = FALSE)
-            results$image <- if (!is.null(committed$final_svg)) optimizeSVGFile(committed$final_svg) else FALSE
+            committed <- pandora_commit_atomic_svg(p_svg, convert_png = TRUE, return_b64 = FALSE)
+            results$image <- committed$asset_ref
+            results$image_png <- committed$asset_ref
             if (isFALSE(results$image)) results$status <- FALSE
         }
 
-        return(list(status = results$status, image = results$image))
+        return(list(status = results$status, image = results$image, image_png = results$image_png))
         }
 
         return(pandora_with_cache_lock(paste0("heatmap:", req$uid, ":", plotUniqueHash), run_hm_cold()))

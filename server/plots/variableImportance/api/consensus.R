@@ -120,7 +120,7 @@ pandora$handle$plots$variableImportance$consensus <- expression(
             hex_len = 40L
         )
         cache_dir <- get_plots_cache_dir(uid = req_uid)
-        rds_path <- file.path(cache_dir, paste0("varimp_consensus_v3_", cache_key, ".rds"))
+        rds_path <- file.path(cache_dir, paste0("varimp_consensus_v4_", cache_key, ".rds"))
 
         try_read_cached <- function() {
             if (isTRUE(force_refresh) || !file.exists(rds_path)) {
@@ -133,6 +133,10 @@ pandora$handle$plots$variableImportance$consensus <- expression(
                 ""
             }
             if (is.list(cached) && nzchar(cached_csv) && file.exists(cached_csv)) {
+                if (exists("pandora_verify_response_assets", mode = "function") &&
+                    !isTRUE(pandora_verify_response_assets(cached, cache_dir = cache_dir))) {
+                    return(NULL)
+                }
                 cached$leaderboardCsvPath <- NULL
                 try(pandora_register_temp_artifact(req_uid, cached_csv, "text/csv; charset=utf-8", cached$leaderboardCsvHash), silent = TRUE)
                 return(list(success = TRUE, message = cached))

@@ -18,7 +18,7 @@ pandora$filter$cors <- function(req, res){
     res$setHeader("Access-Control-Allow-Origin", pandoraConfig$frontend$server$url)
     res$setHeader("Access-Control-Allow-Credentials", "true")
     res$setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD")
-    res$setHeader("Access-Control-Allow-Headers", "DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization,Origin,Accept,Accept-Language,X-Token,X-API-Key,U-Path,CF-Access-Client-Id,CF-Access-Client-Secret")
+    res$setHeader("Access-Control-Allow-Headers", "DNT,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization,Origin,Accept,Accept-Language,X-Token,X-API-Key,U-Path,X-Pandora-Request-Id,CF-Access-Client-Id,CF-Access-Client-Secret")
     res$setHeader("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Type")
     res$setHeader("Access-Control-Max-Age", "86400")
     
@@ -40,6 +40,18 @@ pandora$filter$authentication <- function(req, res){
     req$uid <- NULL
     req$is_admin <- FALSE
     req$account_type <- NULL
+    req$pandora_request_id <- ""
+    if ("HTTP_X_PANDORA_REQUEST_ID" %in% names(req) && !is.null(req$HTTP_X_PANDORA_REQUEST_ID)) {
+        raw_rid <- trimws(as.character(req$HTTP_X_PANDORA_REQUEST_ID)[1L])
+        if (grepl("^[A-Za-z0-9_-]{16,64}$", raw_rid, perl = TRUE)) {
+            req$pandora_request_id <- raw_rid
+        }
+    }
+    req$pandora_tcp_needle <- if (exists("pandora_tcp_build_needle", mode = "function")) {
+        tryCatch(pandora_tcp_build_needle(req), error = function(e) NULL)
+    } else {
+        NULL
+    }
 
     route_whitelist <- c('/analysis/other/available-packages')
     current_route <- if (!is.null(req$PATH_INFO) && length(req$PATH_INFO) == 1L && !is.na(req$PATH_INFO)) {

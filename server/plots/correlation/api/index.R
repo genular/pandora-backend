@@ -1,9 +1,13 @@
 #' @get /plots/correlation/renderOptions
 pandora$handle$plots$correlation$renderOptions <- expression(
     function(req = NULL, res = NULL, ...){
+        if (!requireNamespace("corrplot", quietly = TRUE)) {
+            return(list(status = "error", message = "Package 'corrplot' is not installed."))
+        }
+        cp_formals <- formals(corrplot::corrplot)
         data <- list()
 
-        data$correlation_method <- eval(formals(cor)$method)
+        data$correlation_method <- eval(formals(stats::cor)$method)
         data$na_action <- c(
                             "everything",
                             "all.obs",
@@ -12,25 +16,25 @@ pandora$handle$plots$correlation$renderOptions <- expression(
                             "pairwise.complete.obs"
                         )
         ## Only if confidence interval is not selected
-        data$plot_method <- c("mixed", eval(formals(corrplot)$method))
+        data$plot_method <- c("mixed", eval(cp_formals$method))
         data$plot_method_mixed = list()
-        data$plot_method_mixed$lower_method <- eval(formals(corrplot)$method)
-        data$plot_method_mixed$upper_method <- eval(formals(corrplot)$method)
+        data$plot_method_mixed$lower_method <- eval(cp_formals$method)
+        data$plot_method_mixed$upper_method <- eval(cp_formals$method)
 
-        data$plot_type <- eval(formals(corrplot)$type)
-        data$reorder_correlation <- eval(formals(corrplot)$order)
+        data$plot_type <- eval(cp_formals$type)
+        data$reorder_correlation <- eval(cp_formals$order)
         data$reorder_correlation_hclust = list()
-        data$reorder_correlation_hclust$method <- eval(formals(corrplot)$hclust.method)
+        data$reorder_correlation_hclust$method <- eval(cp_formals$hclust.method)
         data$reorder_correlation_hclust$number_of_rectangles <- 3
 
         data$text_size <- list(value = 0.4, min = 0.2, max = 3, step = 0.2)
 
         data$significance = list()
         data$significance$level <- list(value = 0.05, min = 0, max = 1, step = 0.05)
-        data$significance$insignificant_action <- eval(formals(corrplot)$insig)
+        data$significance$insignificant_action <- eval(cp_formals$insig)
 
         data$confidence = list()
-        data$confidence$ploting_method <- eval(formals(corrplot)$plotCI)[-1]
+        data$confidence$ploting_method <- eval(cp_formals$plotCI)[-1]
         data$confidence$level <- list(value = 0.95, min = 0, max = 1, step = 0.05)
 
         return(list(
@@ -72,7 +76,7 @@ pandora$handle$plots$correlation$renderPlot <- expression(
 
         tmp_dir <- get_plots_cache_dir()
         try_serve_cached <- function() {
-            cached_hit <- getPreviouslySavedResponse(list(image = plotUniqueHash), list(image = NULL, image_png = NULL), 2L)
+            cached_hit <- getPreviouslySavedResponse(list(image = plotUniqueHash), list(image = NULL, image_png = NULL), 2L, as_refs = TRUE)
             if (is.list(cached_hit) && isTRUE(cached_hit$success)) {
                 return(list(status = TRUE, image = cached_hit$message$image, image_png = cached_hit$message$image_png))
             }
@@ -235,12 +239,12 @@ pandora$handle$plots$correlation$renderPlot <- expression(
             return(list(status = FALSE, image = NULL, image_png = NULL))
         }
 
-        committed <- pandora_commit_atomic_svg(p_svg, convert_png = TRUE)
-        if (is.null(committed$final_svg) || !file.exists(committed$final_svg)) {
+        committed <- pandora_commit_atomic_svg(p_svg, convert_png = TRUE, return_b64 = FALSE)
+        if (is.null(committed$final_svg) || !file.exists(committed$final_svg) || isFALSE(committed$asset_ref)) {
             return(list(status = FALSE, image = NULL, image_png = NULL))
         }
-        results$image <- optimizeSVGFile(committed$final_svg)
-        results$image_png <- committed$png_b64
+        results$image <- committed$asset_ref
+        results$image_png <- committed$asset_ref
         results$status <- !isFALSE(results$image)
 
         return(list(status = results$status, image = results$image, image_png = results$image_png))

@@ -125,7 +125,7 @@ pandora_ensure_temp_artifacts_table <- function(conn = databasePool) {
     invisible(ok)
 }
 
-pandora_register_temp_artifact <- function(uid, file_path, mime_type = "application/octet-stream", object_hash = NULL, ttl_sec = 7200) {
+pandora_register_temp_artifact <- function(uid, file_path, mime_type = "application/octet-stream", object_hash = NULL, ttl_sec = 172800L) {
     uid_int <- suppressWarnings(as.integer(if (!is.null(uid) && length(uid) >= 1L) uid[1L] else NA_integer_))
     if (is.na(uid_int) || uid_int <= 0L) {
         return(NULL)
@@ -160,7 +160,7 @@ pandora_register_temp_artifact <- function(uid, file_path, mime_type = "applicat
         "application/octet-stream"
     }
     ttl_int <- suppressWarnings(as.integer(ttl_sec)[1L])
-    if (is.na(ttl_int)) ttl_int <- 7200L
+    if (is.na(ttl_int)) ttl_int <- 172800L
     ttl_int <- max(60L, min(604800L, ttl_int))
 
     if (!pandora_ensure_temp_artifacts_table(databasePool)) {

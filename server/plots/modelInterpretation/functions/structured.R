@@ -1333,7 +1333,7 @@ pandora_compute_local_explanations <- function(bundles, settings = list()) {
         fr <- b$frames
 
         # Build LIME explainer once per model if needed
-        if (run_lime) {
+        if (run_lime && isTRUE(pandora_interp_ensure_lime_s3())) {
             explainers[[bi]] <- tryCatch(
                 suppressWarnings(lime::lime(fr$trainX, b$limeWrapped, bin_continuous = TRUE, n_bins = 4)),
                 error = function(e) {

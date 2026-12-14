@@ -1,11 +1,3 @@
-p_load(caret)
-p_load(pROC)
-p_load(R.utils)
-p_load(digest)
-p_load(jsonlite)
-p_load(plyr)
-p_load(survival)
-
 if (!exists("caretPredict", mode = "function")) {
     source("cron/functions/caretPredict.R")
 }

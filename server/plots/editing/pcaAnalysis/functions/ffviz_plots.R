@@ -3,9 +3,9 @@ plots_fviz_var <- function(analysis_results, settings){
     res <- NULL
 
     if(settings$analysis_method == "PCA"){
-        res <- get_pca_var(analysis_results)
+        res <- factoextra::get_pca_var(analysis_results)
     }else if(settings$analysis_method == "MCA"){
-        res <- get_mca_var(analysis_results)
+        res <- factoextra::get_mca_var(analysis_results)
     }
 
     return(res)
@@ -15,9 +15,9 @@ plots_fviz_ind <- function(analysis_results, settings){
     res <- NULL
 
     if(settings$analysis_method == "PCA"){
-        res <- get_pca_ind(analysis_results)
+        res <- factoextra::get_pca_ind(analysis_results)
     }else if(settings$analysis_method == "MCA"){
-        res <- get_mca_ind(analysis_results)
+        res <- factoextra::get_mca_ind(analysis_results)
     }
 
     return(res)
@@ -41,7 +41,7 @@ plots_fviz_eig <- function(inputData, settings, tmp_hash){
     theme_set(safe_ggplot_theme(settings$theme))
     bar_col <- pca_build_palette(3L, settings$colorPalette)[1]
 
-    eig_tbl <- tryCatch(get_eigenvalue(inputData), error = function(e) NULL)
+    eig_tbl <- tryCatch(factoextra::get_eigenvalue(inputData), error = function(e) NULL)
     max_eig_pct <- if (!is.null(eig_tbl) && nrow(eig_tbl) > 0L && ncol(eig_tbl) >= 2L) {
         suppressWarnings(max(eig_tbl[, 2], na.rm = TRUE))
     } else {
@@ -50,7 +50,7 @@ plots_fviz_eig <- function(inputData, settings, tmp_hash){
     if (!is.finite(max_eig_pct) || max_eig_pct <= 0) max_eig_pct <- 50
     y_upper <- min(100, max(10, ceiling(max_eig_pct * 1.15)))
 
-    plotData <- fviz_eig(inputData, addlabels = TRUE, ylim = c(0, y_upper), barfill = bar_col, barcolor = bar_col) +
+    plotData <- factoextra::fviz_eig(inputData, addlabels = TRUE, ylim = c(0, y_upper), barfill = bar_col, barcolor = bar_col) +
         theme(text = element_text(size = settings$fontSize))
 
     p_svg <- pandora_alloc_atomic_svg(resolve_plots_cache_dir(), tmp_hash)
@@ -88,7 +88,7 @@ plots_fviz_ind_grouped <- function(inputData, dataset, settings, groupingVariabl
     use_repel <- requireNamespace("ggrepel", quietly = TRUE)
 
     if(settings$analysis_method == "PCA"){
-        plotData <- fviz_pca_ind(inputData,
+        plotData <- factoextra::fviz_pca_ind(inputData,
                                     axes = pca_axes,
                                     geom.ind = "point", # show points only (not "text")
                                     col.ind = grp_vec, # color by groups
@@ -103,7 +103,7 @@ plots_fviz_ind_grouped <- function(inputData, dataset, settings, groupingVariabl
                                     legend.title = groupingVariable) + 
                                     theme(text = element_text(size = settings$fontSize), plot.margin = margin(12, 18, 12, 12, "pt"))
     }else if(settings$analysis_method == "MCA"){
-        plotData <- fviz_mca_ind(inputData,
+        plotData <- factoextra::fviz_mca_ind(inputData,
                                     axes = pca_axes,
                                     geom.ind = "point", # show points only (not "text")
                                     col.ind = grp_vec, # color by groups
@@ -147,7 +147,7 @@ plots_fviz_biplot_grouped <- function(inputData, dataset, settings, groupingVari
     if(settings$analysis_method == "PCA"){
         n_pca_vars <- tryCatch(nrow(inputData$var$coord), error = function(e) 0L)
         sel_var_arg <- if (is.numeric(n_pca_vars) && length(n_pca_vars) == 1L && !is.na(n_pca_vars) && n_pca_vars > 150L) list(contrib = 50) else NULL
-        plotData <- fviz_pca_biplot(inputData,
+        plotData <- factoextra::fviz_pca_biplot(inputData,
                                     axes = pca_axes,
                                     invisible = invis_arg,
                                     select.var = sel_var_arg,
@@ -176,7 +176,7 @@ plots_fviz_biplot_grouped <- function(inputData, dataset, settings, groupingVari
                                     ) + 
                                     theme(text = element_text(size = settings$fontSize), plot.margin = margin(12, 18, 12, 12, "pt"))
     }else if(settings$analysis_method == "MCA"){
-        plotData <- fviz_mca_biplot(inputData,
+        plotData <- factoextra::fviz_mca_biplot(inputData,
                                     axes = pca_axes,
                                     invisible = invis_arg,
                                     # Individuals
@@ -232,7 +232,7 @@ plots_fviz_ind_vars <- function(inputData, choice = "cos2", type = "var", settin
             n_var_clusters <- length(unique(choice[!is.na(choice)]))
             var_pal_vec <- pca_build_palette(max(1L, n_var_clusters), settings$colorPalette)
             if(settings$analysis_method == "PCA"){
-                plotData <- fviz_pca_var(inputData,
+                plotData <- factoextra::fviz_pca_var(inputData,
                                 axes = pca_axes,
                                 col.var = choice, 
                                 palette = var_pal_vec,
@@ -241,7 +241,7 @@ plots_fviz_ind_vars <- function(inputData, choice = "cos2", type = "var", settin
                                 repel = use_repel,
                                 legend.title = "Cluster")
             }else if(settings$analysis_method == "MCA"){
-                plotData <- fviz_mca_var(inputData,
+                plotData <- factoextra::fviz_mca_var(inputData,
                                 axes = pca_axes,
                                 col.var = choice, 
                                 palette = var_pal_vec,
@@ -252,7 +252,7 @@ plots_fviz_ind_vars <- function(inputData, choice = "cos2", type = "var", settin
 
         }else{
             if(settings$analysis_method == "PCA"){
-                plotData <- fviz_pca_var(inputData,
+                plotData <- factoextra::fviz_pca_var(inputData,
                                 axes = pca_axes,
                                 col.var = choice,
                                 select.var = sel_var_arg,
@@ -260,7 +260,7 @@ plots_fviz_ind_vars <- function(inputData, choice = "cos2", type = "var", settin
                                 gradient.cols = c("#00AFBB", "#E7B800", "#FC4E07"), 
                                 repel = use_repel)
             }else if(settings$analysis_method == "MCA"){
-                plotData <- fviz_mca_var(inputData,
+                plotData <- factoextra::fviz_mca_var(inputData,
                                 axes = pca_axes,
                                 col.var = choice,
                                 labelsize = settings$labelSize,
@@ -272,7 +272,7 @@ plots_fviz_ind_vars <- function(inputData, choice = "cos2", type = "var", settin
         n_ind <- tryCatch(nrow(inputData$ind$coord), error = function(e) 0L)
         geom_ind_mode <- if (is.numeric(n_ind) && length(n_ind) == 1L && !is.na(n_ind) && n_ind > 35L) "point" else c("point", "text")
         if(settings$analysis_method == "PCA"){
-            plotData <- fviz_pca_ind(inputData,
+            plotData <- factoextra::fviz_pca_ind(inputData,
                             axes = pca_axes,
                             geom.ind = geom_ind_mode,
                             col.ind = choice,
@@ -281,7 +281,7 @@ plots_fviz_ind_vars <- function(inputData, choice = "cos2", type = "var", settin
                             gradient.cols = c("#00AFBB", "#E7B800", "#FC4E07"), 
                             repel = if (identical(geom_ind_mode, "point")) FALSE else use_repel)
         }else if(settings$analysis_method == "MCA"){
-            plotData <- fviz_mca_ind(inputData,
+            plotData <- factoextra::fviz_mca_ind(inputData,
                             axes = pca_axes,
                             geom.ind = geom_ind_mode,
                             col.ind = choice,
@@ -366,7 +366,7 @@ plots_fviz_cos2 <- function(inputData, choice = "var", settings, tmp_hash, axes 
     }
 
     bar_col <- pca_build_palette(3L, settings$colorPalette)[1]
-    plotData <- fviz_cos2(inputData, choice = choice, axes = pca_axes, top = cap_top, fill = bar_col, color = bar_col) +
+    plotData <- factoextra::fviz_cos2(inputData, choice = choice, axes = pca_axes, top = cap_top, fill = bar_col, color = bar_col) +
         theme(text = element_text(size = settings$fontSize), plot.margin = margin(12, 18, 12, 12, "pt")) +
         coord_flip()
 
@@ -393,7 +393,7 @@ plots_fviz_contrib <- function(inputData, choice, axes, top, settings, tmp_hash)
     top_val <- min(30L, top_val)
 
     bar_col <- pca_build_palette(3L, settings$colorPalette)[1]
-    plotData <- fviz_contrib(inputData, choice = choice, axes = pca_axes, top = top_val, fill = bar_col, color = bar_col) +
+    plotData <- factoextra::fviz_contrib(inputData, choice = choice, axes = pca_axes, top = top_val, fill = bar_col, color = bar_col) +
         theme(text = element_text(size = settings$fontSize), plot.margin = margin(12, 18, 12, 12, "pt")) +
         coord_flip()
 

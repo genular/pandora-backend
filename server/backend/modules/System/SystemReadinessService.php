@@ -115,11 +115,34 @@ class SystemReadinessService
         $storageDone = !$docker || ($startupState === null ? true : !empty($startupState['storage_done']));
         $configDone = !$docker || ($startupState === null ? ($config !== null) : !empty($startupState['config_done']));
 
+        $storageEval = [
+            'status' => 'ok',
+            'circuit_breaker_open' => false,
+            'min_free_mb' => 0,
+        ];
+        try {
+            $rawStorage = StorageHealthService::evaluate($config, false);
+            $storageEval = [
+                'status' => (string) ($rawStorage['status'] ?? 'ok'),
+                'circuit_breaker_open' => !empty($rawStorage['circuit_breaker_open']),
+                'min_free_mb' => (int) ($rawStorage['min_free_mb'] ?? 0),
+            ];
+        } catch (\Throwable $ignored) {
+        }
+
         if ($config === null) {
             $stage = $docker
                 ? self::pickStage($startupState, ['starting', 'frontend_build', 'storage', 'config'], 'config')
                 : 'config';
-            return self::buildResponse(false, $stage, false, false, false, false, false, 0, 0, 0, 0, 0, 0);
+            return self::buildResponse(false, $stage, false, false, false, false, false, 0, 0, 0, 0, 0, 0, $storageEval);
+        }
+
+        $runtimeWritable = true;
+        try {
+            $rtPath = Helpers::resolveRuntimePath($config);
+            $runtimeWritable = ($rtPath !== '' && is_dir($rtPath) && is_writable($rtPath));
+        } catch (\Throwable $e) {
+            $runtimeWritable = false;
         }
 
         $dbCheck = self::probeDatabase($config);
@@ -165,11 +188,13 @@ class SystemReadinessService
 
         $analysisOk = $analysisTotal > 0 ? ($analysisOnline >= 1) : true;
         $plotsOk = $plotsTotal > 0 ? ($plotsOnline >= 1) : true;
-        $ready = $storageDone && $configDone && $databaseOk && $migrationsOk && $analysisOk && $plotsOk;
+        // Keep /ready HTTP 200 on storage warning or critical (circuit breaker open) so the SPA loads
+        // and can surface DISK_FULL alerts; only mark unready if runtime storage is completely unwritable.
+        $ready = $storageDone && $runtimeWritable && $configDone && $databaseOk && $migrationsOk && $analysisOk && $plotsOk;
 
         if ($ready) {
             $stage = 'ready';
-        } elseif ($docker && !$storageDone) {
+        } elseif (($docker && !$storageDone) || !$runtimeWritable) {
             $stage = self::pickStage($startupState, ['starting', 'frontend_build', 'storage'], 'storage');
         } elseif ($docker && !$configDone) {
             $stage = 'config';
@@ -194,11 +219,13 @@ class SystemReadinessService
             $analysisOnline,
             $analysisTotal,
             $plotsOnline,
-            $plotsTotal
+            $plotsTotal,
+            $storageEval
         );
     }
 
     /**
+     * @param array{status: string, circuit_breaker_open: bool, min_free_mb: int} $storageCheck
      * @return array{http_status: int, payload: array<string, mixed>}
      */
     private static function buildResponse(
@@ -214,7 +241,8 @@ class SystemReadinessService
         int $analysisOnline,
         int $analysisTotal,
         int $plotsOnline,
-        int $plotsTotal
+        int $plotsTotal,
+        array $storageCheck = ['status' => 'ok', 'circuit_breaker_open' => false, 'min_free_mb' => 0]
     ): array {
         $safeStage = isset(self::STAGE_LABELS[$stage]) ? $stage : 'starting';
         return [
@@ -229,6 +257,13 @@ class SystemReadinessService
                     'migrations' => $migrationsOk,
                     'analysis' => $analysisOk,
                     'plots' => $plotsOk,
+                ],
+                'checks' => [
+                    'storage' => [
+                        'status' => (string) ($storageCheck['status'] ?? 'ok'),
+                        'circuit_breaker_open' => !empty($storageCheck['circuit_breaker_open']),
+                        'min_free_mb' => (int) ($storageCheck['min_free_mb'] ?? 0),
+                    ],
                 ],
                 'workers' => [
                     'online' => $online,

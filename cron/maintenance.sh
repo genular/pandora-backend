@@ -205,7 +205,11 @@ reap_orphaned_cron_state() {
             $cmd = @file_get_contents($dir . "/cmdline");
             if (is_string($cmd) && $cmd !== "") {
                 $cmdText = str_replace("\0", " ", $cmd);
-                if (strpos($cmdText, "cron/main.R") === false) {
+                if (
+                    strpos($cmdText, "cron/main.R") === false
+                    && strpos($cmdText, "server/plots/index.R") === false
+                    && strpos($cmdText, "server/analysis/index.R") === false
+                ) {
                     return false;
                 }
             }
@@ -214,10 +218,14 @@ reap_orphaned_cron_state() {
 
         // 1. Release dataset_queue leases held by dead supervisor PIDs on this host
         $pdo = null;
+        $cfgLimits = [];
         if ($myHost !== "" && is_readable($configFile) && is_readable($autoloadFile)) {
             require_once $autoloadFile;
             try {
                 $y = \Symfony\Component\Yaml\Yaml::parseFile($configFile);
+                if (is_array($y["default"]["storage"]["limits"] ?? null)) {
+                    $cfgLimits = $y["default"]["storage"]["limits"];
+                }
                 $db = $y["default"]["database"] ?? [];
                 $host = trim((string) ($db["host"] ?? "127.0.0.1"));
                 $port = (int) ($db["port"] ?? 3306);
@@ -359,17 +367,17 @@ reap_orphaned_cron_state() {
             }
         }
 
-        // 4. Prune expired temp_artifacts + unreferenced plots_cache files (> 24h by default)
+        // 4. Prune expired temp_artifacts + unreferenced plots_cache files (> 48h by default)
         $now = time();
         $plotsTtlMin = (int) getenv("PANDORA_PLOTS_CACHE_TTL_MIN");
         if ($plotsTtlMin < 60) {
-            $plotsTtlMin = 1440;
+            $plotsTtlMin = 2880;
         }
         $plotsCacheDir = $runtimeDir . "/plots_cache";
+        $activeArtifacts = [];
         if ($pdo instanceof \PDO && $runtimeDir !== "" && is_dir($plotsCacheDir) && !is_link($plotsCacheDir)) {
             try {
                 $hasTa = $pdo->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '\''temp_artifacts'\''");
-                $activeArtifacts = [];
                 if ($hasTa && (int) $hasTa->fetchColumn() >= 1) {
                     $pdo->exec("DELETE FROM temp_artifacts WHERE expires_at <= NOW()");
                     $stAct = $pdo->query("SELECT file_path FROM temp_artifacts WHERE expires_at > NOW()");
@@ -389,7 +397,7 @@ reap_orphaned_cron_state() {
                 foreach ($itPlots as $item) {
                     $path = $item->getPathname();
                     $base = $item->getFilename();
-                    if ($base === "index.html" || $base === ".htaccess") {
+                    if ($base === "index.html" || $base === ".htaccess" || strpos($base, ".tmp.") !== false) {
                         continue;
                     }
                     if ($item->isLink()) {
@@ -752,6 +760,272 @@ reap_orphaned_cron_state() {
                 }
                 if ($removedSysTmp > 0) {
                     fwrite(STDOUT, "===> MAINTENANCE " . date("c") . " - Removed " . $removedSysTmp . " stale /tmp/Rtmp* director(ies)\n");
+                }
+            }
+        }
+
+        // 8. Deterministic oldest-mtime LRU byte-budget eviction across runtime cache tiers
+        $resolveLimitMb = static function (string $envName, string $cfgKey, int $defaultMb, int $minMb, int $maxMb) use ($cfgLimits): int {
+            $raw = getenv($envName);
+            if (is_string($raw) && preg_match("/^[0-9]+$/", trim($raw))) {
+                $val = (int) trim($raw);
+            } elseif (isset($cfgLimits[$cfgKey]) && is_numeric($cfgLimits[$cfgKey])) {
+                $val = (int) $cfgLimits[$cfgKey];
+            } else {
+                $val = $defaultMb;
+            }
+            return max($minMb, min($maxMb, $val));
+        };
+
+        $evictDirsLru = static function (
+            array $dirs,
+            int $capBytes,
+            int $minAgeSec = 300,
+            array $protected = [],
+            bool $adaptiveSmallDisk = false,
+            string $label = ""
+        ) use ($now): void {
+            $validDirs = [];
+            foreach ($dirs as $d) {
+                if (is_string($d) && $d !== "" && is_dir($d) && !is_link($d)) {
+                    $validDirs[] = $d;
+                }
+            }
+            if (empty($validDirs)) {
+                return;
+            }
+
+            $totalBytes = 0;
+            $candidates = [];
+            foreach ($validDirs as $d) {
+                try {
+                    $it = new \RecursiveIteratorIterator(
+                        new \RecursiveDirectoryIterator($d, \FilesystemIterator::SKIP_DOTS),
+                        \RecursiveIteratorIterator::LEAVES_ONLY
+                    );
+                    foreach ($it as $entry) {
+                        if ($entry->isLink() || !$entry->isFile()) {
+                            continue;
+                        }
+                        $path = $entry->getPathname();
+                        $base = $entry->getFilename();
+                        $size = @filesize($path);
+                        if ($size === false || $size < 0) {
+                            $size = 0;
+                        }
+                        $totalBytes += (int) $size;
+                        if ($base === "index.html" || $base === ".htaccess" || strpos($base, ".tmp.") !== false) {
+                            continue;
+                        }
+                        $mtime = @filemtime($path);
+                        if ($mtime === false || ($now - (int) $mtime) < $minAgeSec) {
+                            continue;
+                        }
+                        if (!empty($protected)) {
+                            $rp = realpath($path);
+                            $key = $rp !== false ? $rp : $path;
+                            if (isset($protected[$key])) {
+                                continue;
+                            }
+                        }
+                        $candidates[] = [
+                            "path" => $path,
+                            "mtime" => (int) $mtime,
+                            "size" => (int) $size,
+                        ];
+                    }
+                } catch (\Throwable $e) {
+                    continue;
+                }
+            }
+
+            $effCapBytes = max(0, $capBytes);
+            if ($adaptiveSmallDisk) {
+                $diskFree = @disk_free_space($validDirs[0]);
+                if ($diskFree !== false && $diskFree >= 0) {
+                    $diskFreeMb = (int) floor($diskFree / 1048576);
+                    $dirMb = (int) floor($totalBytes / 1048576);
+                    $capMb = (int) floor($effCapBytes / 1048576);
+                    $adaptiveMb = (int) floor(0.25 * ($diskFreeMb + $dirMb));
+                    $effCapMb = min($capMb, max(0, $adaptiveMb));
+                    $effCapBytes = $effCapMb * 1048576;
+                }
+            }
+
+            if ($totalBytes <= $effCapBytes || empty($candidates)) {
+                return;
+            }
+
+            usort($candidates, static function (array $a, array $b): int {
+                $cmp = $a["mtime"] <=> $b["mtime"];
+                if ($cmp !== 0) {
+                    return $cmp;
+                }
+                return strcmp($a["path"], $b["path"]);
+            });
+
+            $freedBytes = 0;
+            $removedCount = 0;
+            $toFree = $totalBytes - $effCapBytes;
+            foreach ($candidates as $cand) {
+                if ($freedBytes >= $toFree) {
+                    break;
+                }
+                if (@unlink($cand["path"])) {
+                    $freedBytes += $cand["size"];
+                    $removedCount++;
+                }
+            }
+
+            if ($removedCount > 0) {
+                foreach ($validDirs as $d) {
+                    try {
+                        $itDirs = new \RecursiveIteratorIterator(
+                            new \RecursiveDirectoryIterator($d, \FilesystemIterator::SKIP_DOTS),
+                            \RecursiveIteratorIterator::CHILD_FIRST
+                        );
+                        foreach ($itDirs as $item) {
+                            if ($item->isDir() && !$item->isLink()) {
+                                $dm = @filemtime($item->getPathname());
+                                if ($dm !== false && ($now - (int) $dm) >= $minAgeSec) {
+                                    @rmdir($item->getPathname());
+                                }
+                            }
+                        }
+                    } catch (\Throwable $e) {
+                    }
+                }
+                $freedMb = round($freedBytes / 1048576, 1);
+                $capMbLog = round($effCapBytes / 1048576, 1);
+                fwrite(
+                    STDOUT,
+                    "===> MAINTENANCE " . date("c") . " - LRU evicted " . $removedCount . " file(s) (" . $freedMb . " MiB) from " . ($label !== "" ? $label : implode(",", $validDirs)) . " (cap " . $capMbLog . " MiB)\n"
+                );
+            }
+        };
+
+        if ($runtimeDir !== "" && is_dir($runtimeDir) && !is_link($runtimeDir)) {
+            $plotsMaxMb = $resolveLimitMb("PANDORA_PLOTS_CACHE_MAX_MB", "plots_cache_max_mb", 8192, 128, 1048576);
+            $extractMaxMb = $resolveLimitMb("PANDORA_EXTRACT_CACHE_MAX_MB", "extract_cache_max_mb", 4096, 128, 1048576);
+            $phpCacheMaxMb = $resolveLimitMb("PANDORA_PHP_CACHE_MAX_MB", "php_cache_max_mb", 512, 32, 65536);
+
+            // 8a. plots_cache adaptive byte-budget LRU eviction
+            $evictDirsLru(
+                [$runtimeDir . "/plots_cache"],
+                $plotsMaxMb * 1048576,
+                300,
+                $activeArtifacts,
+                true,
+                "plots_cache"
+            );
+
+            // 8b. extract + downloads combined byte-budget LRU eviction
+            $evictDirsLru(
+                [$runtimeDir . "/extract", $runtimeDir . "/downloads"],
+                $extractMaxMb * 1048576,
+                300,
+                [],
+                false,
+                "extract+downloads"
+            );
+
+            // 8c. php_cache TTL (> 120 min) + byte-budget LRU eviction
+            $phpCacheDir = $runtimeDir . "/php_cache";
+            if (is_dir($phpCacheDir) && !is_link($phpCacheDir)) {
+                try {
+                    $phpCutoff = $now - 7200;
+                    $removedPhpExp = 0;
+                    $itPhp = new \RecursiveIteratorIterator(
+                        new \RecursiveDirectoryIterator($phpCacheDir, \FilesystemIterator::SKIP_DOTS),
+                        \RecursiveIteratorIterator::CHILD_FIRST
+                    );
+                    foreach ($itPhp as $item) {
+                        $path = $item->getPathname();
+                        $base = $item->getFilename();
+                        if ($item->isLink() || $base === "index.html" || $base === ".htaccess" || strpos($base, ".tmp.") !== false) {
+                            continue;
+                        }
+                        $mt = @filemtime($path);
+                        if ($mt === false || (int) $mt >= $phpCutoff) {
+                            continue;
+                        }
+                        if ($item->isFile()) {
+                            if (@unlink($path)) {
+                                $removedPhpExp++;
+                            }
+                        } elseif ($item->isDir()) {
+                            @rmdir($path);
+                        }
+                    }
+                    if ($removedPhpExp > 0) {
+                        fwrite(STDOUT, "===> MAINTENANCE " . date("c") . " - Removed " . $removedPhpExp . " expired file(s) from " . $phpCacheDir . "\n");
+                    }
+                } catch (\Throwable $e) {
+                }
+                $evictDirsLru(
+                    [$phpCacheDir],
+                    $phpCacheMaxMb * 1048576,
+                    300,
+                    [],
+                    false,
+                    "php_cache"
+                );
+            }
+
+            // 9. Flock-safe pruning of stale unlocked .lock (> 1440 min) and locks/cancel/*.cancel (> 120 min)
+            $tryPruneUnlockedFile = static function (string $path, int $maxAgeSec) use ($now): bool {
+                if (is_link($path) || !is_file($path)) {
+                    return false;
+                }
+                $mt = @filemtime($path);
+                if ($mt === false || ($now - (int) $mt) <= $maxAgeSec) {
+                    return false;
+                }
+                $fp = @fopen($path, "r+");
+                if (!is_resource($fp)) {
+                    $fp = @fopen($path, "r");
+                }
+                if (!is_resource($fp)) {
+                    return false;
+                }
+                $removed = false;
+                if (@flock($fp, LOCK_EX | LOCK_NB)) {
+                    clearstatcache(true, $path);
+                    $mt2 = @filemtime($path);
+                    if ($mt2 !== false && ($now - (int) $mt2) > $maxAgeSec) {
+                        $removed = @unlink($path);
+                    }
+                    @flock($fp, LOCK_UN);
+                }
+                @fclose($fp);
+                return $removed;
+            };
+
+            $locksDir = $runtimeDir . "/locks";
+            if (is_dir($locksDir) && !is_link($locksDir)) {
+                $removedLocks = 0;
+                $lockFiles = @glob($locksDir . "/*.lock");
+                if (is_array($lockFiles)) {
+                    foreach ($lockFiles as $lf) {
+                        if ($tryPruneUnlockedFile($lf, 86400)) {
+                            $removedLocks++;
+                        }
+                    }
+                }
+                $removedCancels = 0;
+                $cancelDir = $locksDir . "/cancel";
+                if (is_dir($cancelDir) && !is_link($cancelDir)) {
+                    $cancelFiles = @glob($cancelDir . "/*.cancel");
+                    if (is_array($cancelFiles)) {
+                        foreach ($cancelFiles as $cf) {
+                            if ($tryPruneUnlockedFile($cf, 7200)) {
+                                $removedCancels++;
+                            }
+                        }
+                    }
+                }
+                if ($removedLocks > 0 || $removedCancels > 0) {
+                    fwrite(STDOUT, "===> MAINTENANCE " . date("c") . " - Pruned " . $removedLocks . " stale lock file(s) and " . $removedCancels . " stale cancel marker(s) from " . $locksDir . "\n");
                 }
             }
         }

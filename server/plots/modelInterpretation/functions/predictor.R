@@ -38,12 +38,16 @@ predict_model.pandora_interp_wrapped <- function(x, newdata, type, ...) {
     data.frame(Response = vals, stringsAsFactors = FALSE)
 }
 
-tryCatch({
-    if (requireNamespace("lime", quietly = TRUE)) {
-        base::registerS3method("model_type", "pandora_interp_wrapped", model_type.pandora_interp_wrapped, envir = asNamespace("lime"))
-        base::registerS3method("predict_model", "pandora_interp_wrapped", predict_model.pandora_interp_wrapped, envir = asNamespace("lime"))
-    }
-}, error = function(e) NULL)
+pandora_interp_ensure_lime_s3 <- function() {
+    tryCatch({
+        if (requireNamespace("lime", quietly = TRUE)) {
+            base::registerS3method("model_type", "pandora_interp_wrapped", model_type.pandora_interp_wrapped, envir = asNamespace("lime"))
+            base::registerS3method("predict_model", "pandora_interp_wrapped", predict_model.pandora_interp_wrapped, envir = asNamespace("lime"))
+            return(TRUE)
+        }
+        FALSE
+    }, error = function(e) FALSE)
+}
 
 pandora_detect_interp_mode <- function(modelData) {
     raw_mode <- tolower(trimws(as.character(
@@ -423,6 +427,23 @@ pandora_build_model_predictor_bundle <- function(method_key, model_row, modelDat
     is_ranger_fit <- inherits(raw_fit, "ranger") || (!is.null(raw_fit$finalModel) && inherits(raw_fit$finalModel, "ranger"))
     is_direct_ranger <- inherits(raw_fit, "ranger")
     is_direct_xgb <- inherits(raw_fit, "xgb.Booster")
+
+    # Lazily load model S3 dispatch namespaces at request time (never eagerly at worker boot)
+    if (inherits(raw_fit, "train")) {
+        suppressWarnings(suppressPackageStartupMessages(requireNamespace("caret", quietly = TRUE)))
+    }
+    if (identical(outcome_mode, "survival") || isTRUE(raw_fit$isSurvival)) {
+        suppressWarnings(suppressPackageStartupMessages(requireNamespace("survival", quietly = TRUE)))
+        if (identical(raw_fit$backend, "glmnet")) {
+            suppressWarnings(suppressPackageStartupMessages(requireNamespace("glmnet", quietly = TRUE)))
+        }
+    }
+    if (is_direct_ranger) {
+        suppressWarnings(suppressPackageStartupMessages(requireNamespace("ranger", quietly = TRUE)))
+    }
+    if (is_direct_xgb) {
+        suppressWarnings(suppressPackageStartupMessages(requireNamespace("xgboost", quietly = TRUE)))
+    }
 
     call_raw_predict <- function(nd, type = NULL) {
         if (is_ranger_fit) {

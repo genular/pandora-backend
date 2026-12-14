@@ -23,12 +23,32 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
             settings <- jsonlite::fromJSON(args$settings)
         }
 
+        MAX_HEATMAP_FEATURES <- 1500L
+
         if(is_var_empty(settings$selectedColumns) == TRUE){
             settings$selectedColumns = NULL
         }
 
         if(is_var_empty(settings$selectedRows) == TRUE){
             settings$selectedRows = NULL
+        } else {
+            sel_rows_vec <- unique(as.character(unlist(settings$selectedRows)))
+            sel_rows_vec <- sel_rows_vec[!is.na(sel_rows_vec) & nzchar(sel_rows_vec)]
+            sel_cols_excl <- if (!is.null(settings$selectedColumns)) as.character(unlist(settings$selectedColumns)) else character(0)
+            sel_rows_eff <- setdiff(sel_rows_vec, sel_cols_excl)
+            if (length(sel_rows_eff) > MAX_HEATMAP_FEATURES) {
+                return(list(
+                    success = FALSE,
+                    errorCode = "TOO_MANY_FEATURES",
+                    message = sprintf(
+                        "Heatmap clustering supports at most %d features (%d selected). Please filter or select a top-variance subset.",
+                        MAX_HEATMAP_FEATURES,
+                        length(sel_rows_eff)
+                    ),
+                    maxFeatures = MAX_HEATMAP_FEATURES
+                ))
+            }
+            settings$selectedRows <- if (length(sel_rows_vec) > 0L) sel_rows_vec else NULL
         }
 
         if(is_var_empty(settings$removeNA) == TRUE){
@@ -121,7 +141,7 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
         )
 
         try_serve_cached <- function() {
-            resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 4L)
+            resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 4L, as_refs = TRUE)
             if (is.list(resp_check)) {
                 cached_soh <- resp_check$message$saveObjectHash
                 if (is.character(cached_soh) && length(cached_soh) == 1L && !is.na(cached_soh) && nzchar(cached_soh)) {
@@ -159,13 +179,7 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
             return(list(success = FALSE, message = response_data))
         }
 
-        fileHeader <- jsonlite::fromJSON(selectedFileDetails[1,]$details)
-        fileHeader <- plyr::ldply (fileHeader$header$formatted, data.frame)
-        fileHeader <- subset (fileHeader, select = -c(.id))
-
-        fileHeader <- fileHeader %>% mutate(unique_count = as.numeric(unique_count)) %>% mutate(position = as.numeric(position))
-        fileHeader$remapped = as.character(fileHeader$remapped)
-        fileHeader$original = as.character(fileHeader$original)
+        fileHeader <- pandora_load_file_header(selectedFileDetails)
 
         dataset <- loadDataFromFileSystem(selectedFilePath)
         raw_dataset_for_labels <- dataset
@@ -177,11 +191,30 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
             settings$selectedColumns <- tail(selectedColumns$remapped, 1)
         } 
         if(is_null(settings$selectedRows)) {
-            print("Selected Rows are not set, taking initial ones")
-            selectedRows <- fileHeader %>% arrange(unique_count) %>% slice(2:n()) %>% arrange(position) %>% select(remapped)
-            settings$selectedRows <- tail(selectedRows$remapped, -1)
+            print("Selected Rows are not set, taking initial top 100 features")
+            cand_rows <- fileHeader %>% filter(!(remapped %in% settings$selectedColumns))
+            if ("is_numeric" %in% names(cand_rows)) {
+                num_flag <- !is.na(cand_rows$is_numeric) & as.logical(cand_rows$is_numeric)
+                if (any(num_flag)) {
+                    cand_rows <- cand_rows[num_flag, , drop = FALSE]
+                }
+            }
+            selectedRows <- cand_rows %>% arrange(desc(unique_count), position) %>% head(100L) %>% arrange(position) %>% select(remapped)
+            settings$selectedRows <- as.character(selectedRows$remapped)
         }
-        settings$selectedRows <- setdiff(settings$selectedRows, settings$selectedColumns)
+        settings$selectedRows <- setdiff(as.character(settings$selectedRows), as.character(settings$selectedColumns))
+        if (length(settings$selectedRows) > MAX_HEATMAP_FEATURES) {
+            return(list(
+                success = FALSE,
+                errorCode = "TOO_MANY_FEATURES",
+                message = sprintf(
+                    "Heatmap clustering supports at most %d features (%d selected). Please filter or select a top-variance subset.",
+                    MAX_HEATMAP_FEATURES,
+                    length(settings$selectedRows)
+                ),
+                maxFeatures = MAX_HEATMAP_FEATURES
+            ))
+        }
 
         dataset <- dataset[, names(dataset) %in% c(settings$selectedRows, settings$selectedColumns), drop = FALSE]
         rownames(dataset) <- paste0("__row_", surviving_row_indices)
@@ -313,10 +346,10 @@ pandora$handle$plots$editing$heatmap$renderPlot <- expression(
             grid::popViewport()
             if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-            committed <- pandora_commit_atomic_svg(p_svg, convert_png = TRUE)
-            if (!is.null(committed$final_svg) && file.exists(committed$final_svg)) {
-                response_data$clustering_plot <- optimizeSVGFile(committed$final_svg)
-                response_data$clustering_plot_png <- committed$png_b64
+            committed <- pandora_commit_atomic_svg(p_svg, convert_png = TRUE, return_b64 = FALSE)
+            if (!isFALSE(committed$asset_ref)) {
+                response_data$clustering_plot <- committed$asset_ref
+                response_data$clustering_plot_png <- committed$asset_ref
             }
         }else{
             print("===> Error while plot.heatmap")

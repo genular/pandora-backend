@@ -72,8 +72,7 @@
         return(list(ok = FALSE, response = list(success = FALSE, message = "Failed to load non-empty dataset CSV.")))
     }
 
-    details_str <- if ("details" %in% names(selectedFileDetails)) selectedFileDetails[1L, ]$details else NULL
-    mapped <- long_apply_header_map(dataset, details_str)
+    mapped <- long_apply_header_map(dataset, selectedFileDetails)
 
     cache_dir <- if (exists("get_plots_cache_dir", mode = "function")) {
         get_plots_cache_dir(req_uid)
@@ -238,7 +237,7 @@ pandora$handle$plots$editing$longitudinal$preview <- function(req, res, ...) {
     }
 
     cache_seed <- list(
-        v = 1L,
+        v = 2L,
         fileSig = ctx$fileSig,
         subjectColumn = params$subjectColumn,
         timeColumn = params$timeColumn,
@@ -259,14 +258,15 @@ pandora$handle$plots$editing$longitudinal$preview <- function(req, res, ...) {
     cache_hash <- pandora_make_scoped_hash(
         cache_seed,
         uid = ctx$req_uid,
-        prefix = "long_prev_v1_",
+        prefix = "long_prev_v2_",
         hex_len = 40L
     )
     cache_rds <- file.path(ctx$cacheDir, paste0(cache_hash, ".rds"))
 
     if (!isTRUE(params$forceRefresh) && file.exists(cache_rds)) {
         cached <- tryCatch(readRDS(cache_rds), error = function(e) NULL)
-        if (is.list(cached) && is.list(cached$summary)) {
+        if (is.list(cached) && is.list(cached$summary) &&
+            isTRUE(pandora_verify_response_assets(cached, cache_dir = ctx$cacheDir))) {
             return(list(success = TRUE, message = cached))
         }
     }
@@ -328,6 +328,7 @@ pandora$handle$plots$editing$longitudinal$preview <- function(req, res, ...) {
         trajectories = result$trajectories,
         plotSvg = rendered$svg,
         plotPng = rendered$png,
+        plotAsset = rendered$asset,
         warnings = long_json_chr(result$warnings)
     )
     if (!is.null(result$slopeTimeMapUsed)) {

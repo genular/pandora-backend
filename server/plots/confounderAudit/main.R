@@ -1,12 +1,6 @@
 # Point 2C: Confounder & Clinical Covariate Independence Auditor module loader
-p_load(ggplot2)
-p_load(pROC)
-p_load(survival)
-p_load(digest)
-p_load(data.table)
-
-# Keep arm, car, sandwich, lmtest, nnet, and stringr unattached to avoid masking dplyr/stats verbs;
-# invoke them strictly via pkg::fn() namespace qualification.
+# Keep arm, car, sandwich, lmtest, nnet, pROC, survival, and stringr unattached to avoid masking
+# dplyr/stats verbs and minimize idle worker RSS; invoke them strictly via pkg::fn() at request time.
 
 if (is.null(pandora$handle$plots$exploration)) {
     pandora$handle$plots$exploration <- list()

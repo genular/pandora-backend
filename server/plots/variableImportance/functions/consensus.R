@@ -53,21 +53,19 @@ cons_atomic_save_rds <- function(obj, path) {
 }
 
 cons_save_ggplot_pair <- function(p, prefix, cache_key, cache_dir, w = 9.5, h = 5.8) {
-    svg_path <- file.path(cache_dir, paste0(prefix, "_", cache_key, ".svg"))
-    tmp_svg <- paste0(svg_path, ".tmp.", Sys.getpid(), ".", sample.int(1e6, 1L))
-    pandora_open_svg(tmp_svg, width = w, height = h, pointsize = 11, family = "Arial", bg = "white")
-    dev_open <- TRUE
+    p_svg <- pandora_alloc_atomic_svg(cache_dir, cache_key, prefix = paste0(prefix, "_"))
     on.exit({
-        if (dev_open && grDevices::dev.cur() > 1L) try(grDevices::dev.off(), silent = TRUE)
-        if (file.exists(tmp_svg)) unlink(tmp_svg)
+        unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE)
+    }, add = TRUE)
+    pandora_open_svg(p_svg$tmp_svg, width = w, height = h, pointsize = 11, family = "Arial", bg = "white")
+    svg_dev <- grDevices::dev.cur()
+    on.exit({
+        if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) try(grDevices::dev.off(svg_dev), silent = TRUE)
     }, add = TRUE)
     suppressWarnings(print(p))
-    grDevices::dev.off()
-    dev_open <- FALSE
-    file.rename(tmp_svg, svg_path)
-    svg_b64 <- if (exists("optimizeSVGFile", mode = "function")) optimizeSVGFile(svg_path) else RCurl::base64Encode(readBin(svg_path, "raw", n = file.info(svg_path)$size), "txt")
-    png_b64 <- if (exists("convertSVGtoPNG", mode = "function")) convertSVGtoPNG(svg_path, dpi = 150) else NULL
-    list(svg = as.character(svg_b64), png = if (!is.null(png_b64)) as.character(png_b64) else NULL)
+    if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
+    comm <- pandora_commit_atomic_svg(p_svg, convert_png = TRUE, return_b64 = FALSE)
+    list(svg = comm$asset_ref, png = comm$asset_ref, asset = comm$asset_ref)
 }
 
 #' @title Exact Hedges' g between two numeric vectors

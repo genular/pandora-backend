@@ -65,53 +65,62 @@ conf_atomic_save_rds <- function(obj, path) {
 }
 
 conf_save_ggplot_pair <- function(p, prefix, cache_key, cache_dir, w = 9.5, h = 5.6) {
-    svg_hash <- paste0(prefix, "_", cache_key)
-    svg_path <- file.path(cache_dir, paste0(svg_hash, ".svg"))
     pair <- if (exists("perm_save_ggplot_pair", mode = "function")) {
         perm_save_ggplot_pair(p, prefix = prefix, cache_key = cache_key, cache_dir = cache_dir, w = w, h = h)
     } else {
-        dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE, mode = "0770")
-        tmp_svg <- paste0(svg_path, ".tmp.", Sys.getpid(), ".", sample.int(1e6, 1L))
-        pandora_open_svg(tmp_svg, width = w, height = h, pointsize = 11, family = "Arial", bg = "white")
+        p_svg <- pandora_alloc_atomic_svg(cache_dir, cache_key, prefix = paste0(prefix, "_"))
+        pandora_open_svg(p_svg$tmp_svg, width = w, height = h, pointsize = 11, family = "Arial", bg = "white")
         dev_open <- TRUE
         on.exit({
             if (dev_open && grDevices::dev.cur() > 1L) try(grDevices::dev.off(), silent = TRUE)
-            if (file.exists(tmp_svg)) unlink(tmp_svg)
+            if (file.exists(p_svg$tmp_svg)) unlink(p_svg$tmp_svg)
+            if (file.exists(p_svg$tmp_png)) unlink(p_svg$tmp_png)
         }, add = TRUE)
         suppressWarnings(print(p))
         grDevices::dev.off()
         dev_open <- FALSE
-        file.rename(tmp_svg, svg_path)
-        try(suppressWarnings(Sys.chmod(svg_path, mode = "0660", use_umask = FALSE)), silent = TRUE)
-        svg_b64 <- if (exists("optimizeSVGFile", mode = "function")) {
-            optimizeSVGFile(svg_path)
-        } else {
-            RCurl::base64Encode(readBin(svg_path, "raw", n = file.info(svg_path)$size), "txt")
-        }
-        png_b64 <- if (exists("convertSVGtoPNG", mode = "function")) convertSVGtoPNG(svg_path, dpi = 150) else NULL
-        list(svg = as.character(svg_b64), png = if (!is.null(png_b64)) as.character(png_b64) else NULL)
+        comm <- pandora_commit_atomic_svg(p_svg, convert_png = TRUE, return_b64 = FALSE)
+        ref <- if (is.list(comm$asset_ref)) comm$asset_ref else NULL
+        list(
+            svg = ref,
+            png = ref,
+            asset = ref,
+            svgHash = if (is.list(ref)) ref$svgHash else NULL,
+            pngHash = if (is.list(ref)) ref$pngHash else NULL,
+            svgPath = comm$final_svg
+        )
     }
-    png_str <- if (!is.null(pair$png) && length(pair$png) >= 1L && !is.na(pair$png[1L]) && nzchar(pair$png[1L])) {
-        as.character(pair$png[1L])
+    ref <- if (is.list(pair$asset)) pair$asset else if (is.list(pair$svg)) pair$svg else if (is.list(pair$png)) pair$png else NULL
+    svg_hash <- if (is.list(ref) && is.character(ref$svgHash) && nzchar(ref$svgHash)) {
+        ref$svgHash
+    } else if (!is.null(pair$svgHash) && is.character(pair$svgHash) && nzchar(pair$svgHash)) {
+        pair$svgHash
     } else {
         NULL
     }
-    svg_str <- if (!is.null(pair$svg) && length(pair$svg) >= 1L && !is.na(pair$svg[1L]) && nzchar(pair$svg[1L])) {
-        as.character(pair$svg[1L])
+    png_hash <- if (is.list(ref) && is.character(ref$pngHash) && nzchar(ref$pngHash)) {
+        ref$pngHash
+    } else if (!is.null(pair$pngHash) && is.character(pair$pngHash) && nzchar(pair$pngHash)) {
+        pair$pngHash
     } else {
         NULL
     }
-    png_uri <- if (!is.null(png_str)) {
-        if (startsWith(png_str, "data:image/")) png_str else paste0("data:image/png;base64,", png_str)
+    svg_path <- if (!is.null(pair$svgPath) && is.character(pair$svgPath) && nzchar(pair$svgPath) && file.exists(pair$svgPath)) {
+        pair$svgPath
+    } else if (!is.null(svg_hash)) {
+        cand <- file.path(cache_dir, paste0(svg_hash, ".svg"))
+        if (file.exists(cand)) cand else NULL
     } else {
         NULL
     }
     list(
-        svgHash = if (file.exists(svg_path)) svg_hash else NULL,
-        svgPath = if (file.exists(svg_path)) svg_path else NULL,
-        svg = svg_str,
-        png = png_str,
-        pngDataUri = png_uri
+        svgHash = svg_hash,
+        pngHash = png_hash,
+        svgPath = svg_path,
+        asset = ref,
+        svg = ref,
+        png = ref,
+        pngDataUri = NULL
     )
 }
 
@@ -145,33 +154,46 @@ conf_as_df_header <- function(fmt_hdr) {
     if (is.null(fmt_hdr)) return(NULL)
     if (is.data.frame(fmt_hdr)) return(as.data.frame(fmt_hdr, stringsAsFactors = FALSE))
     if (is.list(fmt_hdr) && length(fmt_hdr) > 0L) {
+        dt_res <- tryCatch(
+            as.data.frame(data.table::rbindlist(fmt_hdr, fill = TRUE), stringsAsFactors = FALSE),
+            error = function(e) NULL
+        )
+        if (is.data.frame(dt_res) && nrow(dt_res) > 0L && all(c("remapped", "original") %in% names(dt_res))) {
+            return(dt_res)
+        }
         rows <- lapply(fmt_hdr, function(el) {
             if (!is.list(el)) return(NULL)
             rem <- as.character(el$remapped %||% "")[1L]
             ori <- as.character(el$original %||% rem)[1L]
             if (!nzchar(rem)) return(NULL)
-            data.frame(remapped = rem, original = ori, stringsAsFactors = FALSE)
+            list(remapped = rem, original = ori)
         })
         rows <- Filter(Negate(is.null), rows)
-        if (length(rows) > 0L) return(do.call(rbind, rows))
+        if (length(rows) > 0L) {
+            return(as.data.frame(data.table::rbindlist(rows, fill = TRUE), stringsAsFactors = FALSE))
+        }
     }
     NULL
 }
 
-conf_decode_header_map <- function(details_raw) {
+conf_decode_header_map <- function(details_raw, file_path = NULL) {
     empty_map <- character(0)
-    if (is.null(details_raw) || length(details_raw) == 0L || is.na(details_raw[1L])) return(empty_map)
-    parsed <- if (is.character(details_raw)) {
-        if (!nzchar(trimws(details_raw[1L]))) return(empty_map)
-        tryCatch(jsonlite::fromJSON(details_raw[1L], simplifyVector = TRUE), error = function(e) NULL)
-    } else if (is.list(details_raw)) {
-        details_raw
+    hdr_df <- if (exists("pandora_load_file_header", mode = "function")) {
+        tryCatch(pandora_load_file_header(details_raw, file_path = file_path), error = function(e) NULL)
     } else {
-        NULL
+        if (is.null(details_raw) || length(details_raw) == 0L || is.na(details_raw[1L])) return(empty_map)
+        parsed <- if (is.character(details_raw)) {
+            if (!nzchar(trimws(details_raw[1L]))) return(empty_map)
+            tryCatch(jsonlite::fromJSON(details_raw[1L], simplifyVector = TRUE), error = function(e) NULL)
+        } else if (is.list(details_raw)) {
+            details_raw
+        } else {
+            NULL
+        }
+        if (!is.list(parsed) || !is.list(parsed$header) || is.null(parsed$header$formatted)) return(empty_map)
+        conf_as_df_header(parsed$header$formatted)
     }
-    if (!is.list(parsed) || !is.list(parsed$header) || is.null(parsed$header$formatted)) return(empty_map)
-    hdr_df <- conf_as_df_header(parsed$header$formatted)
-    if (is.null(hdr_df) || !all(c("remapped", "original") %in% names(hdr_df)) || nrow(hdr_df) == 0L) return(empty_map)
+    if (is.null(hdr_df) || !is.data.frame(hdr_df) || !all(c("remapped", "original") %in% names(hdr_df)) || nrow(hdr_df) == 0L) return(empty_map)
     rem <- trimws(as.character(hdr_df$remapped))
     ori <- trimws(as.character(hdr_df$original))
     keep <- !is.na(rem) & nzchar(rem)
@@ -415,7 +437,8 @@ conf_resolve_holdout_data <- function(model_id, resample_id_hint = NULL, positiv
     }
 
     # Build remapped -> original label map
-    orig_hdr_map <- conf_decode_header_map(meta_df$origFileDetails[1L])
+    orig_fp <- if ("origFilePath" %in% names(meta_df) && !is.na(meta_df$origFilePath[1L])) as.character(meta_df$origFilePath[1L]) else NULL
+    orig_hdr_map <- conf_decode_header_map(meta_df$origFileDetails[1L], file_path = orig_fp)
     label_map <- orig_hdr_map
     add_df_map <- function(df_m) {
         if (is.data.frame(df_m) && all(c("remapped", "original") %in% names(df_m))) {
@@ -1343,6 +1366,7 @@ conf_compute_cindex_ci <- function(t_v, e_v, risk_v) {
 }
 
 conf_compute_collinearity <- function(fit_full, cov_info_list, score_unit) {
+    if (!requireNamespace("car", quietly = TRUE)) return(data.frame())
     vf <- suppressWarnings(suppressMessages(tryCatch(car::vif(fit_full), error = function(e) NULL)))
     if (is.null(vf)) return(data.frame())
     rows <- list()
@@ -1869,6 +1893,7 @@ conf_run_audit <- function(resolved, covariates_req, include_predictors = FALSE,
             plotSvgHash = NULL,
             plotSvg = NULL,
             plotPng = NULL,
+            plotAsset = NULL,
             plotPngDataUri = NULL,
             saveCsvHash = NULL,
             warnings = I(as.character(warnings_vec))
@@ -1943,6 +1968,9 @@ conf_run_audit <- function(resolved, covariates_req, include_predictors = FALSE,
             proxyChecks = data.frame(),
             subgroups = data.frame(),
             plotSvgHash = NULL,
+            plotSvg = NULL,
+            plotPng = NULL,
+            plotAsset = NULL,
             plotPngDataUri = NULL,
             saveCsvHash = NULL,
             warnings = I(as.character(warnings_vec))
@@ -2338,7 +2366,8 @@ conf_run_audit <- function(resolved, covariates_req, include_predictors = FALSE,
         plotSvgHash = plot_res$svgHash,
         plotSvg = plot_res$svg,
         plotPng = plot_res$png,
-        plotPngDataUri = plot_res$pngDataUri,
+        plotAsset = plot_res$asset,
+        plotPngDataUri = NULL,
         saveCsvHash = if (file.exists(csv_path)) csv_hash else NULL,
         warnings = I(unique(as.character(warnings_vec)))
     )

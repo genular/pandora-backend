@@ -46,25 +46,27 @@ perm_is_lower_better <- function(metric_name) {
 }
 
 perm_save_ggplot_pair <- function(p, prefix, cache_key, cache_dir, w = 10, h = 6.5) {
-    svg_path <- file.path(cache_dir, paste0(prefix, "_", cache_key, ".svg"))
-    tmp_svg <- paste0(svg_path, ".tmp.", Sys.getpid(), ".", sample.int(1e6, 1L))
-    pandora_open_svg(tmp_svg, width = w, height = h, pointsize = 11, family = "Arial", bg = "white")
+    p_svg <- pandora_alloc_atomic_svg(cache_dir, cache_key, prefix = paste0(prefix, "_"))
+    pandora_open_svg(p_svg$tmp_svg, width = w, height = h, pointsize = 11, family = "Arial", bg = "white")
     dev_open <- TRUE
     on.exit({
         if (dev_open && grDevices::dev.cur() > 1L) try(grDevices::dev.off(), silent = TRUE)
-        if (file.exists(tmp_svg)) unlink(tmp_svg)
+        if (file.exists(p_svg$tmp_svg)) unlink(p_svg$tmp_svg)
+        if (file.exists(p_svg$tmp_png)) unlink(p_svg$tmp_png)
     }, add = TRUE)
     suppressWarnings(print(p))
     grDevices::dev.off()
     dev_open <- FALSE
-    file.rename(tmp_svg, svg_path)
-    svg_b64 <- if (exists("optimizeSVGFile", mode = "function")) {
-        optimizeSVGFile(svg_path)
-    } else {
-        RCurl::base64Encode(readBin(svg_path, "raw", n = file.info(svg_path)$size), "txt")
-    }
-    png_b64 <- if (exists("convertSVGtoPNG", mode = "function")) convertSVGtoPNG(svg_path, dpi = 150) else NULL
-    list(svg = as.character(svg_b64), png = if (!is.null(png_b64)) as.character(png_b64) else NULL)
+    comm <- pandora_commit_atomic_svg(p_svg, convert_png = TRUE, return_b64 = FALSE)
+    ref <- if (is.list(comm$asset_ref)) comm$asset_ref else NULL
+    list(
+        svg = ref,
+        png = ref,
+        asset = ref,
+        svgHash = if (is.list(ref)) ref$svgHash else NULL,
+        pngHash = if (is.list(ref)) ref$pngHash else NULL,
+        svgPath = comm$final_svg
+    )
 }
 
 #' @title Combrisson & Jerbi (2015) inverse-binomial statistical chance thresholds

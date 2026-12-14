@@ -18,6 +18,9 @@ pandora$handle$analysis$other$predict$catboost$renderOptions <- expression(
 #' @get /analysis/other/predict/catboost/submit
 pandora$handle$analysis$other$predict$catboost$submit <- expression(
     function(req, res, ...){
+        suppressPackageStartupMessages({
+            p_load(caret, dplyr, tibble, tidyr, pROC, PRROC)
+        })
         args <- as.list(match.call())
 
         null_payload <- function(status = FALSE, message = "", error = NULL) {

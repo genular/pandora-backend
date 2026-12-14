@@ -44,7 +44,7 @@ pandora$handle$plots$summary$renderPlot <- expression(
         }
 
         norm_model_ids <- paste(clean_model_ids, collapse = ",")
-        hash_seed <- paste0("training_summary_", as.integer(resampleID), "_", norm_model_ids, "_v4")
+        hash_seed <- paste0("training_summary_", as.integer(resampleID), "_", norm_model_ids, "_v5")
         plotUniqueHash <- if (exists("pandora_make_scoped_hash", mode = "function")) {
             pandora_make_scoped_hash(hash_seed, uid = req$uid, hex_len = 32L)
         } else {
@@ -59,13 +59,17 @@ pandora$handle$plots$summary$renderPlot <- expression(
             tempdir(check = TRUE)
         }
 
-        resp_cache_path <- file.path(cache_dir, paste0("training_summary_resp_v4_", plotUniqueHash, ".rds"))
+        resp_cache_path <- file.path(cache_dir, paste0("training_summary_resp_v5_", plotUniqueHash, ".rds"))
         try_serve_cached_ts <- function() {
             if (!file.exists(resp_cache_path)) {
                 return(NULL)
             }
             resp_check <- tryCatch(readRDS(resp_cache_path), error = function(e) NULL)
             if (is.list(resp_check) && isTRUE(resp_check$success)) {
+                if (exists("pandora_verify_response_assets", mode = "function") &&
+                    !isTRUE(pandora_verify_response_assets(resp_check$message, cache_dir = cache_dir))) {
+                    return(NULL)
+                }
                 return(resp_check)
             }
             NULL
@@ -308,9 +312,9 @@ pandora$handle$plots$summary$renderPlot <- expression(
                 print(p_surv)
                 if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-                data$boxplot <- optimizeSVGFile(p_svg$tmp_svg)
-                data$boxplot_png <- convertSVGtoPNG(p_svg$tmp_svg, out_path = p_svg$tmp_png)
-                unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE)
+                comm <- pandora_commit_atomic_svg(p_svg, convert_png = TRUE, return_b64 = FALSE)
+                data$boxplot <- comm$asset_ref
+                data$boxplot_png <- comm$asset_ref
             }
 
             summary_lines <- c(
@@ -588,9 +592,9 @@ pandora$handle$plots$summary$renderPlot <- expression(
             print(p_box)
             if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-            data$boxplot <- optimizeSVGFile(p_svg$tmp_svg)
-            data$boxplot_png <- convertSVGtoPNG(p_svg$tmp_svg, out_path = p_svg$tmp_png)
-            unlink(c(p_svg$tmp_svg, p_svg$tmp_png), force = TRUE)
+            comm <- pandora_commit_atomic_svg(p_svg, convert_png = TRUE, return_b64 = FALSE)
+            data$boxplot <- comm$asset_ref
+            data$boxplot_png <- comm$asset_ref
         }
 
         ## Raw R console summary & pairwise diff captureOutput (works for binary, multiclass, AND regression!)
@@ -623,6 +627,9 @@ pandora$handle$plots$summary$renderPlot <- expression(
                         if (length(vv) >= 2L) stats::sd(vv) else 0, max(vv)
                     ))
                 }
+            }
+            if (inherits(tr1, "train")) {
+                suppressWarnings(suppressPackageStartupMessages(requireNamespace("caret", quietly = TRUE)))
             }
             raw_print <- tryCatch(R.utils::captureOutput(print(tr1)), error = function(e) character(0))
             if (length(raw_print) > 0L) {

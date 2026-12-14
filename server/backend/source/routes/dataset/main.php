@@ -189,6 +189,13 @@ $app->get('/backend/dataset/import/public/import/{submitData:.*}', function (Req
 
 	if ($datasetIDs && count($datasetIDs) > 0) {
 
+		$Config = $this->get('Noodlehaus\Config');
+		$estImportBytes = max(16 * 1024 * 1024, count($datasetIDs) * 16 * 1024 * 1024);
+		$cap = \PANDORA\System\StorageHealthService::checkWritableCapacity($Config, $estImportBytes, 'import');
+		if (!$cap['allowed']) {
+			return $response->withJson(\PANDORA\System\StorageHealthService::buildErrorPayload($cap), 507);
+		}
+
 		$PublicDatabases = $this->get('PANDORA\PublicDatabases\PublicDatabases');
 		$Helpers = $this->get('PANDORA\Helpers\Helpers');
 		$FileSystem = $this->get('PANDORA\System\FileSystem');
@@ -226,8 +233,15 @@ $app->get('/backend/dataset/import/public/import/{submitData:.*}', function (Req
 			$initial_parent_dir = dirname($initial_path);
 			$renamed_path = null;
 			$gzipped_path = null;
+			$details = null;
 
 			try {
+				$srcSz = max(0, (int) @filesize($initial_path));
+				$itemCap = \PANDORA\System\StorageHealthService::checkWritableCapacity($Config, $srcSz * 3, 'import');
+				if (!$itemCap['allowed']) {
+					return $response->withJson(\PANDORA\System\StorageHealthService::buildErrorPayload($itemCap), 507);
+				}
+
 				// Validate File Header and rename it to standardize column names!
 				$details = $Helpers->validateCSVFileHeader($initial_path);
 				if (!is_array($details) || empty($details['columns_total'])) {
@@ -245,8 +259,8 @@ $app->get('/backend/dataset/import/public/import/{submitData:.*}', function (Req
 
 				// Compress original file to GZ archive format
 				$gzipped_path = $Helpers->compressPath($renamed_path);
-				// Upload compressed file to the Storage
-				$remote_path = $FileSystem->uploadFile($user_id, $gzipped_path, "uploads");
+				// Upload compressed file (and sibling column catalogs if present) to the Storage
+				$remote_path = $FileSystem->uploadFile($user_id, $gzipped_path, "uploads", false, $details);
 				// Save reference to Database
 				$file_id = $UsersFiles->insertFileToDatabase($user_id, $details, $remote_path);
 				$message[$datasetIDsKey]["fileID"] = $file_id ? (int) $file_id : null;
@@ -275,7 +289,12 @@ $app->get('/backend/dataset/import/public/import/{submitData:.*}', function (Req
 				$message[$datasetIDsKey]["status"] = false;
 				$message[$datasetIDsKey]["error"] = "Failed to import dataset.";
 			} finally {
-				foreach ([$initial_path, $renamed_path, $gzipped_path] as $tmpFile) {
+				$tmpCleanup = [$initial_path, $renamed_path, $gzipped_path];
+				if (is_array($details)) {
+					$tmpCleanup[] = $details['catalog_rds_local'] ?? null;
+					$tmpCleanup[] = $details['catalog_tsv_local'] ?? null;
+				}
+				foreach ($tmpCleanup as $tmpFile) {
 					if (is_string($tmpFile) && $tmpFile !== '' && (is_file($tmpFile) || is_link($tmpFile))) {
 						@unlink($tmpFile);
 					}

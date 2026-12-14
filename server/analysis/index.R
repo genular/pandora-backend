@@ -1,6 +1,8 @@
-# Load essential server configurations and the plumber library for API development
+# Load essential server configurations and lightweight core packages (caret/pROC/PRROC load
+# lazily inside ephemeral isolated child workers so analysis workers stay ~100 MB idle).
 source("server/includes/header.R")
-p_load(plumber)
+p_load(plumber, jsonlite, digest)
+source("cron/functions/supervisor.R")
 
 # Dynamically source server-specific modules for additional analysis functionalities
 source(paste0("server/", SERVER_NAME, "/other/main.R"))
@@ -98,11 +100,19 @@ deployAPI <- function(pandora, options = list(host = "127.0.0.1", port = 8181)) 
         pandora_finalize_request(req)
         value
     })
-    default_err_handler <- plumber:::defaultErrorHandler()
     router$setErrorHandler(function(req, res, err) {
-        out <- default_err_handler(req, res, err)
+        err_msg <- pandora_sanitize_error_message(conditionMessage(err))
+        cat(sprintf("[%s] ERROR %s: %s\n", format(Sys.time(), "%Y-%m-%d %H:%M:%S"), as.character(req$PATH_INFO %||% ""), conditionMessage(err)), file = stderr())
+        if (is.null(res$status) || res$status < 400L) {
+            res$status <- 500L
+        }
         pandora_finalize_request(req)
-        out
+        list(
+            success = FALSE,
+            status = FALSE,
+            errorCode = "INTERNAL_ERROR",
+            message = err_msg
+        )
     })
 
     # Apply filters for request logging, cross-origin resource sharing, and request authentication
@@ -113,8 +123,29 @@ deployAPI <- function(pandora, options = list(host = "127.0.0.1", port = 8181)) 
     # Default route to handle the base URL access
     router$handle("GET", "/", pandora$handle$default)
 
-    # Endpoint to get a list of available machine learning packages, useful for dynamic UI elements or validation
-    router$handle("GET", "/analysis/other/available-packages", pandora$handle$analysis$other$availablePackages, serializer = plumber::serializer_unboxed_json(null = "null", na = "null"))
+    # Endpoint to get available ML packages (cold scan runs in isolated child so caret never bloats parent RSS; cached 10m in parent)
+    avail_pkgs_isolated <- pandora_wrap_isolated_handler(
+        "server/analysis/other/main.R",
+        c("analysis", "other", "availablePackages"),
+        timeout_sec = 120L,
+        step_label = "avail_pkgs",
+        server_name = "analysis"
+    )
+    router$handle("GET", "/analysis/other/available-packages", function(req, res, ...) {
+        now_num <- as.numeric(Sys.time())
+        cached_at <- if (base::exists(".pandora_avail_pkgs_cache", inherits = TRUE) && base::exists("ts", envir = .pandora_avail_pkgs_cache, inherits = FALSE)) {
+            base::get("ts", envir = .pandora_avail_pkgs_cache, inherits = FALSE)
+        } else 0
+        if (base::exists(".pandora_avail_pkgs_cache", inherits = TRUE) && base::exists("payload", envir = .pandora_avail_pkgs_cache, inherits = FALSE) && (now_num - cached_at) < 600) {
+            return(base::get("payload", envir = .pandora_avail_pkgs_cache, inherits = FALSE))
+        }
+        out <- avail_pkgs_isolated(req, res, ...)
+        if (is.list(out) && identical(out$status, "success") && base::exists(".pandora_avail_pkgs_cache", inherits = TRUE)) {
+            base::assign("payload", out, envir = .pandora_avail_pkgs_cache)
+            base::assign("ts", now_num, envir = .pandora_avail_pkgs_cache)
+        }
+        out
+    }, serializer = plumber::serializer_unboxed_json(null = "null", na = "null"))
 
     # Endpoints for specific analysis features:
     # SAM (Significance Analysis of Microarrays) for high-dimensional data
@@ -127,7 +158,7 @@ deployAPI <- function(pandora, options = list(host = "127.0.0.1", port = 8181)) 
     router$handle(
         "GET",
         "/analysis/other/sam/render-plot",
-        pandora_with_logged_endpoint("analysis", "SAM differential expression analysis", pandora$handle$analysis$other$sam$renderPlot, log_success = TRUE),
+        pandora_with_logged_endpoint("analysis", "SAM differential expression analysis", pandora_wrap_isolated_handler("server/analysis/other/main.R", c("analysis", "other", "sam", "renderPlot"), timeout_sec = 300L, step_label = "sam_analysis", server_name = "analysis"), log_success = TRUE),
         serializer = plumber::serializer_unboxed_json(null = "null", na = "null")
     )
 
@@ -141,7 +172,7 @@ deployAPI <- function(pandora, options = list(host = "127.0.0.1", port = 8181)) 
     router$handle(
         "GET",
         "/analysis/other/predict/catboost/submit",
-        pandora_with_logged_endpoint("analysis", "CatBoost gradient boosting training & evaluation", pandora$handle$analysis$other$predict$catboost$submit, log_success = TRUE),
+        pandora_with_logged_endpoint("analysis", "CatBoost gradient boosting training & evaluation", pandora_wrap_isolated_handler("server/analysis/other/main.R", c("analysis", "other", "predict", "catboost", "submit"), timeout_sec = 300L, step_label = "catboost_submit", server_name = "analysis"), log_success = TRUE),
         serializer = plumber::serializer_unboxed_json(null = "null", na = "null")
     )
 

@@ -66,7 +66,7 @@ pandora$handle$plots$variableImportance$renderPlot <- expression(
 
         tmp_dir <- get_plots_cache_dir()
         try_serve_cached <- function() {
-            cached_hit <- getPreviouslySavedResponse(list(image = plotUniqueHash), list(image = NULL, image_png = NULL), 2L)
+            cached_hit <- getPreviouslySavedResponse(list(image = plotUniqueHash), list(image = NULL, image_png = NULL), 2L, as_refs = TRUE)
             if (is.list(cached_hit) && isTRUE(cached_hit$success)) {
                 return(list(status = TRUE, image = cached_hit$message$image, image_png = cached_hit$message$image_png))
             }
@@ -192,6 +192,7 @@ pandora$handle$plots$variableImportance$renderPlot <- expression(
 
         theme_set(safe_ggplot_theme(settings$theme))
 
+        suppressPackageStartupMessages(require("ggplot2", quietly = TRUE))
         results$data <- ggplot(data, aes(x = .data[[outcome_col]], fill = .data[[outcome_col]], y = value)) +
                         ## https://ggplot2.tidyverse.org/reference/geom_dotplot.html
                         geom_dotplot(binaxis = 'y', stackdir = 'center', stackratio = 1.5, dotsize = settings$dotsize, colour = NA, na.rm = TRUE) + 
@@ -228,9 +229,9 @@ pandora$handle$plots$variableImportance$renderPlot <- expression(
         suppressWarnings(print(results$data))
         if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
-        committed <- pandora_commit_atomic_svg(p_svg, convert_png = TRUE)
-        results$image <- if (!is.null(committed$final_svg)) optimizeSVGFile(committed$final_svg) else FALSE
-        results$image_png <- committed$png_b64
+        committed <- pandora_commit_atomic_svg(p_svg, convert_png = TRUE, return_b64 = FALSE)
+        results$image <- committed$asset_ref
+        results$image_png <- committed$asset_ref
         results$status <- !isFALSE(results$image)
 
         return(list(status = results$status, image = results$image, image_png = results$image_png))

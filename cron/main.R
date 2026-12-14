@@ -302,6 +302,21 @@ if (isStandAlone == FALSE) {
         }
     }
 
+    if (exists("pandora_check_storage_budget", mode = "function")) {
+        sb_pre <- pandora_check_storage_budget()
+        if (identical(sb_pre$status, "critical")) {
+            cat(paste0(
+                slot_prefix(),
+                sprintf(
+                    "===> WARNING: DISK_PRESSURE_DEFERRED - deferring queue claim due to critical disk space (%.0f MiB free < %.0f MiB critical floor)\r\n",
+                    as.numeric(sb_pre$free_mb),
+                    as.numeric(sb_pre$critical_mb)
+                )
+            ))
+            close_cron_pool_and_quit(0L)
+        }
+    }
+
     ## Atomically claim next eligible queue with per-user fairness (silent early exit on idle tick)
     serverData <- db.apps.claimNextQueue(WORKER_ID, initial_lease_sec = DEFAULT_LEASE_TTL_SEC)
     if (length(serverData) >= 1) {
@@ -553,6 +568,49 @@ generateData <- function(serverData, failed_ids = integer(0), max_wait_retries =
                     max(600L, pp_raw_to * 2L)
                 }
                 ensure_queue_lease_or_exit(DEFAULT_LEASE_TTL_SEC)
+                if (exists("pandora_check_storage_budget", mode = "function")) {
+                    sb_pp <- pandora_check_storage_budget()
+                    if (identical(sb_pp$status, "critical")) {
+                        cat(paste0(
+                            slot_prefix(),
+                            sprintf(
+                                "===> WARNING: DISK_PRESSURE_DEFERRED - deferring preprocessing for Split #%d due to critical disk space (%.0f MiB free < %.0f MiB critical floor)\r\n",
+                                as.integer(rid),
+                                as.numeric(sb_pp$free_mb),
+                                as.numeric(sb_pp$critical_mb)
+                            )
+                        ))
+                        now_iso_dp <- format(as.POSIXct(Sys.time(), tz = "UTC"), "%Y-%m-%dT%H:%M:%SZ")
+                        try(db.apps.pandora.updateQueueProgress(serverData$queueID, list(
+                            queueID = as.integer(serverData$queueID),
+                            workerPid = CRON_MASTER_PID,
+                            updatedAt = now_iso_dp,
+                            heartbeatAt = now_iso_dp,
+                            stage = "disk_pressure_deferred",
+                            warning = "DISK_PRESSURE_DEFERRED",
+                            active = NULL
+                        )), silent = TRUE)
+                        pandora_log_user(
+                            uid = datasets[[d]]$userID,
+                            channel = "simon",
+                            level = "WARN",
+                            scope = paste0("Queue #", serverData$queueID, " / Split #", rid),
+                            event = "simon.worker.disk_pressure",
+                            message = sprintf(
+                                "DISK_PRESSURE_DEFERRED: paused dispatch before Split #%d preprocessing (%.0f MiB free < %.0f MiB floor); will resume automatically once disk space recovers.",
+                                as.integer(rid),
+                                as.numeric(sb_pp$free_mb),
+                                as.numeric(sb_pp$critical_mb)
+                            ),
+                            meta = list(queueID = as.integer(serverData$queueID), resampleID = as.integer(rid), warning = "DISK_PRESSURE_DEFERRED")
+                        )
+                        if (isTRUE(isStandAlone) && !is.null(claimed_queue_id)) {
+                            try(db.apps.yieldQueueLeaseFairly(claimed_queue_id, WORKER_ID), silent = TRUE)
+                            claimed_queue_id <<- NULL
+                        }
+                        close_cron_pool_and_quit(0L)
+                    }
+                }
                 pp_attempt <- db.apps.pandora.incrementResampleAttempt(rid)
                 cat(paste0(slot_prefix(), "===> INFO: Generating Train and Test data resampleID: ", rid, " (isolated, timeout=", pp_timeout_sec, "s, attempt=", pp_attempt, ")\r\n"))
                 pp_t0 <- proc.time()[["elapsed"]]
@@ -778,7 +836,7 @@ compute_trimmed_eta_ms <- function(durations_ms, remaining_slots) {
     as.integer(round(stats::median(d) * rem))
 }
 
-emit_queue_progress <- function(active_info = NULL, final_override = FALSE, lease_sec = DEFAULT_LEASE_TTL_SEC, skip_lease_renew = FALSE, stage_override = NULL, allow_unowned = FALSE) {
+emit_queue_progress <- function(active_info = NULL, final_override = FALSE, lease_sec = DEFAULT_LEASE_TTL_SEC, skip_lease_renew = FALSE, stage_override = NULL, allow_unowned = FALSE, warning = NULL) {
     if (!isTRUE(final_override) && !isTRUE(allow_unowned)) {
         if (!isTRUE(skip_lease_renew) && isTRUE(isStandAlone) && !is.null(claimed_queue_id)) {
             lres <- db.apps.renewQueueLeaseDetailed(claimed_queue_id, WORKER_ID, lease_sec = lease_sec)
@@ -841,6 +899,9 @@ emit_queue_progress <- function(active_info = NULL, final_override = FALSE, leas
     )
     if (!is.null(stage_override) && length(stage_override) >= 1L && nzchar(as.character(stage_override)[1L])) {
         payload$stage <- as.character(stage_override)[1L]
+    }
+    if (!is.null(warning) && length(warning) >= 1L && nzchar(as.character(warning)[1L])) {
+        payload$warning <- as.character(warning)[1L]
     }
     db.apps.pandora.updateQueueProgress(serverData$queueID, payload)
 }
@@ -1328,6 +1389,53 @@ for (ds_idx in seq_along(datasets)) {
         current_attempt <- as.integer(prev_attempts) + 1L
 
         ensure_queue_lease_or_exit(DEFAULT_LEASE_TTL_SEC)
+        if (exists("pandora_check_storage_budget", mode = "function")) {
+            sb_model <- pandora_check_storage_budget()
+            if (identical(sb_model$status, "critical")) {
+                cat(paste0(
+                    slot_prefix(),
+                    sprintf(
+                        "===> WARNING: DISK_PRESSURE_DEFERRED - deferring dispatch of model %s (Split #%d) due to critical disk space (%.0f MiB free < %.0f MiB critical floor)\r\n",
+                        as.character(model),
+                        as.integer(dataset$resampleID),
+                        as.numeric(sb_model$free_mb),
+                        as.numeric(sb_model$critical_mb)
+                    )
+                ))
+                revert_running_resample_to_ready_if_exists(dataset$resampleID)
+                try(emit_queue_progress(
+                    active_info = NULL,
+                    skip_lease_renew = TRUE,
+                    stage_override = "disk_pressure_deferred",
+                    allow_unowned = TRUE,
+                    warning = "DISK_PRESSURE_DEFERRED"
+                ), silent = TRUE)
+                pandora_log_user(
+                    uid = dataset$userID,
+                    channel = "simon",
+                    level = "WARN",
+                    scope = paste0("Queue #", serverData$queueID, " / Split #", dataset$resampleID),
+                    event = "simon.worker.disk_pressure",
+                    message = sprintf(
+                        "DISK_PRESSURE_DEFERRED: deferred %s on Split #%d due to low disk space (%.0f MiB free < %.0f MiB floor); queue yielded cleanly without failing models.",
+                        model_display_label,
+                        as.integer(dataset$resampleID),
+                        as.numeric(sb_model$free_mb),
+                        as.numeric(sb_model$critical_mb)
+                    ),
+                    meta = list(
+                        queueID = as.integer(serverData$queueID),
+                        resampleID = as.integer(dataset$resampleID),
+                        warning = "DISK_PRESSURE_DEFERRED"
+                    )
+                )
+                if (isTRUE(isStandAlone) && !is.null(claimed_queue_id)) {
+                    try(db.apps.yieldQueueLeaseFairly(claimed_queue_id, WORKER_ID), silent = TRUE)
+                    claimed_queue_id <- NULL
+                }
+                close_cron_pool_and_quit(0L)
+            }
+        }
         ## Reserve models.id and atomically increment attempt_count BEFORE spawning the disposable worker
         reserved_model_id <- db.apps.pandora.markModelStage(
             dataset$resampleID,

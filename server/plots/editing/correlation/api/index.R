@@ -1,9 +1,13 @@
 #' @get /plots/correlation/renderOptions
 pandora$handle$plots$editing$correlation$renderOptions <- expression(
     function(req = NULL, res = NULL, ...){
+        if (!requireNamespace("corrplot", quietly = TRUE)) {
+            return(list(status = "error", message = "Package 'corrplot' is not installed."))
+        }
+        cp_formals <- formals(corrplot::corrplot)
         data <- list()
 
-        data$correlation_method <- eval(formals(cor)$method)
+        data$correlation_method <- eval(formals(stats::cor)$method)
         data$na_action <- c(
                             "everything",
                             "all.obs",
@@ -12,25 +16,25 @@ pandora$handle$plots$editing$correlation$renderOptions <- expression(
                             "pairwise.complete.obs"
                         )
         ## Only if confidence interval is not selected
-        data$plot_method <- c("mixed", eval(formals(corrplot)$method))
+        data$plot_method <- c("mixed", eval(cp_formals$method))
         data$plot_method_mixed = list()
-        data$plot_method_mixed$lower_method <- eval(formals(corrplot)$method)
-        data$plot_method_mixed$upper_method <- eval(formals(corrplot)$method)
+        data$plot_method_mixed$lower_method <- eval(cp_formals$method)
+        data$plot_method_mixed$upper_method <- eval(cp_formals$method)
 
-        data$plot_type <- eval(formals(corrplot)$type)
-        data$reorder_correlation <- eval(formals(corrplot)$order)
+        data$plot_type <- eval(cp_formals$type)
+        data$reorder_correlation <- eval(cp_formals$order)
         data$reorder_correlation_hclust = list()
-        data$reorder_correlation_hclust$method <- eval(formals(corrplot)$hclust.method)
+        data$reorder_correlation_hclust$method <- eval(cp_formals$hclust.method)
         data$reorder_correlation_hclust$number_of_rectangles <- 3
 
         data$text_size <- list(value = 0.4, min = 0.2, max = 3, step = 0.2)
 
         data$significance = list()
         data$significance$level <- list(value = 0.05, min = 0, max = 1, step = 0.05)
-        data$significance$insignificant_action <- eval(formals(corrplot)$insig)
+        data$significance$insignificant_action <- eval(cp_formals$insig)
 
         data$confidence = list()
-        data$confidence$ploting_method <- eval(formals(corrplot)$plotCI)[-1]
+        data$confidence$ploting_method <- eval(cp_formals$plotCI)[-1]
         data$confidence$level <- list(value = 0.95, min = 0, max = 1, step = 0.05)
 
         return(list(
@@ -67,15 +71,34 @@ pandora$handle$plots$editing$correlation$renderPlot <- expression(
             settings <- jsonlite::fromJSON(args$settings)
         }
 
+        MAX_CORRELATION_FEATURES <- 500L
+
         if(is_var_empty(settings$selectedColumns) == TRUE){
             settings$selectedColumns = NULL
+        } else {
+            sel_cols_vec <- unique(as.character(unlist(settings$selectedColumns)))
+            sel_cols_vec <- sel_cols_vec[!is.na(sel_cols_vec) & nzchar(sel_cols_vec)]
+            if (length(sel_cols_vec) > MAX_CORRELATION_FEATURES) {
+                return(list(
+                    status = FALSE,
+                    success = FALSE,
+                    errorCode = "TOO_MANY_FEATURES",
+                    message = sprintf(
+                        "Correlation matrix supports at most %d features (%d selected). Please filter or select a top-variance subset.",
+                        MAX_CORRELATION_FEATURES,
+                        length(sel_cols_vec)
+                    ),
+                    maxFeatures = MAX_CORRELATION_FEATURES
+                ))
+            }
+            settings$selectedColumns <- if (length(sel_cols_vec) > 0L) sel_cols_vec else NULL
         }
 
         if(is_var_empty(settings$cutOffColumnSize) == TRUE){
             settings$cutOffColumnSize = 100
         }
         raw_cut <- suppressWarnings(as.integer(settings$cutOffColumnSize)[1L])
-        settings$cutOffColumnSize <- if (is.na(raw_cut) || raw_cut < 2L) 100L else min(50000L, raw_cut)
+        settings$cutOffColumnSize <- if (is.na(raw_cut) || raw_cut < 2L) 100L else min(MAX_CORRELATION_FEATURES, raw_cut)
 
         if(is_var_empty(settings$preProcessDataset) == TRUE || is.logical(settings$preProcessDataset)){
             settings$preProcessDataset = NULL
@@ -113,7 +136,7 @@ pandora$handle$plots$editing$correlation$renderPlot <- expression(
         )
 
         try_serve_cached <- function() {
-            resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 4L)
+            resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 4L, as_refs = TRUE)
             if (is.list(resp_check)) {
                 cached_soh <- resp_check$message$saveObjectHash
                 if (is.character(cached_soh) && length(cached_soh) == 1L && !is.na(cached_soh) && nzchar(cached_soh)) {
@@ -152,13 +175,7 @@ pandora$handle$plots$editing$correlation$renderPlot <- expression(
         }
 
 
-        fileHeader <- jsonlite::fromJSON(selectedFileDetails[1,]$details)
-        fileHeader <- plyr::ldply (fileHeader$header$formatted, data.frame)
-        fileHeader <- subset (fileHeader, select = -c(.id))
-
-        fileHeader <- fileHeader %>% mutate(unique_count = as.numeric(unique_count)) %>% mutate(position = as.numeric(position))
-        fileHeader$remapped = as.character(fileHeader$remapped)
-        fileHeader$original = as.character(fileHeader$original)
+        fileHeader <- pandora_load_file_header(selectedFileDetails)
 
         dataset <- loadDataFromFileSystem(selectedFilePath)
 
@@ -371,10 +388,10 @@ pandora$handle$plots$editing$correlation$renderPlot <- expression(
             if (svg_dev > 1L && svg_dev %in% grDevices::dev.list()) grDevices::dev.off(svg_dev)
 
             if (!inherits(process.execution, "error") && file.exists(p_svg$tmp_svg)) {
-                committed <- pandora_commit_atomic_svg(p_svg, convert_png = TRUE)
-                if (!is.null(committed$final_svg) && file.exists(committed$final_svg)) {
-                    response_data$correlation_plot <- optimizeSVGFile(committed$final_svg)
-                    response_data$correlation_plot_png <- committed$png_b64
+                committed <- pandora_commit_atomic_svg(p_svg, convert_png = TRUE, return_b64 = FALSE)
+                if (!isFALSE(committed$asset_ref)) {
+                    response_data$correlation_plot <- committed$asset_ref
+                    response_data$correlation_plot_png <- committed$asset_ref
                 }
             }
         }

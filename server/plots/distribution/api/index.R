@@ -33,7 +33,7 @@ pandora$handle$plots$distribution$renderPlot <- expression(
 
         tmp_dir <- get_plots_cache_dir()
         try_serve_cached <- function() {
-            resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 6L)
+            resp_check <- getPreviouslySavedResponse(plot_unique_hash, response_data, 6L, as_refs = TRUE)
             if (is.list(resp_check) && isTRUE(resp_check$success)) {
                 return(resp_check)
             }
@@ -165,6 +165,7 @@ pandora$handle$plots$distribution$renderPlot <- expression(
         pandora_open_svg(p_hist_paths$tmp_svg, width = dist_w, height = dist_h, pointsize = 12, family = "Arial", bg = "white")
         svg_dev_hist <- grDevices::dev.cur()
         tryCatch({
+            suppressPackageStartupMessages(require("ggplot2", quietly = TRUE))
             p_hist <- ggplot(data_plot, aes(x = value, fill = .data[[outcome_col]])) +
                       geom_histogram(bins = 30, position = "dodge", na.rm = TRUE) +
                       facet_wrap(~variable, ncol = n_cols, scales = "free", labeller = dist_labeller) +
@@ -177,9 +178,9 @@ pandora$handle$plots$distribution$renderPlot <- expression(
             if (svg_dev_hist > 1L && svg_dev_hist %in% grDevices::dev.list()) grDevices::dev.off(svg_dev_hist)
         })
 
-        comm_hist <- pandora_commit_atomic_svg(p_hist_paths, convert_png = TRUE)
-        response_data$histogram <- if (!is.null(comm_hist$final_svg)) optimizeSVGFile(comm_hist$final_svg) else FALSE
-        response_data$histogram_png <- comm_hist$png_b64
+        comm_hist <- pandora_commit_atomic_svg(p_hist_paths, convert_png = TRUE, return_b64 = FALSE)
+        response_data$histogram <- comm_hist$asset_ref
+        response_data$histogram_png <- comm_hist$asset_ref
 
         ## 1.2 Density plots
         p_dens_paths <- pandora_alloc_atomic_svg(tmp_dir, plot_unique_hash[["density"]])
@@ -199,9 +200,9 @@ pandora$handle$plots$distribution$renderPlot <- expression(
             if (svg_dev_dens > 1L && svg_dev_dens %in% grDevices::dev.list()) grDevices::dev.off(svg_dev_dens)
         })
 
-        comm_dens <- pandora_commit_atomic_svg(p_dens_paths, convert_png = TRUE)
-        response_data$density <- if (!is.null(comm_dens$final_svg)) optimizeSVGFile(comm_dens$final_svg) else FALSE
-        response_data$density_png <- comm_dens$png_b64
+        comm_dens <- pandora_commit_atomic_svg(p_dens_paths, convert_png = TRUE, return_b64 = FALSE)
+        response_data$density <- comm_dens$asset_ref
+        response_data$density_png <- comm_dens$asset_ref
 
         ## 1.3 Boxplot
         p_box_paths <- pandora_alloc_atomic_svg(tmp_dir, plot_unique_hash[["boxplot"]])
@@ -223,9 +224,9 @@ pandora$handle$plots$distribution$renderPlot <- expression(
             if (svg_dev_box > 1L && svg_dev_box %in% grDevices::dev.list()) grDevices::dev.off(svg_dev_box)
         })
 
-        comm_box <- pandora_commit_atomic_svg(p_box_paths, convert_png = TRUE)
-        response_data$boxplot <- if (!is.null(comm_box$final_svg)) optimizeSVGFile(comm_box$final_svg) else FALSE
-        response_data$boxplot_png <- comm_box$png_b64
+        comm_box <- pandora_commit_atomic_svg(p_box_paths, convert_png = TRUE, return_b64 = FALSE)
+        response_data$boxplot <- comm_box$asset_ref
+        response_data$boxplot_png <- comm_box$asset_ref
 
         return (list(success = TRUE, message = response_data))
         }

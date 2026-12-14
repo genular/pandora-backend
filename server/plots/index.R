@@ -1,14 +1,16 @@
 # Load the necessary header files and configurations for the server environment
 source("server/includes/header.R")
 
-# Load the required libraries: plumber for API functionality and tidyverse for data manipulation
-p_load(plumber)
-p_load(tidyverse)
+# Load lightweight core libraries only; heavy domain packages (ggplot2, caret, FactoMineR, factoextra,
+# Rtsne, uwot, iml, lime, reticulate, corrplot, vegan, car, pheatmap, etc.) load lazily on demand
+# or inside ephemeral isolated processx workers so idle Plumber RAM stays ~140 MB/worker.
+p_load(plumber, dplyr, tidyr, tibble, stringr, purrr, jsonlite, digest, data.table)
 
-# Source helper functions for cron jobs and resampling tasks from the specified paths
+# Source helper functions for cron jobs, resampling tasks, and isolated subprocess supervision
 source(paste0("cron/functions/helpers.R"))
 source(paste0("cron/functions/resampleHelpers.R"))
 source(paste0("cron/functions/batchAdjust.R"))
+source(paste0("cron/functions/supervisor.R"))
 
 # Dynamically load server-specific modules based on the SERVER_NAME environment variable.
 # These modules include functionalities for correlation analysis, heatmaps, variable importance,
@@ -43,10 +45,9 @@ rename <- dplyr::rename
 summarise <- dplyr::summarise
 summarize <- dplyr::summarize
 count <- dplyr::count
-margin <- ggplot2::margin
 
 # Capture baseline session state after startup imports for per-request sandbox reset
-.pandora_default_theme <- if ("ggplot2" %in% loadedNamespaces()) ggplot2::theme_get() else NULL
+.pandora_default_theme <- NULL
 .pandora_default_opts <- options(c("width", "digits", "scipen"))
 
 if (!exists("pandora_read_self_rss_mb", mode = "function")) {
@@ -90,6 +91,8 @@ deployAPI <- function(pandora, options = list(host = "127.0.0.1", port = 8181)) 
         options(pandora.current_uid = NULL)
         if (!is.null(.pandora_default_theme)) {
             try(ggplot2::theme_set(.pandora_default_theme), silent = TRUE)
+        } else if ("ggplot2" %in% loadedNamespaces()) {
+            try(ggplot2::theme_set(ggplot2::theme_grey()), silent = TRUE)
         }
         while (grDevices::dev.cur() > 1L) {
             try(grDevices::dev.off(), silent = TRUE)
@@ -135,11 +138,19 @@ deployAPI <- function(pandora, options = list(host = "127.0.0.1", port = 8181)) 
         pandora_finalize_request(req)
         value
     })
-    default_err_handler <- plumber:::defaultErrorHandler()
     router$setErrorHandler(function(req, res, err) {
-        out <- default_err_handler(req, res, err)
+        err_msg <- pandora_sanitize_error_message(conditionMessage(err))
+        cat(sprintf("[%s] ERROR %s: %s\n", format(Sys.time(), "%Y-%m-%d %H:%M:%S"), as.character(req$PATH_INFO %||% ""), conditionMessage(err)), file = stderr())
+        if (is.null(res$status) || res$status < 400L) {
+            res$status <- 500L
+        }
         pandora_finalize_request(req)
-        out
+        list(
+            success = FALSE,
+            status = FALSE,
+            errorCode = "INTERNAL_ERROR",
+            message = err_msg
+        )
     })
 
     # Register filters for logging, CORS, and authentication
@@ -165,12 +176,12 @@ deployAPI <- function(pandora, options = list(host = "127.0.0.1", port = 8181)) 
 
     router$handle("GET", "/plots/summary/render-plot", pandora_with_logged_endpoint("plots", "Training & holdout metric summary plots", pandora$handle$plots$summary$renderPlot, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
 
-    ## Model Summary TAB
-    router$handle("GET", "/plots/model-summary/render-plot/multi-class", pandora_with_logged_endpoint("plots", "ROC / PR curves, DeLong 95% CI & cutoff evaluation", pandora$handle$plots$modelsummary$renderPlot$multiClass, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
+    ## Model Summary TAB (isolated child: <0.5s client-abort kill + zero parent RSS retention)
+    router$handle("GET", "/plots/model-summary/render-plot/multi-class", pandora_with_logged_endpoint("plots", "ROC / PR curves, DeLong 95% CI & cutoff evaluation", pandora_wrap_isolated_handler("server/plots/summary/main.R", c("plots", "modelsummary", "renderPlot", "multiClass"), timeout_sec = 300L, step_label = "model_summary"), log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
 
     ## Model Interpretation TAB
     router$handle("GET", "/plots/model-interpretation/samples", pandora_with_logged_endpoint("plots", "Model interpretation holdout sample directory & health scan", pandora$handle$plots$modelInterpretation$getSamples, log_success = FALSE), serializer = custom_json_serializer())
-    router$handle("GET", "/plots/model-interpretation/render-plot", pandora_with_logged_endpoint("plots", "Model feature interpretation & partial profile", pandora$handle$plots$modelInterpretation$renderPlot, log_success = TRUE), serializer = custom_json_serializer())
+    router$handle("GET", "/plots/model-interpretation/render-plot", pandora_with_logged_endpoint("plots", "Model feature interpretation & partial profile", pandora_wrap_isolated_handler("server/plots/modelInterpretation/main.R", c("plots", "modelInterpretation", "renderPlot"), timeout_sec = 300L, step_label = "model_interp"), log_success = TRUE), serializer = custom_json_serializer())
 
     router$handle("GET", "/plots/distribution/render-plot", pandora_with_logged_endpoint("plots", "Feature class distribution & statistical test plots", pandora$handle$plots$distribution$renderPlot, log_success = TRUE), serializer = serializer_unboxed_json())
     
@@ -178,32 +189,32 @@ deployAPI <- function(pandora, options = list(host = "127.0.0.1", port = 8181)) 
     router$handle("GET", "/plots/editing/correlation/render-options", pandora_with_logged_endpoint("plots", "Discovery correlation options", pandora$handle$plots$editing$correlation$renderOptions, log_success = FALSE), serializer = serializer_unboxed_json(null = "null", na = "null"))
     router$handle("GET", "/plots/editing/correlation/render-plot", pandora_with_logged_endpoint("plots", "Discovery feature correlation matrix", pandora$handle$plots$editing$correlation$renderPlot, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
 
-    router$handle("GET", "/plots/editing/heatmap/render-plot", pandora_with_logged_endpoint("plots", "Discovery hierarchical clustering heatmap", pandora$handle$plots$editing$heatmap$renderPlot, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
+    router$handle("GET", "/plots/editing/heatmap/render-plot", pandora_with_logged_endpoint("plots", "Discovery hierarchical clustering heatmap", pandora_wrap_isolated_handler("server/plots/editing/heatmap/main.R", c("plots", "editing", "heatmap", "renderPlot"), timeout_sec = 300L, step_label = "edit_heatmap"), log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
 
-    router$handle("GET", "/plots/editing/pcaAnalysis/render-plot", pandora_with_logged_endpoint("plots", "Discovery Principal Component Analysis (PCA)", pandora$handle$plots$editing$pcaAnalysis$renderPlot, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
+    router$handle("GET", "/plots/editing/pcaAnalysis/render-plot", pandora_with_logged_endpoint("plots", "Discovery Principal Component Analysis (PCA)", pandora_wrap_isolated_handler("server/plots/editing/pcaAnalysis/main.R", c("plots", "editing", "pcaAnalysis", "renderPlot"), timeout_sec = 300L, step_label = "edit_pca"), log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
 
     router$handle("GET", "/plots/editing/overview/getAvaliableColumns", pandora_with_logged_endpoint("plots", "Discovery dataset column metadata scan", pandora$handle$plots$editing$overview$getAvaliableColumns, log_success = FALSE), serializer = serializer_unboxed_json(null = "null", na = "null"))
-    router$handle("GET", "/plots/editing/overview/render-plot", pandora_with_logged_endpoint("plots", "Discovery dataset overview & distribution profiling", pandora$handle$plots$editing$overview$renderPlot, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
+    router$handle("GET", "/plots/editing/overview/render-plot", pandora_with_logged_endpoint("plots", "Discovery dataset overview & distribution profiling", pandora_wrap_isolated_handler("server/plots/editing/overview/main.R", c("plots", "editing", "overview", "renderPlot"), timeout_sec = 300L, step_label = "edit_overview"), log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
 
-    router$handle("GET", "/plots/editing/tsne/render-plot", pandora_with_logged_endpoint("plots", "Discovery t-SNE embedding & endotype clustering", pandora$handle$plots$editing$tsne$renderPlot, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
+    router$handle("GET", "/plots/editing/tsne/render-plot", pandora_with_logged_endpoint("plots", "Discovery t-SNE embedding & endotype clustering", pandora_wrap_isolated_handler("server/plots/editing/tsne/main.R", c("plots", "editing", "tsne", "renderPlot"), timeout_sec = 300L, step_label = "edit_tsne"), log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
 
     router$handle("GET", "/plots/general/download-saved-object", pandora$handle$plots$general$downloadSavedObject, serializer = serializer_content_type("application/octet-stream"))
     router$handle("GET", "/plots/general/get-temp-file-path", pandora_with_logged_endpoint("plots", "Artifact export preparation", pandora$handle$plots$general$getObjectFilePath, log_success = FALSE), serializer = serializer_unboxed_json())
 
-    router$handle("GET", "/plots/editing/umap/render-plot", pandora_with_logged_endpoint("plots", "Discovery UMAP embedding & endotype clustering", pandora$handle$plots$editing$umap$renderPlot, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
+    router$handle("GET", "/plots/editing/umap/render-plot", pandora_with_logged_endpoint("plots", "Discovery UMAP embedding & endotype clustering", pandora_wrap_isolated_handler("server/plots/editing/umap/main.R", c("plots", "editing", "umap", "renderPlot"), timeout_sec = 300L, step_label = "edit_umap"), log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
 
     # Interactive scatter lasso cohort CSV export (Feature 2.4), bio-inspector & multi-model cohort inference (Feature 1.1)
     router$handle("POST", "/plots/editing/cohort/export-csv", pandora_with_logged_endpoint("plots", "Interactive lasso cohort CSV export", pandora$handle$plots$editing$cohort$exportCsv, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
     router$handle("POST", "/plots/editing/cohort/inspect", pandora_with_logged_endpoint("plots", "Interactive lasso cohort bio-inspector", pandora$handle$plots$editing$cohort$inspect, log_success = FALSE), serializer = serializer_unboxed_json(null = "null", na = "null"))
     router$handle("POST", "/plots/editing/longitudinal/preview", pandora_with_logged_endpoint("plots", "Longitudinal paired delta & donor trajectory preview", pandora$handle$plots$editing$longitudinal$preview, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
     router$handle("POST", "/plots/editing/longitudinal/generate-csv", pandora_with_logged_endpoint("plots", "Longitudinal paired delta CSV export", pandora$handle$plots$editing$longitudinal$generateCsv, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
-    router$handle("POST", "/plots/editing/batch/variance-audit", pandora_with_logged_endpoint("plots", "Batch & covariate variance partitioning (PVCA/PERMANOVA)", pandora$handle$plots$editing$batch$varianceAudit, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
-    router$handle("POST", "/plots/exploration/predict-cohort", pandora_with_logged_endpoint("plots", "External validation cohort prediction", pandora$handle$plots$exploration$predictCohort, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
-    router$handle("POST", "/plots/exploration/confounder-audit", pandora_with_logged_endpoint("plots", "Confounder & clinical covariate independence audit", pandora$handle$plots$exploration$confounderAudit, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
+    router$handle("POST", "/plots/editing/batch/variance-audit", pandora_with_logged_endpoint("plots", "Batch & covariate variance partitioning (PVCA/PERMANOVA)", pandora_wrap_isolated_handler("server/plots/editing/batch/main.R", c("plots", "editing", "batch", "varianceAudit"), timeout_sec = 300L, step_label = "edit_batch"), log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
+    router$handle("POST", "/plots/exploration/predict-cohort", pandora_with_logged_endpoint("plots", "External validation cohort prediction", pandora_wrap_isolated_handler("server/plots/predict/main.R", c("plots", "exploration", "predictCohort"), timeout_sec = 300L, step_label = "predict_cohort"), log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
+    router$handle("POST", "/plots/exploration/confounder-audit", pandora_with_logged_endpoint("plots", "Confounder & clinical covariate independence audit", pandora_wrap_isolated_handler("server/plots/confounderAudit/main.R", c("plots", "exploration", "confounderAudit"), timeout_sec = 300L, step_label = "confounder_audit"), log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
 
     # M3 Statistical, Consensus Biomarker & Manuscript Reporting endpoints
-    router$handle("POST", "/plots/exploration/permutation-chance", pandora_with_logged_endpoint("plots", "Permutation & small-sample chance test (fcab084)", pandora$handle$plots$exploration$permutationChance, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
-    router$handle("POST", "/plots/exploration/learning-curve", pandora_with_logged_endpoint("plots", "Learning-curve sample-size & power forecaster", pandora$handle$plots$exploration$learningCurve, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
+    router$handle("POST", "/plots/exploration/permutation-chance", pandora_with_logged_endpoint("plots", "Permutation & small-sample chance test (fcab084)", pandora_wrap_isolated_handler("server/plots/permutationChance/main.R", c("plots", "exploration", "permutationChance"), timeout_sec = 300L, step_label = "perm_chance"), log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
+    router$handle("POST", "/plots/exploration/learning-curve", pandora_with_logged_endpoint("plots", "Learning-curve sample-size & power forecaster", pandora_wrap_isolated_handler("server/plots/permutationChance/main.R", c("plots", "exploration", "learningCurve"), timeout_sec = 300L, step_label = "learning_curve"), log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
     router$handle("POST", "/plots/exploration/variable-importance/consensus", pandora_with_logged_endpoint("plots", "Signed consensus biomarkers, Pareto panel & BTM enrichment", pandora$handle$plots$variableImportance$consensus, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
     router$handle("POST", "/plots/exploration/manuscript-report", pandora_with_logged_endpoint("plots", "Manuscript methods, results & TRIPOD+AI report", pandora$handle$plots$exploration$manuscriptReport, log_success = TRUE), serializer = serializer_unboxed_json(null = "null", na = "null"))
     router$handle("POST", "/plots/assistant/analyze", pandora_with_logged_endpoint("plots", "AI assistant compact dataset analysis", pandora$handle$plots$assistant$analyze, log_success = FALSE), serializer = serializer_unboxed_json(null = "null", na = "null"))

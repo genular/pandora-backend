@@ -42,7 +42,7 @@ plot_auc_roc_multiclass_testing <- function(roc_data, settings, tmp_hash, method
     plotData <- plotData +
                 geom_line(linewidth = 1) +
                 coord_equal() +
-                style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
+                plotROC::style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
                           minor.breaks = c(seq(0, 0.1, by = 0.01), seq(0.9, 1, by = 0.01)),
                           guide = TRUE,
                           xlab = "False Positive Rate (FPR) (1 - Specificity)",
@@ -99,7 +99,7 @@ plot_auc_roc_multiclass_testing_single <- function(roc_data, auc_labels, setting
     plotData <- plotData +
                 geom_line(linewidth = 1) +
                 coord_equal() +
-                style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
+                plotROC::style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
                           minor.breaks = c(seq(0, 0.1, by = 0.01), seq(0.9, 1, by = 0.01)),
                           guide = TRUE,
                           xlab = "False Positive Rate (FPR) (1 - Specificity)",
@@ -156,7 +156,7 @@ plot_auc_roc_multiclass_training <- function(roc_data, settings, tmp_hash, metho
     plotData <- plotData +
                 geom_line(linewidth = 1) +
                 coord_equal() +
-                style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
+                plotROC::style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
                           minor.breaks = c(seq(0, 0.1, by = 0.01), seq(0.9, 1, by = 0.01)),
                           guide = TRUE,
                           xlab = "False Positive Rate (FPR) (1 - Specificity)",
@@ -211,7 +211,7 @@ plot_auc_roc_multiclass_training_single <- function(roc_data, auc_labels, settin
     plotData <- plotData +
                 geom_line(linewidth = 1) +
                 coord_equal() +
-                style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
+                plotROC::style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
                           minor.breaks = c(seq(0, 0.1, by = 0.01), seq(0.9, 1, by = 0.01)),
                           guide = TRUE,
                           xlab = "False Positive Rate (FPR) (1 - Specificity)",
@@ -306,7 +306,7 @@ plot_auc_roc_training_probabilities <- function(trainingPredictions, outcome_map
     }
     show_cutoffs <- isTRUE(settings$showCutoffs) || n_methods <= 1L
     roc_layer <- if (show_cutoffs) {
-        geom_roc(
+        plotROC::geom_roc(
             cutoffs.at = c(0.1, 0.25, 0.5, 0.75, 0.9),
             labelround = 2,
             hjust = -0.35,
@@ -317,12 +317,12 @@ plot_auc_roc_training_probabilities <- function(trainingPredictions, outcome_map
             labelsize = settings$labelSize
         )
     } else {
-        geom_roc(n.cuts = 0, labels = FALSE, linealpha = 1, increasing = TRUE)
+        plotROC::geom_roc(n.cuts = 0, labels = FALSE, linealpha = 1, increasing = TRUE)
     }
     plotData <- plotData +
         roc_layer +
         coord_equal() +
-        style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
+        plotROC::style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
                   minor.breaks = c(seq(0, 0.1, by = 0.01), seq(0.9, 1, by = 0.01)),
                   guide = TRUE,
                   xlab = "False Positive Rate (FPR) (1 - Specificity)",
@@ -414,7 +414,7 @@ plot_auc_roc_testing_probabilities <- function(testingPredictions, outcome_mappi
     }
     show_cutoffs <- isTRUE(settings$showCutoffs) || n_methods <= 1L
     roc_layer <- if (show_cutoffs) {
-        geom_roc(
+        plotROC::geom_roc(
             cutoffs.at = c(0.1, 0.25, 0.5, 0.75, 0.9),
             labelround = 2,
             hjust = -0.35,
@@ -425,12 +425,12 @@ plot_auc_roc_testing_probabilities <- function(testingPredictions, outcome_mappi
             labelsize = settings$labelSize
         )
     } else {
-        geom_roc(n.cuts = 0, labels = FALSE, linealpha = 1, increasing = TRUE)
+        plotROC::geom_roc(n.cuts = 0, labels = FALSE, linealpha = 1, increasing = TRUE)
     }
     plotData <- plotData +
         roc_layer +
         coord_equal() +
-        style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
+        plotROC::style_roc(major.breaks = c(0, 0.1, 0.25, 0.5, 0.75, 0.9, 1),
                   minor.breaks = c(seq(0, 0.1, by = 0.01), seq(0.9, 1, by = 0.01)),
                   guide = TRUE,
                   xlab = "False Positive Rate (FPR) (1 - Specificity)",

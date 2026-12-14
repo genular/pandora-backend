@@ -1146,28 +1146,30 @@ class TelemetryService {
 	/**
 	 * @return array<string, string>
 	 */
-	private static function loadFileHeaderMap(\PDO $pdo, int $ufid): array {
+	private static function loadFileHeaderMap(\PDO $pdo, int $ufid, int $depth = 0): array {
 		$map = [];
 		try {
-			$stmt = $pdo->prepare("SELECT details FROM users_files WHERE id = :id LIMIT 1");
-			$stmt->execute([':id' => $ufid]);
-			$raw = $stmt->fetchColumn();
-			if (!is_string($raw) || $raw === '') {
+			$row = false;
+			try {
+				$stmt = $pdo->prepare("SELECT id, details, catalog_path, file_path FROM users_files WHERE id = :id LIMIT 1");
+				$stmt->execute([':id' => $ufid]);
+				$row = $stmt->fetch(\PDO::FETCH_ASSOC);
+			} catch (\Throwable $schemaErr) {
+				$stmt = $pdo->prepare("SELECT id, details, file_path FROM users_files WHERE id = :id LIMIT 1");
+				$stmt->execute([':id' => $ufid]);
+				$row = $stmt->fetch(\PDO::FETCH_ASSOC);
+			}
+			if (!is_array($row)) {
 				return $map;
 			}
-			$details = json_decode($raw, true);
-			if (!is_array($details)) {
-				return $map;
-			}
-			$formatted = $details['header']['formatted'] ?? null;
-			if (!is_array($formatted)) {
-				return $map;
-			}
-			foreach ($formatted as $col) {
-				if (is_array($col) && !empty($col['remapped'])) {
-					$rem = (string) $col['remapped'];
-					$orig = (isset($col['original']) && trim((string) $col['original']) !== '') ? trim((string) $col['original']) : $rem;
-					$map[$rem] = $orig;
+			$map = \PANDORA\Users\UsersFiles::readHeaderCatalogFromRow($row, null, ['asMapByRemapped' => true]);
+			if (empty($map) && $depth === 0 && isset($row['details']) && is_string($row['details']) && $row['details'] !== '') {
+				$details = json_decode($row['details'], true);
+				if (is_array($details) && !empty($details['parent_ufid']) && is_numeric($details['parent_ufid'])) {
+					$parentId = (int) $details['parent_ufid'];
+					if ($parentId > 0 && $parentId !== $ufid) {
+						return self::loadFileHeaderMap($pdo, $parentId, 1);
+					}
 				}
 			}
 		} catch (\Throwable $e) {

@@ -52,31 +52,19 @@
     invisible(path)
 }
 
-.bv_apply_header_map <- function(dataset, details_str) {
+.bv_apply_header_map <- function(dataset, file_details) {
     cur_names <- names(dataset)
     new_names <- cur_names
     remap_vec <- character(0)
     orig_vec <- character(0)
 
-    if (!is.null(details_str) && length(details_str) >= 1L &&
-        !is.na(details_str[1L]) && nzchar(as.character(details_str[1L]))) {
-        fh_raw <- tryCatch(jsonlite::fromJSON(as.character(details_str[1L])), error = function(e) NULL)
-        if (!is.null(fh_raw) && !is.null(fh_raw$header) && !is.null(fh_raw$header$formatted)) {
-            fh_df <- tryCatch({
-                if (is.data.frame(fh_raw$header$formatted)) {
-                    fh_raw$header$formatted
-                } else {
-                    plyr::ldply(fh_raw$header$formatted, data.frame)
-                }
-            }, error = function(e) NULL)
-            if (is.data.frame(fh_df) && all(c("remapped", "original") %in% names(fh_df))) {
-                remap_vec <- as.character(fh_df$remapped)
-                orig_vec <- trimws(as.character(fh_df$original))
-                mi <- match(cur_names, remap_vec)
-                has_m <- !is.na(mi) & !is.na(orig_vec[mi]) & nzchar(orig_vec[mi])
-                new_names[has_m] <- orig_vec[mi[has_m]]
-            }
-        }
+    fh_df <- tryCatch(pandora_load_file_header(file_details), error = function(e) NULL)
+    if (is.data.frame(fh_df) && nrow(fh_df) > 0L && all(c("remapped", "original") %in% names(fh_df))) {
+        remap_vec <- as.character(fh_df$remapped)
+        orig_vec <- trimws(as.character(fh_df$original))
+        mi <- match(cur_names, remap_vec)
+        has_m <- !is.na(mi) & !is.na(orig_vec[mi]) & nzchar(orig_vec[mi])
+        new_names[has_m] <- orig_vec[mi[has_m]]
     }
 
     empty_m <- is.na(new_names) | !nzchar(trimws(new_names))
@@ -246,8 +234,7 @@ pandora$handle$plots$editing$batch$varianceAudit <- function(req, res, ...) {
         return(list(success = FALSE, message = "Failed to load non-empty dataset CSV."))
     }
 
-    details_str <- if ("details" %in% names(selectedFileDetails)) selectedFileDetails[1L, ]$details else NULL
-    mapped <- .bv_apply_header_map(dataset, details_str)
+    mapped <- .bv_apply_header_map(dataset, selectedFileDetails)
     df_mapped <- mapped$dataset
     alias_map <- mapped$alias_map
     valid_cols <- names(df_mapped)

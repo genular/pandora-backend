@@ -99,14 +99,14 @@ $app->get('/backend/system/pandora/header/{selectedFiles:.*}/verify', function (
         if ($callerUid <= 0 || (!$AdminService->isGlobalAdmin($callerUid) && !$UsersFiles->isOwner($callerUid, (int) $file_id))) {
             return $response->withJson(["success" => false, "message" => ["Access denied for the requested file."]], 403);
         }
-        // Retrieve first line from database
-        $fileDetails = $UsersFiles->getFileDetails($file_id, ["details"], true);
+        // Retrieve slim metadata / catalog handle from database
+        $fileDetails = $UsersFiles->getFileDetails($file_id, ["id", "details", "catalog_path", "file_path", "rows_total", "columns_total"], true);
     }
 
     if ($fileDetails !== false && isset($fileDetails["details"])) {
-        if (isset($fileDetails["details"]["header"]) && isset($fileDetails["details"]["header"]["formatted"])) {
-            $message = array_slice($fileDetails["details"]["header"]["formatted"], 0, 50);
-            $message = array_values($message);
+        $previewCols = $UsersFiles->getFileHeaderCatalog($fileDetails, ['limit' => 50]);
+        if (!empty($previewCols)) {
+            $message = array_values($previewCols);
         } else {
             $success = false;
             $message[] = "Cannot read file header.";
@@ -165,71 +165,16 @@ $app->get('/backend/system/pandora/header/{selectedFiles:.*}/suggest/{userInput:
         if ($callerUid <= 0 || (!$AdminService->isGlobalAdmin($callerUid) && !$UsersFiles->isOwner($callerUid, (int) $file_id))) {
             return $response->withJson(["success" => false, "message" => ["Access denied for the requested file."]], 403);
         }
-        // Retrieve first line from database
-        $fileDetails = $UsersFiles->getFileDetails($file_id, ["details"], true);
+        // Retrieve slim metadata / catalog handle from database
+        $fileDetails = $UsersFiles->getFileDetails($file_id, ["id", "details", "catalog_path", "file_path", "rows_total", "columns_total"], true);
     }
 
     if ($fileDetails !== false && isset($fileDetails["details"])) {
-        if (isset($fileDetails["details"]["header"])) {
-            if (is_array($fileDetails["details"]["header"]["formatted"])) {
-                $message = $fileDetails["details"]["header"]["formatted"];
-                $query = trim((string)$userInput);
-                if ($query !== "") {
-                    $queryLower = strtolower($query);
-                    $exactMatches = [];
-                    $prefixMatches = [];
-                    $substringMatches = [];
-                    $otherEntries = [];
-
-                    foreach ($message as $idx => $item) {
-                        $col = isset($item["original"]) ? (string)$item["original"] : "";
-                        $pos = stripos($col, $query);
-                        if ($pos === 0 && strlen($col) === strlen($query)) {
-                            $exactMatches[] = $item;
-                        } elseif ($pos === 0) {
-                            $prefixMatches[] = ["item" => $item, "len" => strlen($col), "idx" => $idx];
-                        } elseif ($pos !== false) {
-                            $substringMatches[] = ["item" => $item, "pos" => $pos, "len" => strlen($col), "idx" => $idx];
-                        } else {
-                            $otherEntries[] = ["item" => $item, "col" => strtolower($col), "idx" => $idx];
-                        }
-                    }
-
-                    usort($prefixMatches, function ($a, $b) {
-                        return ($a["len"] <=> $b["len"]) ?: ($a["idx"] <=> $b["idx"]);
-                    });
-                    usort($substringMatches, function ($a, $b) {
-                        return ($a["pos"] <=> $b["pos"]) ?: ($a["len"] <=> $b["len"]) ?: ($a["idx"] <=> $b["idx"]);
-                    });
-
-                    $ranked = array_merge(
-                        $exactMatches,
-                        array_column($prefixMatches, "item"),
-                        array_column($substringMatches, "item")
-                    );
-
-                    if (count($ranked) < 50 && !empty($otherEntries)) {
-                        foreach ($otherEntries as &$entry) {
-                            $percent = 0.0;
-                            similar_text($queryLower, $entry["col"], $percent);
-                            $entry["score"] = $percent;
-                        }
-                        unset($entry);
-                        usort($otherEntries, function ($a, $b) {
-                            if ($a["score"] === $b["score"]) {
-                                return $a["idx"] <=> $b["idx"];
-                            }
-                            return $a["score"] > $b["score"] ? -1 : 1;
-                        });
-                        $needed = 50 - count($ranked);
-                        $ranked = array_merge($ranked, array_column(array_slice($otherEntries, 0, $needed), "item"));
-                    }
-
-                    $message = $ranked;
-                }
-                $message = array_slice($message, 0, 50);
-                $message = array_values($message);
-            }
+        $hasHeaderMeta = (isset($fileDetails["details"]["header"]) && is_array($fileDetails["details"]["header"]))
+            || !empty($fileDetails["catalog_path"])
+            || !empty($fileDetails["details"]["catalog_path"]);
+        if ($hasHeaderMeta) {
+            $message = $UsersFiles->searchFileHeaderCatalog($fileDetails, (string) $userInput, 50);
         } else {
             $success = false;
             $message[] = "Cannot read file header";
@@ -534,19 +479,79 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
         return $response->withJson(["success" => false, "message" => "Access denied for requested file."], 403);
     }
     $submitData["selectedFiles"][0] = $selectedFileId;
+
+    $mainFileDetails = $UsersFiles->getFileDetails(
+        $selectedFileId,
+        ["id", "details", "display_filename", "catalog_path", "file_path", "rows_total", "columns_total", "size"],
+        true
+    );
+    if (!is_array($mainFileDetails)) {
+        return $response->withJson([
+            "success" => false,
+            "details" => [
+                "queueID" => 0,
+                "sparsity" => 0,
+                "dataset_queues" => [],
+                "message" => [],
+            ],
+            "message" => [["msg_info" => "source_not_found"]],
+            "time_elapsed_secs" => microtime(true) - $start,
+            "initial_db_connect" => $initial_db_connect,
+        ]);
+    }
+
+    // Storage ENOSPC circuit breaker guard before extraction or resample writes
+    $srcFileSize = isset($mainFileDetails['size']) && is_numeric($mainFileDetails['size']) ? max(0, (int) $mainFileDetails['size']) : 0;
+    $estAnalysisBytes = max(16 * 1024 * 1024, $srcFileSize * 3);
+    $storageCap = \PANDORA\System\StorageHealthService::checkWritableCapacity($config, $estAnalysisBytes, 'analysis');
+    if (!$storageCap['allowed']) {
+        return $response->withJson(\PANDORA\System\StorageHealthService::buildErrorPayload($storageCap), 507);
+    }
+
+    // Early WIDE_MATRIX_CORR_CAP check before expanding ALL or reading wide catalogs
+    $blockedWidePP = array_values(array_intersect(["corr", "ica"], $cleanPreProcess));
+    $selectALLSwitch = array_search("ALL", array_column($submitData["selectedFeatures"], 'remapped'));
+    $mainColsTotal = isset($mainFileDetails['columns_total']) && is_numeric($mainFileDetails['columns_total'])
+        ? (int) $mainFileDetails['columns_total']
+        : (isset($mainFileDetails['details']['columns_total']) && is_numeric($mainFileDetails['details']['columns_total'])
+            ? (int) $mainFileDetails['details']['columns_total']
+            : 0);
+    if (!empty($blockedWidePP)) {
+        $earlyFeatureCount = ($selectALLSwitch !== false)
+            ? max(0, $mainColsTotal - count($submitData["excludeFeatures"]) - count($submitData["selectedOutcome"]))
+            : count($submitData["selectedFeatures"]);
+        if (($selectALLSwitch !== false && $mainColsTotal > 8000) || $earlyFeatureCount > 8000) {
+            return $response->withJson([
+                "success" => false,
+                "errorCode" => "WIDE_MATRIX_CORR_CAP",
+                "message" => sprintf(
+                    "Pairwise correlation or ICA preprocessing (%s) exceeds the 8,000-predictor safety limit (%d predictors/columns). Remove corr/ica, enable variance filtering, or select <= 8,000 features.",
+                    implode(", ", $blockedWidePP),
+                    ($selectALLSwitch !== false && $mainColsTotal > 8000) ? $mainColsTotal : $earlyFeatureCount
+                ),
+                "diagnostics" => [
+                    "columns_total" => $mainColsTotal,
+                    "selected_features_count" => $earlyFeatureCount,
+                    "max_corr_ica_features" => 8000,
+                    "blocked_preprocess" => $blockedWidePP,
+                ],
+                "time_elapsed_secs" => microtime(true) - $start,
+                "initial_db_connect" => $initial_db_connect,
+            ], 422);
+        }
+    }
+
     $tempFilePath = $FileSystem->downloadFile($selectedFileId, false, true, false);
 
     $queuesGenerated = [];
     $queueID = 0;
     $sparsity = 0;
+    $preFlightDiagnostics = null;
 
     if ($tempFilePath !== false && file_exists($tempFilePath)) {
         $totalDatasetsGenerated = 0;
 
-        $mainFileDetails = $UsersFiles->getFileDetails($submitData["selectedFiles"][0], ["details", "display_filename"], true);
-
-        // Check if user has selected ALL Switch, in that case just exclude other Features from Header
-        $selectALLSwitch = array_search("ALL", array_column($submitData["selectedFeatures"], 'remapped'));
+        // Check if user has selected ALL Switch, in that case load full header catalog & exclude in O(P)
         if ($selectALLSwitch !== false) {
             $excludeItemsAll = array_merge(
                 $submitData["excludeFeatures"],
@@ -559,19 +564,34 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
                 $batchColumnItems,
                 $residualizeItems
             );
-
-            $selectedFeatures = $mainFileDetails["details"]["header"]["formatted"];
+            $excludePosSet = [];
+            $excludeRemSet = [];
             foreach ($excludeItemsAll as $excludeItem) {
-                foreach ($selectedFeatures as $selectedFeaturesKey => $selectedFeaturesValue) {
-                    $posMatch = isset($excludeItem["position"]) && isset($selectedFeaturesValue["position"]) && $selectedFeaturesValue["position"] === $excludeItem["position"];
-                    $remappedMatch = isset($excludeItem["remapped"]) && isset($selectedFeaturesValue["remapped"]) && $selectedFeaturesValue["remapped"] === $excludeItem["remapped"];
-                    if ($posMatch || $remappedMatch) {
-                        unset($selectedFeatures[$selectedFeaturesKey]);
-                    }
+                if (!is_array($excludeItem)) {
+                    continue;
+                }
+                if (isset($excludeItem["position"]) && is_numeric($excludeItem["position"])) {
+                    $excludePosSet[(int) $excludeItem["position"]] = true;
+                }
+                if (isset($excludeItem["remapped"]) && trim((string) $excludeItem["remapped"]) !== '') {
+                    $excludeRemSet[trim((string) $excludeItem["remapped"])] = true;
                 }
             }
-            // Keep exclusively only features
-            $submitData["selectedFeatures"] = array_values($selectedFeatures);
+
+            $catalogFeatures = $UsersFiles->getFileHeaderCatalog($mainFileDetails);
+            $filteredFeatures = [];
+            foreach ($catalogFeatures as $featEntry) {
+                if (!is_array($featEntry)) {
+                    continue;
+                }
+                $fPos = isset($featEntry["position"]) && is_numeric($featEntry["position"]) ? (int) $featEntry["position"] : null;
+                $fRem = isset($featEntry["remapped"]) ? trim((string) $featEntry["remapped"]) : '';
+                if (($fPos !== null && isset($excludePosSet[$fPos])) || ($fRem !== '' && isset($excludeRemSet[$fRem]))) {
+                    continue;
+                }
+                $filteredFeatures[] = $featEntry;
+            }
+            $submitData["selectedFeatures"] = $filteredFeatures;
         }
 
         // Unconditionally strip outcome, group, survival time, time-series, batch, and residualization columns from predictors
@@ -631,120 +651,329 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
         ksort($allSelectedFeatures, SORT_NATURAL);
         $allSelectedFeatures = array_keys($allSelectedFeatures);
 
+        // Exact WIDE_MATRIX_CORR_CAP check after resolving final predictor set
+        if (!empty($blockedWidePP) && count($allSelectedFeatures) > 8000) {
+            return $response->withJson([
+                "success" => false,
+                "errorCode" => "WIDE_MATRIX_CORR_CAP",
+                "message" => sprintf(
+                    "Pairwise correlation or ICA preprocessing (%s) exceeds the 8,000-predictor safety limit (%d predictors selected). Remove corr/ica, enable variance filtering, or select <= 8,000 features.",
+                    implode(", ", $blockedWidePP),
+                    count($allSelectedFeatures)
+                ),
+                "diagnostics" => [
+                    "selected_features_count" => count($allSelectedFeatures),
+                    "max_corr_ica_features" => 8000,
+                    "blocked_preprocess" => $blockedWidePP,
+                ],
+                "time_elapsed_secs" => microtime(true) - $start,
+                "initial_db_connect" => $initial_db_connect,
+            ], 422);
+        }
+
         // Are we doing impute on analysis
         $isImpute = !empty(array_intersect(["medianImpute", "bagImpute", "knnImpute"], $submitData["selectedPreProcess"]));
         $backwardSelection = $submitData["backwardSelection"];
 
-        $queueID = $DatasetQueue->createQueue($user_id, $submitData, $allOtherSelections, $allSelectedFeatures, $isImpute);
+        // Prepare slim parent metadata template so resample users_files rows never duplicate multi-MB details
+        $mainCatalogPath = !empty($mainFileDetails['catalog_path'])
+            ? (string) $mainFileDetails['catalog_path']
+            : (!empty($mainFileDetails['details']['catalog_path']) ? (string) $mainFileDetails['details']['catalog_path'] : null);
+        $mainCatalogRdsPath = !empty($mainFileDetails['details']['catalog_rds_path'])
+            ? (string) $mainFileDetails['details']['catalog_rds_path']
+            : null;
+        $mainPreview = (isset($mainFileDetails['details']['header']['preview']) && is_array($mainFileDetails['details']['header']['preview']) && count($mainFileDetails['details']['header']['preview']) > 0)
+            ? array_slice(array_values($mainFileDetails['details']['header']['preview']), 0, 50)
+            : $UsersFiles->getFileHeaderCatalog($mainFileDetails, ['limit' => 50]);
+        $mainNonNumeric = (isset($mainFileDetails['details']['header']['non_numeric']) && is_array($mainFileDetails['details']['header']['non_numeric']))
+            ? array_slice(array_values($mainFileDetails['details']['header']['non_numeric']), 0, 200)
+            : [];
 
-        $queueSparsity = true;
-        if ($queueID !== 0) {
-            $presetOptions = [
-                "outcomeMode" => $outcomeMode,
-                "survivalTimeColumn" => $survTimeRemapped,
-                "groupColumn" => $groupRemapped,
-                "partitionSplit" => $submitData["selectedPartitionSplit"],
+        $buildSlimResampleDetails = static function (array $baseDetails, int $rowsCnt, int $colsCnt) use ($selectedFileId, $mainCatalogPath, $mainCatalogRdsPath, $mainPreview, $mainNonNumeric): array {
+            $baseDetails["rows_total"] = $rowsCnt;
+            $baseDetails["columns_total"] = $colsCnt;
+            $baseDetails["catalog_path"] = $mainCatalogPath;
+            $baseDetails["details"] = [
+                "schema_version" => 2,
+                "parent_ufid" => $selectedFileId,
+                "rows_total" => $rowsCnt,
+                "columns_total" => $colsCnt,
+                "catalog_path" => $mainCatalogPath,
+                "catalog_rds_path" => $mainCatalogRdsPath,
+                "header" => [
+                    "original" => "",
+                    "truncated" => true,
+                    "preview" => $mainPreview,
+                    "non_numeric" => $mainNonNumeric,
+                    "formatted" => [],
+                ],
             ];
+            return $baseDetails;
+        };
 
-            // CALCULATE INTERSECTIONS
-            foreach ($submitData["selectedOutcome"] as $selectedOutcome) {
+        $classesRemapped = array_values(array_filter(array_map(static function ($c) {
+            return (is_array($c) && isset($c['remapped'])) ? trim((string) $c['remapped']) : '';
+        }, $submitData["selectedClasses"])));
+        $timeSeriesRemappedArr = ($timeSeriesRemapped !== '') ? [$timeSeriesRemapped] : [];
+        $residualizeRemapped = array_values(array_filter(array_map(static function ($c) {
+            return (is_array($c) && isset($c['remapped'])) ? trim((string) $c['remapped']) : '';
+        }, $residualizeItems)));
 
-                $resamples = $DatasetIntersection->generateDataPresets($tempFilePath, $selectedOutcome, $allSelectedFeatures, $submitData["extraction"], $backwardSelection, $isImpute, $presetOptions);
+        // Fast C/R data.table pre-flight health gate & resample CSV generation (runs before creating queue row)
+        $preStageDir = \PANDORA\Helpers\Helpers::resolveRuntimePath($config, 'uploads') . '/pre_stage_' . getmypid() . '_' . bin2hex(random_bytes(6));
+        $fastPathAvailable = (count($submitData["selectedOutcome"]) > 0);
+        $fastQueuesGenerated = [];
+        $fastTotalGenerated = 0;
+        $fastDiagnosticsList = [];
 
-                if (!empty($resamples["info"]["invalidOutcome"])) {
-                    array_push($queue_message, [
-                        "msg_info" => $resamples["info"]["invalidOutcome"]["code"],
-                        "data" => $resamples["info"]["invalidOutcome"]["message"],
-                    ]);
-                    continue;
-                }
-
-                // If we didn't do multi-set intersection, check if some selected feature columns contain invalid non-numeric text
-                // (Under imputation, missing tokens are allowed, while genuine non-numeric text columns are still flagged)
-                if ($submitData["extraction"] === false && count($resamples["info"]["invalidColumns"]) > 0) {
-                    foreach ($resamples["info"]["invalidColumns"] as $invalidColumn) {
-                        $originalColumnKey = array_search($invalidColumn, array_column($submitData["selectedFeatures"], 'remapped'));
-                        if (isset($submitData["selectedFeatures"][$originalColumnKey])) {
-                            $originalColumnName = $submitData["selectedFeatures"][$originalColumnKey]["original"];
-                        } else {
-                            $originalColumnName = $invalidColumn;
-                        }
-                        array_push($queue_message, ["msg_info" => "invalid_columns", "data" => $originalColumnName]);
+        try {
+            if ($fastPathAvailable) {
+                foreach ($submitData["selectedOutcome"] as $outIdx => $selectedOutcome) {
+                    $outRem = (is_array($selectedOutcome) && isset($selectedOutcome['remapped'])) ? trim((string) $selectedOutcome['remapped']) : '';
+                    if ($outRem === '') {
+                        return $response->withJson([
+                            "success" => false,
+                            "errorCode" => "INVALID_OUTCOME_COLUMN",
+                            "message" => "A valid outcome column is required.",
+                            "diagnostics" => [],
+                            "time_elapsed_secs" => microtime(true) - $start,
+                            "initial_db_connect" => $initial_db_connect,
+                        ], 422);
                     }
-                    // remove resamples and force user needs to select new columns since some have non  numeric data
-                    continue;
+                    $fastRes = $DatasetIntersection->fastIntersectAndGenerateResamples(
+                        $tempFilePath,
+                        $preStageDir . '/o_' . (int) $outIdx,
+                        $allSelectedFeatures,
+                        $outRem,
+                        [
+                            "classesCols" => $classesRemapped,
+                            "timeSeriesCols" => $timeSeriesRemappedArr,
+                            "survivalTimeColumn" => $survTimeRemapped,
+                            "groupColumn" => $groupRemapped,
+                            "batchColumn" => $batchRemapped,
+                            "residualizeCols" => $residualizeRemapped,
+                            "outcomeMode" => $outcomeMode,
+                            "partitionSplit" => $submitData["selectedPartitionSplit"],
+                            "cvFolds" => $cvFolds,
+                            "extraction" => $submitData["extraction"],
+                            "impute" => $isImpute,
+                        ]
+                    );
+
+                    if (empty($fastRes['available'])) {
+                        $fastPathAvailable = false;
+                        break;
+                    }
+
+                    if (empty($fastRes['success'])) {
+                        $pfCode = (string) ($fastRes['errorCode'] ?? 'PREFLIGHT_FAILED');
+                        $pfMsg = (string) ($fastRes['message'] ?? 'Dataset failed pre-flight health checks.');
+                        $pfDiag = is_array($fastRes['diagnostics'] ?? null) ? $fastRes['diagnostics'] : [];
+                        $this->get('PANDORA\System\UserActivityLogger')->log(
+                            (int) $user_id,
+                            'api-backend',
+                            'WARN',
+                            'SIMON pre-flight dataset health gate rejected run (' . $pfCode . '): ' . $pfMsg,
+                            'SIMON Setup',
+                            (int) round((microtime(true) - $start) * 1000),
+                            'simon.preanalysis.preflight_rejected'
+                        );
+                        return $response->withJson([
+                            "success" => false,
+                            "errorCode" => $pfCode,
+                            "message" => $pfMsg,
+                            "diagnostics" => $pfDiag,
+                            "time_elapsed_secs" => microtime(true) - $start,
+                            "initial_db_connect" => $initial_db_connect,
+                        ], 422);
+                    }
+
+                    $fastQueuesGenerated[] = ["outcome" => $selectedOutcome, "data" => $fastRes["resamples"]];
+                    $fastTotalGenerated += count($fastRes["resamples"]);
+                    if (!empty($fastRes['diagnostics']) && is_array($fastRes['diagnostics'])) {
+                        $fastDiagnosticsList[] = $fastRes['diagnostics'];
+                    }
                 }
-
-                // Check if have good amount of samples and adjust appropriate status and message variables
-                $resamples["resamples"] = $DatasetCalculations->validateSampleSize($resamples["resamples"], $submitData["selectedPartitionSplit"], $presetOptions);
-
-                // Update sparsity values only once per main queue not for each resample
-                if ($queueSparsity === true) {
-                    $sparsity = $resamples["info"]["sparsity"];
-                    $queueSparsity = $DatasetQueue->updateTable("sparsity", $sparsity, "id", $queueID);
-                }
-
-                $queuesGenerated[] = ["outcome" => $selectedOutcome, "data" => $resamples["resamples"]];
-                $totalDatasetsGenerated += count($resamples["resamples"]);
             }
 
-            if ($totalDatasetsGenerated > 0) {
-                // Create Re-sample Files to temporary place on file-system
-                $queuesGenerated = $DatasetIntersection->generateResamples($queueID, $tempFilePath, $queuesGenerated, $allOtherSelections);
-                // Upload each of them to the storage
-                foreach ($queuesGenerated as $resampleGroupKey => $resampleGroupValue) {
-                    foreach ($resampleGroupValue["data"] as $resampleGroupDataKey => $resampleGroupDataValue) {
-                        $uploaded_path = $resampleGroupDataValue["resamplePath"];
-                        // Preserve already-remapped column<N> headers on generated genSysFile resample CSVs (item_type = 2)
-                        $details = $Helpers->validateCSVFileHeader($uploaded_path, true);
-                        $details["details"] = $mainFileDetails["details"];
-
-                        $renamed_path = $Helpers->renamePathToHash($details);
-                        // Compress original file to GZ archive format
-                        $gzipped_path = $Helpers->compressPath($renamed_path);
-                        // Upload compressed file to the Storage
-                        $remote_path = $FileSystem->uploadFile($user_id, $gzipped_path, "uploads/queue/" . $queueID);
-                        // Save reference to Database
-                        $file_id = $UsersFiles->insertFileToDatabase($user_id, $details, $remote_path);
-
-                        // Delete and cleanup local files
-                        $resampleStageDir = is_string($uploaded_path) ? dirname($uploaded_path) : '';
-                        if (is_string($uploaded_path) && file_exists($uploaded_path)) {
-                            @unlink($uploaded_path);
+            if ($fastPathAvailable) {
+                if (count($fastDiagnosticsList) === 1) {
+                    $preFlightDiagnostics = $fastDiagnosticsList[0];
+                } elseif (count($fastDiagnosticsList) > 1) {
+                    $mergedWarnings = [];
+                    foreach ($fastDiagnosticsList as $dItem) {
+                        if (!empty($dItem['warnings']) && is_array($dItem['warnings'])) {
+                            $mergedWarnings = array_merge($mergedWarnings, $dItem['warnings']);
                         }
-                        if (is_string($renamed_path) && file_exists($renamed_path)) {
-                            @unlink($renamed_path);
-                        }
-                        if (is_string($gzipped_path) && file_exists($gzipped_path)) {
-                            @unlink($gzipped_path);
-                        }
-                        if ($resampleStageDir !== '' && strpos(basename($resampleStageDir), 'queue_stage_') === 0 && is_dir($resampleStageDir)) {
-                            @rmdir($resampleStageDir);
-                        }
-
-                        $resampleID = $DatasetResamples->createResample($queueID, $file_id, $resampleGroupDataValue, $resampleGroupValue["outcome"], $submitData);
-
-                        $queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["id"] = $resampleID;
-                        $queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["fileID"] = $file_id;
-
-                        unset($queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["listFeatures"]);
-                        unset($queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["resamplePath"]);
-                        unset($queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["outcomeStats"]);
                     }
+                    $preFlightDiagnostics = $fastDiagnosticsList[0];
+                    $preFlightDiagnostics['warnings'] = $mergedWarnings;
+                    $preFlightDiagnostics['per_outcome'] = $fastDiagnosticsList;
+                }
+
+                $queueID = $DatasetQueue->createQueue($user_id, $submitData, $allOtherSelections, $allSelectedFeatures, $isImpute);
+                if ($queueID !== 0) {
+                    $sparsity = isset($mainFileDetails['details']['sparsity']) && is_numeric($mainFileDetails['details']['sparsity'])
+                        ? round((float) $mainFileDetails['details']['sparsity'], 4)
+                        : 0;
+                    $DatasetQueue->updateTable("sparsity", $sparsity, "id", $queueID);
+
+                    $queuesGenerated = $fastQueuesGenerated;
+                    $totalDatasetsGenerated = $fastTotalGenerated;
+
+                    if ($totalDatasetsGenerated > 0) {
+                        foreach ($queuesGenerated as $resampleGroupKey => $resampleGroupValue) {
+                            foreach ($resampleGroupValue["data"] as $resampleGroupDataKey => $resampleGroupDataValue) {
+                                $rawPath = (string) $resampleGroupDataValue["resamplePath"];
+                                $namedFilename = 'genSysFile_queue_' . $queueID . '_group_' . $resampleGroupKey . '_resample_' . $resampleGroupDataKey . '.csv';
+                                $uploaded_path = dirname($rawPath) . DIRECTORY_SEPARATOR . $namedFilename;
+                                if ($rawPath !== $uploaded_path && @rename($rawPath, $uploaded_path)) {
+                                    // Renamed cleanly inside stage dir
+                                } else {
+                                    $uploaded_path = $rawPath;
+                                }
+
+                                // Preserve already-remapped column<N> headers on generated genSysFile resample CSVs (item_type = 2)
+                                $details = $Helpers->validateCSVFileHeader($uploaded_path, true);
+                                $rRows = (int) ($resampleGroupDataValue["totalSamples"] ?? 0);
+                                $rCols = count($allOtherSelections) + (int) ($resampleGroupDataValue["totalFeatures"] ?? 0);
+                                $details = $buildSlimResampleDetails($details, $rRows, $rCols);
+
+                                $renamed_path = $Helpers->renamePathToHash($details);
+                                $gzipped_path = $Helpers->compressPath($renamed_path);
+                                $remote_path = $FileSystem->uploadFile($user_id, $gzipped_path, "uploads/queue/" . $queueID);
+                                $file_id = $UsersFiles->insertFileToDatabase($user_id, $details, $remote_path);
+
+                                foreach ([$uploaded_path, $renamed_path, $gzipped_path] as $cleanP) {
+                                    if (is_string($cleanP) && $cleanP !== '' && (is_file($cleanP) || is_link($cleanP))) {
+                                        @unlink($cleanP);
+                                    }
+                                }
+
+                                $resampleID = $DatasetResamples->createResample($queueID, $file_id, $resampleGroupDataValue, $resampleGroupValue["outcome"], $submitData);
+
+                                $queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["id"] = $resampleID;
+                                $queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["fileID"] = $file_id;
+
+                                unset($queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["listFeatures"]);
+                                unset($queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["resamplePath"]);
+                                unset($queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["outcomeStats"]);
+                            }
+                        }
+                    } else {
+                        array_push($queue_message, ["msg_info" => "no_resamples"]);
+                    }
+                } else {
+                    $success = false;
+                    array_push($queue_message, ["msg_info" => "queue_exists"]);
                 }
             } else {
-                array_push($queue_message, ["msg_info" => "no_resamples"]);
-            }
-            if (is_string($tempFilePath) && file_exists($tempFilePath)) {
-                $tempReqDir = dirname($tempFilePath);
-                @unlink($tempFilePath);
-                if (strpos(basename($tempReqDir), 'req_') === 0 && is_dir($tempReqDir)) {
-                    @rmdir($tempReqDir);
+                // Pure-PHP fallback ONLY when fast_ingest_cli.R cannot execute
+                $queueID = $DatasetQueue->createQueue($user_id, $submitData, $allOtherSelections, $allSelectedFeatures, $isImpute);
+
+                $queueSparsity = true;
+                if ($queueID !== 0) {
+                    $presetOptions = [
+                        "outcomeMode" => $outcomeMode,
+                        "survivalTimeColumn" => $survTimeRemapped,
+                        "groupColumn" => $groupRemapped,
+                        "partitionSplit" => $submitData["selectedPartitionSplit"],
+                    ];
+
+                    foreach ($submitData["selectedOutcome"] as $selectedOutcome) {
+                        $resamples = $DatasetIntersection->generateDataPresets($tempFilePath, $selectedOutcome, $allSelectedFeatures, $submitData["extraction"], $backwardSelection, $isImpute, $presetOptions);
+
+                        if (!empty($resamples["info"]["invalidOutcome"])) {
+                            array_push($queue_message, [
+                                "msg_info" => $resamples["info"]["invalidOutcome"]["code"],
+                                "data" => $resamples["info"]["invalidOutcome"]["message"],
+                            ]);
+                            continue;
+                        }
+
+                        if ($submitData["extraction"] === false && count($resamples["info"]["invalidColumns"]) > 0) {
+                            $featOrigByRem = [];
+                            foreach ($submitData["selectedFeatures"] as $sf) {
+                                if (is_array($sf) && isset($sf["remapped"], $sf["original"])) {
+                                    $featOrigByRem[$sf["remapped"]] = $sf["original"];
+                                }
+                            }
+                            foreach ($resamples["info"]["invalidColumns"] as $invalidColumn) {
+                                $originalColumnName = $featOrigByRem[$invalidColumn] ?? $invalidColumn;
+                                array_push($queue_message, ["msg_info" => "invalid_columns", "data" => $originalColumnName]);
+                            }
+                            continue;
+                        }
+
+                        $resamples["resamples"] = $DatasetCalculations->validateSampleSize($resamples["resamples"], $submitData["selectedPartitionSplit"], $presetOptions);
+
+                        if ($queueSparsity === true) {
+                            $sparsity = $resamples["info"]["sparsity"];
+                            $queueSparsity = $DatasetQueue->updateTable("sparsity", $sparsity, "id", $queueID);
+                        }
+
+                        $queuesGenerated[] = ["outcome" => $selectedOutcome, "data" => $resamples["resamples"]];
+                        $totalDatasetsGenerated += count($resamples["resamples"]);
+                    }
+
+                    if ($totalDatasetsGenerated > 0) {
+                        $queuesGenerated = $DatasetIntersection->generateResamples($queueID, $tempFilePath, $queuesGenerated, $allOtherSelections);
+                        foreach ($queuesGenerated as $resampleGroupKey => $resampleGroupValue) {
+                            foreach ($resampleGroupValue["data"] as $resampleGroupDataKey => $resampleGroupDataValue) {
+                                $uploaded_path = $resampleGroupDataValue["resamplePath"];
+                                $details = $Helpers->validateCSVFileHeader($uploaded_path, true);
+                                $rRows = (int) ($resampleGroupDataValue["totalSamples"] ?? 0);
+                                $rCols = count($allOtherSelections) + (int) ($resampleGroupDataValue["totalFeatures"] ?? 0);
+                                $details = $buildSlimResampleDetails($details, $rRows, $rCols);
+
+                                $renamed_path = $Helpers->renamePathToHash($details);
+                                $gzipped_path = $Helpers->compressPath($renamed_path);
+                                $remote_path = $FileSystem->uploadFile($user_id, $gzipped_path, "uploads/queue/" . $queueID);
+                                $file_id = $UsersFiles->insertFileToDatabase($user_id, $details, $remote_path);
+
+                                $resampleStageDir = is_string($uploaded_path) ? dirname($uploaded_path) : '';
+                                foreach ([$uploaded_path, $renamed_path, $gzipped_path] as $cleanP) {
+                                    if (is_string($cleanP) && $cleanP !== '' && (is_file($cleanP) || is_link($cleanP))) {
+                                        @unlink($cleanP);
+                                    }
+                                }
+                                if ($resampleStageDir !== '' && strpos(basename($resampleStageDir), 'queue_stage_') === 0 && is_dir($resampleStageDir)) {
+                                    @rmdir($resampleStageDir);
+                                }
+
+                                $resampleID = $DatasetResamples->createResample($queueID, $file_id, $resampleGroupDataValue, $resampleGroupValue["outcome"], $submitData);
+
+                                $queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["id"] = $resampleID;
+                                $queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["fileID"] = $file_id;
+
+                                unset($queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["listFeatures"]);
+                                unset($queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["resamplePath"]);
+                                unset($queuesGenerated[$resampleGroupKey]["data"][$resampleGroupDataKey]["outcomeStats"]);
+                            }
+                        }
+                    } else {
+                        array_push($queue_message, ["msg_info" => "no_resamples"]);
+                    }
+                } else {
+                    $success = false;
+                    array_push($queue_message, ["msg_info" => "queue_exists"]);
                 }
             }
-        } else {
-            $success = false;
-            array_push($queue_message, ["msg_info" => "queue_exists"]);
+        } finally {
+            if (is_string($preStageDir) && strpos(basename($preStageDir), 'pre_stage_') === 0 && is_dir($preStageDir) && !is_link($preStageDir)) {
+                $Helpers->rrmdir($preStageDir);
+            }
+            // Never unlink a shared runtime/extract/<sha256>/ cache file!
+            if (is_string($tempFilePath) && file_exists($tempFilePath)) {
+                $tempReqDir = dirname($tempFilePath);
+                $isIsolatedReqDir = (strpos(basename($tempReqDir), 'req_') === 0);
+                if (strpos($tempFilePath, '/extract/') === false || $isIsolatedReqDir) {
+                    @unlink($tempFilePath);
+                    if ($isIsolatedReqDir && is_dir($tempReqDir)) {
+                        @rmdir($tempReqDir);
+                    }
+                }
+            }
         }
     } else {
         array_push($message, ["msg_info" => "source_not_found"]);
@@ -849,15 +1078,23 @@ $app->post('/backend/system/pandora/pre-analysis', function (Request $request, R
         );
     }
 
-    return $response->withJson(["success" => $success,
-        "details" => array(
+    $respPayload = [
+        "success" => $success,
+        "details" => [
             "queueID" => $queueID,
             "sparsity" => $sparsity,
             "dataset_queues" => $queuesGenerated,
-            "message" => $queue_message),
+            "message" => $queue_message,
+        ],
         "message" => $message,
         "time_elapsed_secs" => $time_elapsed_secs,
-        "initial_db_connect" => $initial_db_connect]);
+        "initial_db_connect" => $initial_db_connect,
+    ];
+    if ($preFlightDiagnostics !== null) {
+        $respPayload["diagnostics"] = $preFlightDiagnostics;
+        $respPayload["details"]["diagnostics"] = $preFlightDiagnostics;
+    }
+    return $response->withJson($respPayload);
 });
 
 /**
@@ -902,6 +1139,20 @@ $app->post('/backend/system/pandora/dataset-queue', function (Request $request, 
     $queueDetails = $DatasetQueue->isOwner($user_id, $queueID);
     if (!$queueDetails) {
         return $response->withJson(["success" => false, "message" => "Queue not found or access denied."], 403);
+    }
+
+    // Storage ENOSPC circuit breaker guard before queuing training job
+    $queueConfig = $this->get('Noodlehaus\Config');
+    $estQueueBytes = 16 * 1024 * 1024;
+    if (!empty($queueDetails['ufid']) && is_numeric($queueDetails['ufid'])) {
+        $ufRow = $this->get('PANDORA\Users\UsersFiles')->getFileDetails((int) $queueDetails['ufid'], ["size"], true);
+        if (is_array($ufRow) && isset($ufRow['size']) && is_numeric($ufRow['size'])) {
+            $estQueueBytes = max($estQueueBytes, (int) $ufRow['size'] * 2);
+        }
+    }
+    $queueCap = \PANDORA\System\StorageHealthService::checkWritableCapacity($queueConfig, $estQueueBytes, 'analysis');
+    if (!$queueCap['allowed']) {
+        return $response->withJson(\PANDORA\System\StorageHealthService::buildErrorPayload($queueCap), 507);
     }
 
     $queueOptions = json_decode((string) ($queueDetails['selectedOptions'] ?? ''), true);
@@ -1639,4 +1890,163 @@ $app->post('/backend/system/pandora/regime-advice', function (Request $request, 
     $advice = (new \PANDORA\Models\RegimeAdvisorService())->advise($body, $packages);
 
     return $response->withJson(["success" => true, "message" => $advice]);
+});
+
+/**
+ * Cooperative cancellation tombstone endpoint for in-flight R plot/analysis requests.
+ *
+ * Executes entirely in php-fpm (<2 ms) even when all R Plumber workers are pegged,
+ * writing caller-UID-scoped tombstone files under <RUNTIME_DIR>/locks/cancel/ that
+ * R workers check cooperatively at safe points.
+ */
+$app->post('/backend/system/plots/cancel', function (Request $request, Response $response, array $args) {
+    $user_details = $request->getAttribute('user');
+    $user_id = is_array($user_details) ? (int) ($user_details['user_id'] ?? 0) : 0;
+    if ($user_id <= 0) {
+        return $response->withJson(["success" => false, "message" => "Authentication required."], 401);
+    }
+
+    $body = $request->getParsedBody();
+    if (!is_array($body) || empty($body)) {
+        $decoded = json_decode((string) $request->getBody(), true);
+        $body = is_array($decoded) ? $decoded : [];
+    }
+
+    $candidates = [];
+    if (isset($body['requestId']) && is_string($body['requestId'])) {
+        $candidates[] = $body['requestId'];
+    }
+    if (isset($body['requestIds']) && is_array($body['requestIds'])) {
+        foreach ($body['requestIds'] as $item) {
+            if (is_string($item)) {
+                $candidates[] = $item;
+            }
+        }
+    }
+
+    $validIds = [];
+    $seen = [];
+    foreach ($candidates as $rawId) {
+        if (preg_match('/\A[A-Za-z0-9_-]{16,64}\z/', $rawId) !== 1) {
+            continue;
+        }
+        if (isset($seen[$rawId])) {
+            continue;
+        }
+        $seen[$rawId] = true;
+        $validIds[] = $rawId;
+        if (count($validIds) >= 20) {
+            break;
+        }
+    }
+
+    if (empty($validIds)) {
+        return $response->withHeader('Cache-Control', 'no-store')->withJson([
+            "success" => true,
+            "cancelled" => 0,
+        ]);
+    }
+
+    try {
+        $config = $this->get('Noodlehaus\Config');
+        \PANDORA\Helpers\Helpers::resolveRuntimePath($config, 'locks');
+        $cancelDir = \PANDORA\Helpers\Helpers::resolveRuntimePath($config, 'locks/cancel');
+    } catch (\Throwable $e) {
+        return $response->withHeader('Cache-Control', 'no-store')->withJson([
+            "success" => false,
+            "cancelled" => 0,
+        ], 500);
+    }
+
+    $stamp = sprintf("%.6f\n", microtime(true));
+    $cancelled = 0;
+    foreach ($validIds as $reqId) {
+        $tombstonePath = $cancelDir . DIRECTORY_SEPARATOR . 'uid_' . $user_id . '_' . $reqId . '.cancel';
+        if (@file_put_contents($tombstonePath, $stamp, LOCK_EX) !== false) {
+            @chmod($tombstonePath, 0660);
+            $cancelled++;
+        }
+    }
+
+    return $response->withHeader('Cache-Control', 'no-store')->withJson([
+        "success" => true,
+        "cancelled" => $cancelled,
+    ]);
+});
+
+/**
+ * Immutable per-user binary plot asset streaming endpoint (Wave 3).
+ *
+ * Serves deterministic <RUNTIME_DIR>/plots_cache/uid_<uid>/<hash>.{png|svg} files
+ * using zero-copy Nginx X-Accel-Redirect when PANDORA_ACCEL_PLOTS=1 is set, falling
+ * back cleanly to streaming PHP body reads so standalone / non-Nginx setups also work.
+ */
+$app->get('/backend/system/plots/asset/{hash:[a-f0-9]{24,64}}.{ext:png|svg}', function (Request $request, Response $response, array $args) {
+    $user_details = $request->getAttribute('user');
+    $user_id = is_array($user_details) ? (int) ($user_details['user_id'] ?? 0) : 0;
+    if ($user_id <= 0) {
+        return $response->withJson(["success" => false, "message" => "Authentication required."], 401);
+    }
+
+    $hash = strtolower((string) ($args['hash'] ?? ''));
+    $ext = strtolower((string) ($args['ext'] ?? ''));
+    if (preg_match('/\A[a-f0-9]{24,64}\z/', $hash) !== 1 || ($ext !== 'png' && $ext !== 'svg')) {
+        return $response->withJson(["success" => false, "message" => "Invalid plot asset identifier."], 400);
+    }
+
+    $config = $this->get('Noodlehaus\Config');
+    $plotsCacheRoot = \PANDORA\Helpers\Helpers::resolveRuntimePath($config, 'plots_cache');
+    $uidSubdir = 'uid_' . $user_id;
+    $relPath = $uidSubdir . '/' . $hash . '.' . $ext;
+    $fullPath = $plotsCacheRoot . DIRECTORY_SEPARATOR . $uidSubdir . DIRECTORY_SEPARATOR . $hash . '.' . $ext;
+
+    if (is_link($fullPath) || !is_file($fullPath) || !is_readable($fullPath)) {
+        return $response->withHeader('Cache-Control', 'no-store')->withJson([
+            "success" => false,
+            "errorCode" => "ASSET_NOT_FOUND",
+            "message" => "Cached plot asset not found or expired.",
+        ], 404);
+    }
+
+    $realRoot = realpath($plotsCacheRoot);
+    $realFile = realpath($fullPath);
+    if ($realRoot === false || $realFile === false || strpos($realFile, rtrim($realRoot, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR) !== 0) {
+        return $response->withJson(["success" => false, "message" => "Forbidden."], 403);
+    }
+
+    $etag = '"' . $hash . '-' . $ext . '"';
+    $ifNoneMatch = trim((string) $request->getHeaderLine('If-None-Match'));
+    if ($ifNoneMatch !== '' && ($ifNoneMatch === $etag || $ifNoneMatch === ('W/' . $etag))) {
+        return $response
+            ->withStatus(304)
+            ->withHeader('ETag', $etag)
+            ->withHeader('Cache-Control', 'private, max-age=86400, immutable');
+    }
+
+    $contentType = ($ext === 'svg') ? 'image/svg+xml; charset=utf-8' : 'image/png';
+    $resp = $response
+        ->withHeader('Content-Type', $contentType)
+        ->withHeader('Cache-Control', 'private, max-age=86400, immutable')
+        ->withHeader('ETag', $etag)
+        ->withHeader('X-Content-Type-Options', 'nosniff')
+        ->withHeader('Vary', 'Origin, X-Token');
+
+    if ($ext === 'svg') {
+        $resp = $resp->withHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox");
+    }
+
+    $useAccel = !empty($_SERVER['PANDORA_ACCEL_PLOTS']) && (string) $_SERVER['PANDORA_ACCEL_PLOTS'] === '1';
+    if ($useAccel) {
+        return $resp->withHeader('X-Accel-Redirect', '/_internal_plots_cache/' . $relPath);
+    }
+
+    $fh = @fopen($realFile, 'rb');
+    if ($fh === false) {
+        return $response->withJson(["success" => false, "message" => "Unable to read cached plot asset."], 500);
+    }
+    $size = @filesize($realFile);
+    if (is_int($size) && $size >= 0) {
+        $resp = $resp->withHeader('Content-Length', (string) $size);
+    }
+    return $resp->withBody(new \Slim\Http\Stream($fh));
 });

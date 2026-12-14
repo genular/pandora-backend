@@ -51,7 +51,7 @@ $app->get('/backend/system/ready', function (Request $request, Response $respons
  * along with a 'servers' array detailing the server configurations. The 'servers' array includes each server's type
  * and URL based on the application's configuration settings.
  */
-$app->get('/backend/system/status/{secret:.*}', function (Request $request, Response $response, array $args) {
+$app->get('/backend/system/status[/{secret:.*}]', function (Request $request, Response $response, array $args) {
     $this->get('Monolog\Logger')->info("PANDORA '/system/status/{secret:.*}' route");
 
     $status = 301;
@@ -79,7 +79,19 @@ $app->get('/backend/system/status/{secret:.*}', function (Request $request, Resp
         $status = 200; // Ensure to set the correct status for a successful response
     }
 
-    return $response->withJson(["success" => $success, "servers" => $server_details])->withStatus($status);
+    $storageHealth = \PANDORA\System\StorageHealthService::evaluate($config, true);
+    if (isset($storageHealth["mounts"]) && is_array($storageHealth["mounts"])) {
+        foreach ($storageHealth["mounts"] as &$m) {
+            unset($m["path"]);
+        }
+        unset($m);
+    }
+
+    return $response->withJson([
+        "success" => $success,
+        "servers" => $server_details,
+        "storage" => $storageHealth,
+    ])->withStatus($status);
 });
 
 

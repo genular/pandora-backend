@@ -511,13 +511,594 @@ checkCachedList <- function(cachePath){
     return(data)
 }
 
+#' @title pandora_check_storage_budget
+#' @description Evaluates free MiB across TEMP_DIR and local DATA_PATH via POSIX `df -Pm`
+#' without external R dependencies, comparing against PANDORA_DISK_MIN_FREE_CRITICAL_MB
+#' and PANDORA_DISK_MIN_FREE_WARN_MB (or pandoraConfig$storage$limits).
+#' @param min_free_mb Optional numeric override for critical free MiB floor
+#' @return list(ok, status, free_mb, critical_mb, warn_mb)
+pandora_check_storage_budget <- function(min_free_mb = NULL) {
+    resolve_mb_setting <- function(env_name, cfg_key, default_val, min_v, max_v) {
+        raw_env <- trimws(Sys.getenv(env_name, unset = ""))
+        val <- NA_real_
+        if (nzchar(raw_env) && grepl("^[0-9]+(\\.[0-9]+)?$", raw_env)) {
+            val <- suppressWarnings(as.numeric(raw_env))
+        } else if (base::exists("pandoraConfig", inherits = TRUE)) {
+            cfg_v <- tryCatch(base::get("pandoraConfig", inherits = TRUE)$storage$limits[[cfg_key]], error = function(e) NULL)
+            if (!is.null(cfg_v) && length(cfg_v) >= 1L) {
+                val <- suppressWarnings(as.numeric(cfg_v[1L]))
+            }
+        }
+        if (length(val) != 1L || is.na(val) || !is.finite(val)) {
+            val <- as.numeric(default_val)
+        }
+        max(as.numeric(min_v), min(as.numeric(max_v), val))
+    }
+
+    critical_mb <- resolve_mb_setting("PANDORA_DISK_MIN_FREE_CRITICAL_MB", "disk_min_free_critical_mb", 2048, 64, 1048576)
+    if (!is.null(min_free_mb) && length(min_free_mb) >= 1L) {
+        ov <- suppressWarnings(as.numeric(min_free_mb[1L]))
+        if (is.finite(ov) && ov > 0) {
+            critical_mb <- ov
+        }
+    }
+    warn_mb <- resolve_mb_setting("PANDORA_DISK_MIN_FREE_WARN_MB", "disk_min_free_warn_mb", 5120, critical_mb, 2097152)
+    warn_mb <- max(critical_mb, warn_mb)
+
+    resolve_existing_dir <- function(p) {
+        if (is.null(p) || !is.character(p) || length(p) < 1L || is.na(p[1L])) return(NULL)
+        cur <- sub("/+$", "", trimws(p[1L]))
+        if (!nzchar(cur) || identical(cur, "PLACEHOLDER")) return(NULL)
+        for (step in seq_len(8L)) {
+            if (dir.exists(cur)) return(cur)
+            parent <- dirname(cur)
+            if (identical(parent, cur) || !nzchar(parent)) break
+            cur <- parent
+        }
+        NULL
+    }
+
+    cand_paths <- character(0)
+    if (base::exists("TEMP_DIR", inherits = TRUE)) {
+        td <- tryCatch(base::get("TEMP_DIR", inherits = TRUE), error = function(e) NULL)
+        if (is.character(td) && length(td) >= 1L && nzchar(trimws(td[1L]))) {
+            cand_paths <- c(cand_paths, trimws(td[1L]))
+        }
+    }
+    if (base::exists("DATA_PATH", inherits = TRUE)) {
+        dp <- tryCatch(base::get("DATA_PATH", inherits = TRUE), error = function(e) NULL)
+        if (is.character(dp) && length(dp) >= 1L && nzchar(trimws(dp[1L]))) {
+            cand_paths <- c(cand_paths, trimws(dp[1L]))
+        }
+    }
+    if (base::exists("pandoraConfig", inherits = TRUE)) {
+        cfg_dp <- tryCatch(base::get("pandoraConfig", inherits = TRUE)$storage$local$data_path, error = function(e) NULL)
+        if (is.character(cfg_dp) && length(cfg_dp) >= 1L && nzchar(trimws(cfg_dp[1L])) && !identical(trimws(cfg_dp[1L]), "PLACEHOLDER")) {
+            cand_paths <- c(cand_paths, trimws(cfg_dp[1L]))
+        }
+    }
+    if (length(cand_paths) == 0L) {
+        cand_paths <- tempdir()
+    }
+
+    probe_dirs <- unique(unlist(lapply(cand_paths, resolve_existing_dir), use.names = FALSE))
+    probe_dirs <- probe_dirs[!is.na(probe_dirs) & nzchar(probe_dirs)]
+
+    free_vals <- numeric(0)
+    for (pdir in probe_dirs) {
+        df_lines <- tryCatch(
+            suppressWarnings(system2("df", c("-Pm", pdir), stdout = TRUE, stderr = FALSE)),
+            error = function(e) character(0)
+        )
+        if (length(df_lines) >= 2L) {
+            data_ln <- trimws(df_lines[2L])
+            if (nzchar(data_ln)) {
+                parts <- strsplit(data_ln, "\\s+", perl = TRUE)[[1L]]
+                if (length(parts) >= 4L) {
+                    avail_mb <- suppressWarnings(as.numeric(parts[4L]))
+                    if (is.finite(avail_mb) && avail_mb >= 0) {
+                        free_vals <- c(free_vals, avail_mb)
+                    }
+                }
+            }
+        }
+    }
+
+    if (length(free_vals) == 0L) {
+        return(list(
+            ok = TRUE,
+            status = "ok",
+            free_mb = NA_real_,
+            critical_mb = critical_mb,
+            warn_mb = warn_mb
+        ))
+    }
+
+    free_mb <- min(free_vals)
+    status <- if (free_mb < critical_mb) {
+        "critical"
+    } else if (free_mb < warn_mb) {
+        "warning"
+    } else {
+        "ok"
+    }
+
+    list(
+        ok = (free_mb >= critical_mb),
+        status = status,
+        free_mb = free_mb,
+        critical_mb = critical_mb,
+        warn_mb = warn_mb
+    )
+}
+
+.pandora_storage_budget_env <- new.env(parent = emptyenv())
+.pandora_storage_budget_env$last_checked <- NA_real_
+.pandora_storage_budget_env$last_result <- NULL
+
+.pandora_storage_budget_cached <- function(ttl_sec = 15) {
+    now_ts <- as.numeric(proc.time()[["elapsed"]])
+    last_ts <- .pandora_storage_budget_env$last_checked
+    last_res <- .pandora_storage_budget_env$last_result
+    if (!is.null(last_res) && is.finite(now_ts) && is.finite(last_ts) && (now_ts - last_ts) >= 0 && (now_ts - last_ts) < ttl_sec) {
+        return(last_res)
+    }
+    res <- pandora_check_storage_budget()
+    .pandora_storage_budget_env$last_checked <- now_ts
+    .pandora_storage_budget_env$last_result <- res
+    res
+}
+
+#' @title pandora_load_file_header
+#' @description Fast, backward-compatible dataset column header loader resolving:
+#' (1) sibling .catalog.rds sidecar (<10 ms on 50k columns),
+#' (2) sibling .catalog.tsv.gz sidecar via data.table::fread,
+#' (3) details$header$formatted via data.table::rbindlist (never plyr::ldply),
+#' (4) fallback synthesis from details$header$preview + non_numeric or header$original.
+#' @param selectedFileDetails 1-row data.frame/list from db.apps.getFileDetails(), parsed details list, or raw details JSON string
+#' @param file_path Optional relative storage file_path fallback when caller passes raw details JSON
+#' @return data.frame with columns original (character), remapped (character), position (integer), unique_count (integer)
+pandora_load_file_header <- function(selectedFileDetails, file_path = NULL) {
+    empty_hdr <- function() {
+        data.frame(
+            original = character(0),
+            remapped = character(0),
+            position = integer(0),
+            unique_count = integer(0),
+            stringsAsFactors = FALSE
+        )
+    }
+
+    if (is.null(selectedFileDetails) || length(selectedFileDetails) == 0L) {
+        return(empty_hdr())
+    }
+
+    flatten_chr_col <- function(col_val, n_rows) {
+        if (is.null(col_val)) return(rep("", n_rows))
+        if (is.character(col_val)) {
+            if (anyNA(col_val)) col_val[is.na(col_val)] <- ""
+            return(col_val)
+        }
+        if (is.data.frame(col_val)) {
+            if (ncol(col_val) == 0L) return(rep("", n_rows))
+            out <- vapply(seq_len(nrow(col_val)), function(i) {
+                v <- unlist(col_val[i, , drop = FALSE], recursive = TRUE, use.names = FALSE)
+                if (length(v) > 0L) v <- v[!is.na(v)]
+                if (length(v) == 0L) "" else as.character(v[[1L]])
+            }, character(1L))
+        } else if (is.list(col_val)) {
+            out <- vapply(col_val, function(v) {
+                if (is.null(v) || length(v) == 0L) return("")
+                if (is.list(v)) {
+                    v <- unlist(v, use.names = FALSE)
+                    if (length(v) == 0L) return("")
+                }
+                val <- as.character(v[[1L]])
+                if (is.na(val)) "" else val
+            }, character(1L))
+        } else {
+            out <- as.character(col_val)
+            out[is.na(out)] <- ""
+        }
+        out
+    }
+
+    flatten_int_col <- function(col_val, n_rows) {
+        if (is.null(col_val)) return(rep(NA_integer_, n_rows))
+        if (is.integer(col_val)) return(col_val)
+        if (is.data.frame(col_val)) {
+            if (ncol(col_val) == 0L) return(rep(NA_integer_, n_rows))
+            out <- vapply(seq_len(nrow(col_val)), function(i) {
+                v <- unlist(col_val[i, , drop = FALSE], recursive = TRUE, use.names = FALSE)
+                if (length(v) > 0L) v <- v[!is.na(v)]
+                if (length(v) == 0L) NA_integer_ else suppressWarnings(as.integer(as.numeric(v[[1L]])))
+            }, integer(1L))
+        } else if (is.list(col_val)) {
+            out <- vapply(col_val, function(v) {
+                if (is.null(v) || length(v) == 0L) return(NA_integer_)
+                if (is.list(v)) {
+                    v <- unlist(v, use.names = FALSE)
+                    if (length(v) == 0L) return(NA_integer_)
+                }
+                suppressWarnings(as.integer(as.numeric(v[[1L]])))
+            }, integer(1L))
+        } else {
+            out <- suppressWarnings(as.integer(as.numeric(col_val)))
+        }
+        out
+    }
+
+    normalize_hdr_df <- function(raw_df) {
+        if (is.null(raw_df)) return(list(df = empty_hdr(), order = integer(0)))
+        df <- as.data.frame(raw_df, stringsAsFactors = FALSE)
+        if (".id" %in% names(df)) {
+            df$.id <- NULL
+        }
+        n_rows <- nrow(df)
+        if (n_rows == 0L) return(list(df = empty_hdr(), order = integer(0)))
+
+        df$original <- flatten_chr_col(df$original, n_rows)
+        df$remapped <- flatten_chr_col(df$remapped, n_rows)
+        df$position <- flatten_int_col(df$position, n_rows)
+        if (all(is.na(df$position))) {
+            df$position <- seq_len(n_rows) - 1L
+        }
+        df$unique_count <- flatten_int_col(df$unique_count, n_rows)
+
+        if ("na_count" %in% names(df)) {
+            df$na_count <- flatten_int_col(df$na_count, n_rows)
+        }
+        for (lcol in c("is_numeric", "is_constant", "valid_10p")) {
+            if (lcol %in% names(df)) {
+                lv <- df[[lcol]]
+                if (is.numeric(lv) || is.integer(lv)) {
+                    df[[lcol]] <- !is.na(lv) & (lv != 0)
+                } else if (is.character(lv)) {
+                    df[[lcol]] <- tolower(trimws(lv)) %in% c("true", "1", "t", "yes")
+                } else {
+                    df[[lcol]] <- as.logical(lv)
+                }
+            }
+        }
+
+        core_cols <- c("original", "remapped", "position", "unique_count")
+        extra_cols <- setdiff(names(df), core_cols)
+        df <- df[, c(core_cols, extra_cols), drop = FALSE]
+
+        ord <- NULL
+        if (n_rows > 1L && any(!is.na(df$position)) && is.unsorted(df$position, na.rm = TRUE)) {
+            ord <- order(df$position, seq_len(n_rows), na.last = TRUE)
+            df <- df[ord, , drop = FALSE]
+        }
+        rownames(df) <- NULL
+        list(df = df, order = ord)
+    }
+
+    list_to_hdr_df <- function(items) {
+        if (is.null(items) || length(items) == 0L) return(NULL)
+        if (is.data.frame(items)) return(as.data.frame(items, stringsAsFactors = FALSE))
+        if (!is.list(items)) return(NULL)
+        dt_res <- tryCatch(
+            data.table::rbindlist(items, fill = TRUE),
+            error = function(e) NULL
+        )
+        if (!is.null(dt_res) && nrow(dt_res) > 0L) {
+            return(as.data.frame(dt_res, stringsAsFactors = FALSE))
+        }
+        cleaned <- lapply(items, function(el) {
+            if (is.null(el) || length(el) == 0L) return(NULL)
+            if (is.atomic(el) && !is.null(names(el))) el <- as.list(el)
+            if (!is.list(el) || length(el) == 0L) return(NULL)
+            lapply(el, function(v) {
+                if (is.null(v) || length(v) == 0L) return(NA)
+                if (is.list(v)) {
+                    v <- unlist(v, use.names = FALSE)
+                    if (length(v) == 0L) return(NA)
+                }
+                v[[1L]]
+            })
+        })
+        cleaned <- Filter(Negate(is.null), cleaned)
+        if (length(cleaned) == 0L) return(NULL)
+        dt_fb <- tryCatch(data.table::rbindlist(cleaned, fill = TRUE), error = function(e) NULL)
+        if (!is.null(dt_fb) && nrow(dt_fb) > 0L) as.data.frame(dt_fb, stringsAsFactors = FALSE) else NULL
+    }
+
+    # Unpack row fields and raw details string/object
+    raw_details_str <- NULL
+    details_obj <- NULL
+    row_file_path <- if (!is.null(file_path) && length(file_path) >= 1L && !is.na(file_path[1L]) && nzchar(trimws(as.character(file_path[1L])))) {
+        trimws(as.character(file_path[1L]))
+    } else {
+        ""
+    }
+    row_catalog_path <- ""
+    row_rows_total <- NULL
+
+    if (is.data.frame(selectedFileDetails)) {
+        if (nrow(selectedFileDetails) == 0L) return(empty_hdr())
+        r1 <- selectedFileDetails[1L, , drop = FALSE]
+        if (!nzchar(row_file_path) && "file_path" %in% names(r1) && !is.na(r1$file_path[1L])) {
+            row_file_path <- trimws(as.character(r1$file_path[1L]))
+        }
+        if ("catalog_path" %in% names(r1) && !is.na(r1$catalog_path[1L])) {
+            row_catalog_path <- trimws(as.character(r1$catalog_path[1L]))
+        }
+        if ("rows_total" %in% names(r1) && !is.na(r1$rows_total[1L])) {
+            rt <- suppressWarnings(as.integer(r1$rows_total[1L]))
+            if (!is.na(rt) && rt >= 0L) row_rows_total <- rt
+        }
+        if ("details" %in% names(r1) && !is.na(r1$details[1L])) {
+            raw_details_str <- as.character(r1$details[1L])
+        }
+    } else if (is.character(selectedFileDetails)) {
+        if (!is.na(selectedFileDetails[1L])) {
+            raw_details_str <- as.character(selectedFileDetails[1L])
+        }
+    } else if (is.list(selectedFileDetails)) {
+        if (!nzchar(row_file_path) && !is.null(selectedFileDetails$file_path) && length(selectedFileDetails$file_path) >= 1L && !is.na(selectedFileDetails$file_path[1L])) {
+            row_file_path <- trimws(as.character(selectedFileDetails$file_path[1L]))
+        }
+        if (!is.null(selectedFileDetails$catalog_path) && length(selectedFileDetails$catalog_path) >= 1L && !is.na(selectedFileDetails$catalog_path[1L])) {
+            row_catalog_path <- trimws(as.character(selectedFileDetails$catalog_path[1L]))
+        }
+        if (!is.null(selectedFileDetails$rows_total) && length(selectedFileDetails$rows_total) >= 1L && !is.na(selectedFileDetails$rows_total[1L])) {
+            rt <- suppressWarnings(as.integer(selectedFileDetails$rows_total[1L]))
+            if (!is.na(rt) && rt >= 0L) row_rows_total <- rt
+        }
+        if ("details" %in% names(selectedFileDetails)) {
+            d_el <- selectedFileDetails$details
+            if (is.character(d_el) && length(d_el) >= 1L && !is.na(d_el[1L])) {
+                raw_details_str <- as.character(d_el[1L])
+            } else if (is.list(d_el)) {
+                details_obj <- d_el
+            }
+        } else if (!is.null(selectedFileDetails$header) || !is.null(selectedFileDetails$catalog_rds_path) || !is.null(selectedFileDetails$catalog_path)) {
+            details_obj <- selectedFileDetails
+        }
+    }
+
+    # Resolve local storage root for sidecar catalog reads
+    is_local_mode <- !base::exists("WORKING_MODE", inherits = TRUE) ||
+        identical(base::get("WORKING_MODE", inherits = TRUE), "local")
+    data_root <- ""
+    if (base::exists("DATA_PATH", inherits = TRUE)) {
+        dp <- tryCatch(base::get("DATA_PATH", inherits = TRUE), error = function(e) "")
+        if (is.character(dp) && length(dp) >= 1L && !is.na(dp[1L]) && nzchar(trimws(dp[1L])) && !identical(trimws(dp[1L]), "PLACEHOLDER")) {
+            data_root <- sub("/+$", "", trimws(dp[1L]))
+        }
+    }
+    if (!nzchar(data_root) && base::exists("pandoraConfig", inherits = TRUE)) {
+        dp <- tryCatch(base::get("pandoraConfig", inherits = TRUE)$storage$local$data_path, error = function(e) "")
+        if (is.character(dp) && length(dp) >= 1L && !is.na(dp[1L]) && nzchar(trimws(dp[1L])) && !identical(trimws(dp[1L]), "PLACEHOLDER")) {
+            data_root <- sub("/+$", "", trimws(dp[1L]))
+        }
+    }
+    if (!nzchar(data_root) && base::exists("config", inherits = TRUE)) {
+        dp <- tryCatch(base::get("config", inherits = TRUE)$storage$local$data_path, error = function(e) "")
+        if (is.character(dp) && length(dp) >= 1L && !is.na(dp[1L]) && nzchar(trimws(dp[1L])) && !identical(trimws(dp[1L]), "PLACEHOLDER")) {
+            data_root <- sub("/+$", "", trimws(dp[1L]))
+        }
+    }
+
+    resolve_sidecar_path <- function(cand_path) {
+        if (!is_local_mode || is.null(cand_path) || !is.character(cand_path) || length(cand_path) < 1L || is.na(cand_path[1L])) {
+            return(NULL)
+        }
+        p <- trimws(cand_path[1L])
+        if (!nzchar(p) || grepl("[[:cntrl:]]", p, perl = TRUE) || grepl("\\", p, fixed = TRUE)) {
+            return(NULL)
+        }
+        segs <- strsplit(p, "/", fixed = TRUE)[[1L]]
+        if (any(segs == "..")) {
+            return(NULL)
+        }
+        if (startsWith(p, "/")) {
+            if (!file.exists(p) || dir.exists(p) || file.access(p, 4) != 0) return(NULL)
+            p_real <- tryCatch(normalizePath(p, winslash = "/", mustWork = TRUE), error = function(e) "")
+            if (!nzchar(p_real)) return(NULL)
+            if (nzchar(data_root) && dir.exists(data_root)) {
+                root_real <- sub("/+$", "", normalizePath(data_root, winslash = "/", mustWork = TRUE))
+                if (!startsWith(p_real, paste0(root_real, "/"))) {
+                    return(NULL)
+                }
+            }
+            return(p_real)
+        }
+        if (!nzchar(data_root) || !dir.exists(data_root)) {
+            return(NULL)
+        }
+        if (base::exists("pandora_local_resolve_safe_path", mode = "function")) {
+            resolved <- tryCatch(pandora_local_resolve_safe_path(p, must_exist = TRUE), error = function(e) NULL)
+            if (!is.null(resolved) && file.exists(resolved) && !dir.exists(resolved) && file.access(resolved, 4) == 0) {
+                return(resolved)
+            }
+            return(NULL)
+        }
+        root_real <- sub("/+$", "", normalizePath(data_root, winslash = "/", mustWork = TRUE))
+        cand_full <- file.path(root_real, p)
+        if (!file.exists(cand_full) || dir.exists(cand_full) || file.access(cand_full, 4) != 0) return(NULL)
+        cand_real <- tryCatch(normalizePath(cand_full, winslash = "/", mustWork = TRUE), error = function(e) "")
+        if (nzchar(cand_real) && startsWith(cand_real, paste0(root_real, "/"))) cand_real else NULL
+    }
+
+    try_load_catalog_rds <- function(rds_candidates) {
+        rds_candidates <- unique(rds_candidates[!is.na(rds_candidates) & nzchar(rds_candidates)])
+        for (cand in rds_candidates) {
+            rpath <- resolve_sidecar_path(cand)
+            if (is.null(rpath)) next
+            obj <- tryCatch(readRDS(rpath), error = function(e) NULL)
+            if (is.list(obj) && !is.null(obj$catalog) && (is.data.frame(obj$catalog) || data.table::is.data.table(obj$catalog))) {
+                norm <- normalize_hdr_df(obj$catalog)
+                df <- norm$df
+                if (nrow(df) > 0L) {
+                    tl <- obj$top_levels
+                    if (is.list(tl) && length(tl) == nrow(df) && !is.null(norm$order)) {
+                        tl <- tl[norm$order]
+                    }
+                    attr(df, "top_levels") <- tl
+                    attr(df, "rows_total") <- if (!is.null(obj$rows_total)) suppressWarnings(as.integer(obj$rows_total)[1L]) else row_rows_total
+                    attr(df, "columns_total") <- if (!is.null(obj$columns_total)) suppressWarnings(as.integer(obj$columns_total)[1L]) else as.integer(nrow(df))
+                    attr(df, "sparsity") <- if (!is.null(obj$sparsity)) suppressWarnings(as.numeric(obj$sparsity)[1L]) else NULL
+                    attr(df, "catalog_source") <- "rds"
+                    return(df)
+                }
+            }
+        }
+        NULL
+    }
+
+    # Fast-path 1a: check derived sibling .catalog.rds BEFORE parsing potentially huge legacy JSON
+    early_rds_cands <- character(0)
+    if (nzchar(row_catalog_path) && grepl("\\.catalog\\.tsv\\.gz$", row_catalog_path, ignore.case = TRUE)) {
+        early_rds_cands <- c(early_rds_cands, sub("\\.catalog\\.tsv\\.gz$", ".catalog.rds", row_catalog_path, ignore.case = TRUE))
+    } else if (nzchar(row_catalog_path) && grepl("\\.rds$", row_catalog_path, ignore.case = TRUE)) {
+        early_rds_cands <- c(early_rds_cands, row_catalog_path)
+    }
+    if (nzchar(row_file_path)) {
+        base_no_tgz <- sub("\\.tar\\.gz$", "", row_file_path, ignore.case = TRUE)
+        early_rds_cands <- c(early_rds_cands, paste0(base_no_tgz, ".catalog.rds"))
+    }
+    if (length(early_rds_cands) > 0L) {
+        rds_df <- try_load_catalog_rds(early_rds_cands)
+        if (!is.null(rds_df)) return(rds_df)
+    }
+
+    # Parse details JSON lazily if not already parsed
+    if (is.null(details_obj) && !is.null(raw_details_str) && nzchar(trimws(raw_details_str))) {
+        details_obj <- tryCatch(jsonlite::fromJSON(raw_details_str, simplifyVector = TRUE), error = function(e) NULL)
+    }
+
+    # Fast-path 1b: explicit details$catalog_rds_path (or derived from details$catalog_path)
+    late_rds_cands <- character(0)
+    if (is.list(details_obj)) {
+        if (!is.null(details_obj$catalog_rds_path) && is.character(details_obj$catalog_rds_path) && length(details_obj$catalog_rds_path) >= 1L) {
+            late_rds_cands <- c(late_rds_cands, trimws(details_obj$catalog_rds_path[1L]))
+        }
+        if (!is.null(details_obj$catalog_path) && is.character(details_obj$catalog_path) && length(details_obj$catalog_path) >= 1L) {
+            dcp <- trimws(details_obj$catalog_path[1L])
+            if (grepl("\\.catalog\\.tsv\\.gz$", dcp, ignore.case = TRUE)) {
+                late_rds_cands <- c(late_rds_cands, sub("\\.catalog\\.tsv\\.gz$", ".catalog.rds", dcp, ignore.case = TRUE))
+            }
+        }
+    }
+    late_rds_cands <- setdiff(unique(late_rds_cands), early_rds_cands)
+    if (length(late_rds_cands) > 0L) {
+        rds_df <- try_load_catalog_rds(late_rds_cands)
+        if (!is.null(rds_df)) return(rds_df)
+    }
+
+    # Fast-path 2: .catalog.tsv.gz via data.table::fread
+    tsv_cands <- character(0)
+    if (nzchar(row_catalog_path) && grepl("\\.tsv(\\.gz)?$", row_catalog_path, ignore.case = TRUE)) {
+        tsv_cands <- c(tsv_cands, row_catalog_path)
+    }
+    if (is.list(details_obj) && !is.null(details_obj$catalog_path) && is.character(details_obj$catalog_path) && length(details_obj$catalog_path) >= 1L) {
+        tsv_cands <- c(tsv_cands, trimws(details_obj$catalog_path[1L]))
+    }
+    if (nzchar(row_file_path)) {
+        base_no_tgz <- sub("\\.tar\\.gz$", "", row_file_path, ignore.case = TRUE)
+        tsv_cands <- c(tsv_cands, paste0(base_no_tgz, ".catalog.tsv.gz"))
+    }
+    tsv_cands <- unique(tsv_cands[!is.na(tsv_cands) & nzchar(tsv_cands)])
+    for (cand in tsv_cands) {
+        tpath <- resolve_sidecar_path(cand)
+        if (is.null(tpath)) next
+        tsv_df <- tryCatch(
+            data.table::fread(
+                file = tpath,
+                sep = "\t",
+                header = TRUE,
+                quote = "",
+                data.table = FALSE,
+                showProgress = FALSE
+            ),
+            error = function(e) NULL
+        )
+        if (is.data.frame(tsv_df) && nrow(tsv_df) > 0L) {
+            norm <- normalize_hdr_df(tsv_df)
+            df <- norm$df
+            if (nrow(df) > 0L) {
+                eff_rows <- row_rows_total
+                if (is.null(eff_rows) && is.list(details_obj) && !is.null(details_obj$rows_total)) {
+                    rt <- suppressWarnings(as.integer(details_obj$rows_total)[1L])
+                    if (!is.na(rt) && rt >= 0L) eff_rows <- rt
+                }
+                attr(df, "rows_total") <- eff_rows
+                attr(df, "columns_total") <- as.integer(nrow(df))
+                if (is.list(details_obj) && !is.null(details_obj$sparsity)) {
+                    attr(df, "sparsity") <- suppressWarnings(as.numeric(details_obj$sparsity)[1L])
+                }
+                attr(df, "catalog_source") <- "tsv.gz"
+                return(df)
+            }
+        }
+    }
+
+    if (!is.list(details_obj) || !is.list(details_obj$header)) {
+        return(empty_hdr())
+    }
+
+    # Path 3: legacy/inline details$header$formatted via data.table::rbindlist
+    fmt_df <- list_to_hdr_df(details_obj$header$formatted)
+    if (is.data.frame(fmt_df) && nrow(fmt_df) > 0L) {
+        return(normalize_hdr_df(fmt_df)$df)
+    }
+
+    # Path 4: fallback synthesis from preview + non_numeric (deduped by remapped) or header$original
+    prev_df <- list_to_hdr_df(details_obj$header$preview)
+    nonnum_df <- list_to_hdr_df(details_obj$header$non_numeric)
+    parts_list <- Filter(function(x) is.data.frame(x) && nrow(x) > 0L, list(prev_df, nonnum_df))
+    if (length(parts_list) > 0L) {
+        comb_df <- as.data.frame(data.table::rbindlist(parts_list, fill = TRUE), stringsAsFactors = FALSE)
+        norm <- normalize_hdr_df(comb_df)
+        df <- norm$df
+        if (nrow(df) > 0L) {
+            keep_key <- ifelse(nzchar(df$remapped), df$remapped, paste0("__pos_", df$position))
+            df <- df[!duplicated(keep_key), , drop = FALSE]
+            rownames(df) <- NULL
+            return(df)
+        }
+    }
+
+    orig_str <- details_obj$header$original
+    if (is.character(orig_str) && length(orig_str) >= 1L && !is.na(orig_str[1L]) && nzchar(trimws(orig_str[1L]))) {
+        orig_cols <- trimws(strsplit(orig_str[1L], ",", fixed = TRUE)[[1L]])
+        n_c <- length(orig_cols)
+        if (n_c > 0L) {
+            return(data.frame(
+                original = orig_cols,
+                remapped = paste0("column", seq_len(n_c) - 1L),
+                position = as.integer(seq_len(n_c) - 1L),
+                unique_count = rep(NA_integer_, n_c),
+                stringsAsFactors = FALSE
+            ))
+        }
+    }
+
+    empty_hdr()
+}
+
 #' @title atomicSaveRDS
 #' @description Atomically saves an R object with saveRDS via a PID-unique temp file and rename
 #' @param obj R object to serialize
 #' @param target_path destination file path
 #' @param compress logical or compression type passed to saveRDS (default FALSE for fast local cache writes)
-#' @return invisible(TRUE)
-atomicSaveRDS <- function(obj, target_path, compress = FALSE) {
+#' @param check_budget logical; if TRUE skips non-essential cache write when free disk is below critical_mb
+#' @return invisible(TRUE/FALSE)
+atomicSaveRDS <- function(obj, target_path, compress = FALSE, check_budget = TRUE) {
+    if (isTRUE(check_budget)) {
+        sb <- .pandora_storage_budget_cached(15)
+        if (isFALSE(sb$ok)) {
+            warning(sprintf(
+                "atomicSaveRDS: skipping non-essential cache write to %s due to critical disk space (%.0f MiB free < %.0f MiB).",
+                as.character(target_path)[1L],
+                as.numeric(sb$free_mb),
+                as.numeric(sb$critical_mb)
+            ))
+            return(invisible(FALSE))
+        }
+    }
     target_dir <- dirname(target_path)
     if (!dir.exists(target_dir)) {
         create_directory(target_dir)
@@ -587,8 +1168,21 @@ atomicWriteCSV <- function(df, target_path, row.names = FALSE, ...) {
 #' @param cachePath path to the cached data
 #' @param data object to save
 #' @param type "Rdata" (default) or "csv"
-#' @return invisible(TRUE)
-saveCachedList <- function(cachePath, data, type = "Rdata"){
+#' @param check_budget logical; if TRUE skips non-essential .Rdata cache write when free disk is below critical_mb
+#' @return invisible(TRUE/FALSE)
+saveCachedList <- function(cachePath, data, type = "Rdata", check_budget = TRUE){
+    if (!identical(type, "csv") && isTRUE(check_budget)) {
+        sb <- .pandora_storage_budget_cached(15)
+        if (isFALSE(sb$ok)) {
+            warning(sprintf(
+                "saveCachedList: skipping non-essential cache write to %s due to critical disk space (%.0f MiB free < %.0f MiB).",
+                as.character(cachePath)[1L],
+                as.numeric(sb$free_mb),
+                as.numeric(sb$critical_mb)
+            ))
+            return(invisible(FALSE))
+        }
+    }
     target_dir <- dirname(cachePath)
     if (!dir.exists(target_dir)) {
         create_directory(target_dir)
@@ -694,12 +1288,84 @@ is_var_empty <- function(variable, variable_name = NULL){
 }
 
 
-getPreviouslySavedResponse <- function(plot_unique_hash, response_data, check_count){
+getPreviouslySavedResponse <- function(plot_unique_hash, response_data, check_count, as_refs = FALSE){
     tmp_dir <- get_plots_cache_dir()
     tmp_check_count <- 0L
     for (name in names(plot_unique_hash)) {
         hash_val <- plot_unique_hash[[name]]
         if (is.null(hash_val) || !is.character(hash_val) || length(hash_val) != 1L || is.na(hash_val) || !nzchar(hash_val)) {
+            next
+        }
+        if (isTRUE(as_refs)) {
+            h_low <- tolower(trimws(hash_val))
+            found_img <- FALSE
+            if (grepl("^[a-f0-9]{24,64}$", h_low)) {
+                svg_file <- file.path(tmp_dir, paste0(h_low, ".svg"))
+                png_file <- file.path(tmp_dir, paste0(h_low, ".png"))
+                svg_ok <- file.exists(svg_file) && {
+                    sz <- file.info(svg_file)$size
+                    !is.na(sz) && sz > 0 && sz <= 100 * 1024^2
+                }
+                png_ok <- file.exists(png_file) && {
+                    sz <- file.info(png_file)$size
+                    !is.na(sz) && sz > 0 && sz <= 100 * 1024^2
+                }
+                if (svg_ok) {
+                    ref <- pandora_make_plot_asset_ref(h_low, has_png = png_ok, has_svg = TRUE)
+                    response_data[[name]] <- ref
+                    tmp_check_count <- tmp_check_count + 1L
+                    found_img <- TRUE
+                }
+                if (png_ok) {
+                    ref_png <- pandora_make_plot_asset_ref(h_low, has_png = TRUE, has_svg = svg_ok)
+                    response_data[[paste0(name, "_png")]] <- ref_png
+                    tmp_check_count <- tmp_check_count + 1L
+                    found_img <- TRUE
+                }
+            }
+            if (!found_img) {
+                cachedFiles <- list.files(tmp_dir, full.names = TRUE, pattern = paste0("^", hash_val, ".*"))
+                cachedFiles <- cachedFiles[!grepl("\\.tmp\\.", basename(cachedFiles))]
+                cachedFiles <- cachedFiles[file.exists(cachedFiles)]
+                if (length(cachedFiles) > 0L) {
+                    exts <- tolower(tools::file_ext(cachedFiles))
+                    valid_mask <- exts %in% c("rdata", "rds")
+                    cachedFiles <- cachedFiles[valid_mask]
+                    exts <- exts[valid_mask]
+                    for (ext in unique(exts)) {
+                        ext_files <- cachedFiles[exts == ext]
+                        if (length(ext_files) > 1L) {
+                            mtimes <- file.info(ext_files)$mtime
+                            best_idx <- which.max(as.numeric(mtimes))
+                            if (length(best_idx) == 0L || is.na(best_idx)) {
+                                best_idx <- 1L
+                            }
+                            cachedFile <- ext_files[best_idx]
+                        } else {
+                            cachedFile <- ext_files[1L]
+                        }
+                        if (!file.exists(cachedFile)) {
+                            next
+                        }
+                        fsize <- file.info(cachedFile)$size
+                        if (is.na(fsize) || fsize <= 0 || fsize > 100 * 1024^2) {
+                            next
+                        }
+                        if (ext == "rdata") {
+                            response_data[[name]] <- sub("\\.Rdata$", "", basename(cachedFile), ignore.case = TRUE)
+                            tmp_check_count <- tmp_check_count + 1L
+                        } else if (ext == "rds") {
+                            rds_err <- new.env(parent = emptyenv())
+                            loaded_obj <- tryCatch(readRDS(cachedFile), error = function(e) rds_err)
+                            if (identical(loaded_obj, rds_err)) {
+                                loaded_obj <- suppressWarnings(loadRObject(cachedFile))
+                            }
+                            response_data[[name]] <- loaded_obj
+                            tmp_check_count <- tmp_check_count + 1L
+                        }
+                    }
+                }
+            }
             next
         }
         cachedFiles <- list.files(tmp_dir, full.names = TRUE, pattern = paste0("^", hash_val, ".*"))
@@ -821,7 +1487,7 @@ executeSystemCommand <- function(cmd_string, time_out = 300){
     return(cmd_out_status)
 }
 
-convertSVGtoPNG <- function(tmp_path, dpi = 150, out_path = NULL) {
+convertSVGtoPNG <- function(tmp_path, dpi = 150, out_path = NULL, return_b64 = TRUE) {
     if (is.null(tmp_path) || isFALSE(tmp_path) || is.na(tmp_path) || !file.exists(tmp_path)) {
         return(NULL)
     }
@@ -863,9 +1529,13 @@ convertSVGtoPNG <- function(tmp_path, dpi = 150, out_path = NULL) {
         }
         invisible(try(suppressWarnings(Sys.chmod(tmp_path_png, mode = "0660", use_umask = FALSE)), silent = TRUE))
 
-        png_encoded <- as.character(RCurl::base64Encode(readBin(tmp_path_png, "raw", n = png_size), "txt"))
-        attributes(png_encoded) <- NULL
-        png_encoded
+        if (isFALSE(return_b64)) {
+            tmp_path_png
+        } else {
+            png_encoded <- as.character(RCurl::base64Encode(readBin(tmp_path_png, "raw", n = png_size), "txt"))
+            attributes(png_encoded) <- NULL
+            png_encoded
+        }
     }, error = function(e) {
         message("==> Error during SVG to PNG conversion: ", e$message)
         NULL
@@ -874,8 +1544,102 @@ convertSVGtoPNG <- function(tmp_path, dpi = 150, out_path = NULL) {
     return(png_data)
 }
 
+#' @title pandora_make_plot_asset_ref
+#' @description Constructs a lightweight binary plot asset descriptor for HTTP asset streaming.
+pandora_make_plot_asset_ref <- function(asset_hash, has_png = TRUE, has_svg = TRUE) {
+    if (is.null(asset_hash) || !is.character(asset_hash) || length(asset_hash) != 1L || is.na(asset_hash)) {
+        return(FALSE)
+    }
+    h <- tolower(trimws(asset_hash))
+    if (!grepl("^[a-f0-9]{24,64}$", h)) {
+        return(FALSE)
+    }
+    list(
+        pngHash = if (isTRUE(has_png)) h else NULL,
+        svgHash = if (isTRUE(has_svg)) h else NULL
+    )
+}
+
+#' @title pandora_existing_plot_asset_ref
+#' @description Checks whether a deterministic plot asset already exists on disk and returns its descriptor.
+pandora_existing_plot_asset_ref <- function(asset_hash, cache_dir = NULL, require_png = TRUE) {
+    if (is.null(asset_hash) || !is.character(asset_hash) || length(asset_hash) != 1L || is.na(asset_hash)) {
+        return(NULL)
+    }
+    h <- tolower(trimws(asset_hash))
+    if (!grepl("^[a-f0-9]{24,64}$", h)) {
+        return(NULL)
+    }
+    target_dir <- if (!is.null(cache_dir) && is.character(cache_dir) && length(cache_dir) == 1L && !is.na(cache_dir) && nzchar(cache_dir)) {
+        cache_dir
+    } else {
+        resolve_plots_cache_dir()
+    }
+    if (!dir.exists(target_dir)) {
+        return(NULL)
+    }
+    svg_path <- file.path(target_dir, paste0(h, ".svg"))
+    if (!file.exists(svg_path)) {
+        return(NULL)
+    }
+    svg_sz <- file.info(svg_path)$size
+    if (is.na(svg_sz) || svg_sz <= 0) {
+        return(NULL)
+    }
+    png_path <- file.path(target_dir, paste0(h, ".png"))
+    png_ok <- file.exists(png_path) && isTRUE(file.info(png_path)$size > 0)
+    if (isTRUE(require_png) && !isTRUE(png_ok)) {
+        return(NULL)
+    }
+    pandora_make_plot_asset_ref(h, has_png = png_ok, has_svg = TRUE)
+}
+
+#' @title pandora_verify_response_assets
+#' @description Verifies that all non-NULL plot asset hashes referenced in a cached response still exist on disk.
+pandora_verify_response_assets <- function(obj, cache_dir = NULL) {
+    target_dir <- if (!is.null(cache_dir) && is.character(cache_dir) && length(cache_dir) == 1L && !is.na(cache_dir) && nzchar(cache_dir)) {
+        cache_dir
+    } else {
+        resolve_plots_cache_dir()
+    }
+    if (!dir.exists(target_dir)) {
+        return(FALSE)
+    }
+    check_file <- function(h, ext) {
+        if (is.null(h) || isFALSE(h)) return(TRUE)
+        if (!is.character(h) || length(h) != 1L || is.na(h)) return(FALSE)
+        hl <- tolower(trimws(h))
+        if (!nzchar(hl)) return(TRUE)
+        if (!grepl("^[a-f0-9]{24,64}$", hl)) return(FALSE)
+        fp <- file.path(target_dir, paste0(hl, ".", ext))
+        file.exists(fp) && isTRUE(file.info(fp)$size > 0)
+    }
+    walk <- function(x) {
+        if (is.null(x) || is.atomic(x) || is.data.frame(x)) {
+            return(TRUE)
+        }
+        if (is.list(x)) {
+            nms <- names(x)
+            if (!is.null(nms) && any(c("pngHash", "svgHash") %in% nms)) {
+                if ("svgHash" %in% nms && !check_file(x$svgHash, "svg")) return(FALSE)
+                if ("pngHash" %in% nms && !check_file(x$pngHash, "png")) return(FALSE)
+                other_keys <- setdiff(nms, c("pngHash", "svgHash"))
+                for (k in other_keys) {
+                    if (!walk(x[[k]])) return(FALSE)
+                }
+                return(TRUE)
+            }
+            for (i in seq_along(x)) {
+                if (!walk(x[[i]])) return(FALSE)
+            }
+        }
+        TRUE
+    }
+    walk(obj)
+}
+
 #' @title pandora_alloc_atomic_svg
-#' @description Allocates PID+random-scoped staging (.tmp.) and final SVG/PNG cache paths
+#' @description Allocates PID+random-scoped staging (.tmp.) and deterministic final SVG/PNG cache paths
 #' so getPreviouslySavedResponse() ignores in-flight plots until atomic rename completes.
 pandora_alloc_atomic_svg <- function(cache_dir, hash, prefix = "") {
     if (is.null(cache_dir) || !is.character(cache_dir) || length(cache_dir) != 1L || is.na(cache_dir) || !nzchar(cache_dir)) {
@@ -886,13 +1650,20 @@ pandora_alloc_atomic_svg <- function(cache_dir, hash, prefix = "") {
     }
     hash_str <- if (is.null(hash) || length(hash) == 0L || is.na(hash[1L])) "plot" else as.character(hash[1L])
     prefix_str <- if (is.null(prefix) || length(prefix) == 0L || is.na(prefix[1L])) "" else as.character(prefix[1L])
+    hash_low <- tolower(trimws(hash_str))
+    asset_hash <- if (!nzchar(prefix_str) && grepl("^[a-f0-9]{24,64}$", hash_low)) {
+        hash_low
+    } else {
+        tolower(digest::digest(paste0(prefix_str, hash_str), algo = "md5", serialize = FALSE))
+    }
     tok <- sprintf("%d_%s", Sys.getpid(), paste(sample(c(0:9, letters[1:6]), 8L, replace = TRUE), collapse = ""))
-    final_svg <- file.path(cache_dir, paste0(prefix_str, hash_str, "_", tok, ".svg"))
-    tmp_svg <- paste0(final_svg, ".tmp.", tok, ".svg")
-    final_png <- sub("\\.svg$", ".png", final_svg)
-    tmp_png <- paste0(final_png, ".tmp.", tok, ".png")
+    final_svg <- file.path(cache_dir, paste0(asset_hash, ".svg"))
+    final_png <- file.path(cache_dir, paste0(asset_hash, ".png"))
+    tmp_svg <- file.path(cache_dir, paste0(asset_hash, ".svg.tmp.", tok, ".svg"))
+    tmp_png <- file.path(cache_dir, paste0(asset_hash, ".png.tmp.", tok, ".png"))
     list(
         tok = tok,
+        asset_hash = asset_hash,
         final_svg = final_svg,
         tmp_svg = tmp_svg,
         final_png = final_png,
@@ -903,20 +1674,34 @@ pandora_alloc_atomic_svg <- function(cache_dir, hash, prefix = "") {
 #' @title pandora_commit_atomic_svg
 #' @description Optionally converts staged tmp_svg -> tmp_png, promotes tmp_png -> final_png BEFORE
 #' promoting tmp_svg -> final_svg, and guarantees cleanup of any leftover .tmp. artifacts on error.
-pandora_commit_atomic_svg <- function(paths, convert_png = FALSE, convert_fn = convertSVGtoPNG) {
+pandora_commit_atomic_svg <- function(paths, convert_png = FALSE, convert_fn = convertSVGtoPNG, check_budget = TRUE, return_b64 = TRUE) {
+    empty_res <- list(final_svg = NULL, final_png = NULL, png_b64 = NULL, asset_hash = NULL, asset_ref = FALSE)
     if (is.null(paths) || !is.list(paths)) {
-        return(list(final_svg = NULL, final_png = NULL, png_b64 = NULL))
+        return(empty_res)
     }
     on.exit({
         unlink(c(paths$tmp_svg, paths$tmp_png), force = TRUE)
     }, add = TRUE)
 
+    if (isTRUE(check_budget)) {
+        sb <- .pandora_storage_budget_cached(15)
+        if (isFALSE(sb$ok)) {
+            warning(sprintf(
+                "pandora_commit_atomic_svg: skipping non-essential plot cache commit to %s due to critical disk space (%.0f MiB free < %.0f MiB).",
+                as.character(paths$final_svg %||% "")[1L],
+                as.numeric(sb$free_mb),
+                as.numeric(sb$critical_mb)
+            ))
+            return(empty_res)
+        }
+    }
+
     if (is.null(paths$tmp_svg) || !file.exists(paths$tmp_svg)) {
-        return(list(final_svg = NULL, final_png = NULL, png_b64 = NULL))
+        return(empty_res)
     }
     svg_sz <- file.info(paths$tmp_svg)$size
     if (is.na(svg_sz) || svg_sz <= 0) {
-        return(list(final_svg = NULL, final_png = NULL, png_b64 = NULL))
+        return(empty_res)
     }
 
     committed_png <- NULL
@@ -924,8 +1709,19 @@ pandora_commit_atomic_svg <- function(paths, convert_png = FALSE, convert_fn = c
     if (isTRUE(convert_png) && is.function(convert_fn)) {
         png_b64 <- tryCatch({
             fn_args <- names(formals(convert_fn))
-            if (!is.null(fn_args) && ("out_path" %in% fn_args || "..." %in% fn_args)) {
+            has_out <- !is.null(fn_args) && ("out_path" %in% fn_args || "..." %in% fn_args)
+            has_b64 <- !is.null(fn_args) && ("return_b64" %in% fn_args || "..." %in% fn_args)
+            if (has_out && has_b64) {
+                convert_fn(paths$tmp_svg, out_path = paths$tmp_png, return_b64 = isTRUE(return_b64))
+            } else if (has_out) {
                 convert_fn(paths$tmp_svg, out_path = paths$tmp_png)
+            } else if (has_b64) {
+                res_png <- convert_fn(paths$tmp_svg, return_b64 = isTRUE(return_b64))
+                auto_png <- sub("\\.svg$", ".png", paths$tmp_svg, ignore.case = TRUE)
+                if (!identical(auto_png, paths$tmp_png) && file.exists(auto_png)) {
+                    invisible(file.rename(auto_png, paths$tmp_png))
+                }
+                res_png
             } else {
                 res_png <- convert_fn(paths$tmp_svg)
                 auto_png <- sub("\\.svg$", ".png", paths$tmp_svg, ignore.case = TRUE)
@@ -957,11 +1753,108 @@ pandora_commit_atomic_svg <- function(paths, convert_png = FALSE, convert_fn = c
     }
     invisible(try(suppressWarnings(Sys.chmod(paths$final_svg, mode = "0660", use_umask = FALSE)), silent = TRUE))
 
+    eff_hash <- paths$asset_hash
+    if (is.null(eff_hash) && is.character(paths$final_svg) && length(paths$final_svg) == 1L) {
+        bn <- basename(paths$final_svg)
+        if (grepl("^[a-f0-9]{24,64}\\.svg$", tolower(bn))) {
+            eff_hash <- sub("\\.svg$", "", tolower(bn))
+        }
+    }
+
     list(
         final_svg = paths$final_svg,
         final_png = committed_png,
-        png_b64 = png_b64
+        png_b64 = if (isTRUE(return_b64)) png_b64 else NULL,
+        asset_hash = eff_hash,
+        asset_ref = pandora_make_plot_asset_ref(eff_hash, has_png = !is.null(committed_png), has_svg = TRUE)
     )
+}
+
+#' @title pandora_publish_plot_asset
+#' @description Atomically promotes a rendered SVG file into the user's plots cache under a
+#' deterministic lowercase hex hash, optionally renders a sibling PNG without base64 encoding,
+#' and returns a lightweight plot asset descriptor.
+pandora_publish_plot_asset <- function(svg_path, asset_hash = NULL, convert_png = TRUE, dpi = 150L, cache_dir = NULL, force_png = FALSE) {
+    if (is.null(svg_path) || isFALSE(svg_path) || !is.character(svg_path) || length(svg_path) != 1L || is.na(svg_path) || !nzchar(svg_path) || !file.exists(svg_path)) {
+        return(FALSE)
+    }
+    svg_sz <- file.info(svg_path)$size
+    if (is.na(svg_sz) || svg_sz <= 0) {
+        return(FALSE)
+    }
+
+    target_dir <- if (!is.null(cache_dir) && is.character(cache_dir) && length(cache_dir) == 1L && !is.na(cache_dir) && nzchar(cache_dir)) {
+        cache_dir
+    } else {
+        resolve_plots_cache_dir()
+    }
+    if (!dir.exists(target_dir)) {
+        create_directory(target_dir)
+    }
+
+    h <- NULL
+    if (!is.null(asset_hash) && is.character(asset_hash) && length(asset_hash) >= 1L && !is.na(asset_hash[1L])) {
+        cand_h <- tolower(trimws(asset_hash[1L]))
+        if (grepl("^[a-f0-9]{24,64}$", cand_h)) {
+            h <- cand_h
+        }
+    }
+    if (is.null(h)) {
+        bn_low <- tolower(basename(svg_path))
+        if (grepl("^([a-f0-9]{24,64})\\.svg$", bn_low)) {
+            h <- sub("\\.svg$", "", bn_low)
+        } else {
+            seed_prefix <- if (!is.null(asset_hash) && length(asset_hash) >= 1L && !is.na(asset_hash[1L])) as.character(asset_hash[1L]) else ""
+            h <- tolower(digest::digest(paste0(seed_prefix, basename(svg_path)), algo = "md5", serialize = FALSE))
+        }
+    }
+
+    final_svg <- file.path(target_dir, paste0(h, ".svg"))
+    final_png <- file.path(target_dir, paste0(h, ".png"))
+
+    src_norm <- tryCatch(normalizePath(svg_path, winslash = "/", mustWork = TRUE), error = function(e) svg_path)
+    dst_norm <- tryCatch(normalizePath(final_svg, winslash = "/", mustWork = FALSE), error = function(e) final_svg)
+    moved_new <- FALSE
+
+    if (!identical(src_norm, dst_norm)) {
+        invisible(try(suppressWarnings(Sys.chmod(svg_path, mode = "0660", use_umask = FALSE)), silent = TRUE))
+        renamed <- isTRUE(tryCatch(suppressWarnings(file.rename(svg_path, final_svg)), error = function(e) FALSE))
+        if (!renamed) {
+            tok <- sprintf("%d_%s", Sys.getpid(), paste(sample(c(0:9, letters[1:6]), 8L, replace = TRUE), collapse = ""))
+            tmp_svg <- file.path(target_dir, paste0(h, ".svg.tmp.", tok, ".svg"))
+            on.exit({
+                if (file.exists(tmp_svg)) invisible(unlink(tmp_svg, force = TRUE))
+            }, add = TRUE)
+            copied <- isTRUE(tryCatch(file.copy(svg_path, tmp_svg, overwrite = TRUE), error = function(e) FALSE))
+            if (!copied || !file.exists(tmp_svg)) {
+                return(FALSE)
+            }
+            invisible(try(suppressWarnings(Sys.chmod(tmp_svg, mode = "0660", use_umask = FALSE)), silent = TRUE))
+            if (!isTRUE(tryCatch(file.rename(tmp_svg, final_svg), error = function(e) FALSE))) {
+                return(FALSE)
+            }
+            invisible(unlink(svg_path, force = TRUE))
+        }
+        invisible(try(suppressWarnings(Sys.chmod(final_svg, mode = "0660", use_umask = FALSE)), silent = TRUE))
+        moved_new <- TRUE
+    } else {
+        invisible(try(suppressWarnings(Sys.chmod(final_svg, mode = "0660", use_umask = FALSE)), silent = TRUE))
+    }
+
+    if (!file.exists(final_svg) || !isTRUE(file.info(final_svg)$size > 0)) {
+        return(FALSE)
+    }
+
+    if (isTRUE(convert_png)) {
+        png_valid <- file.exists(final_png) && isTRUE(file.info(final_png)$size > 0)
+        png_fresh <- png_valid && !isTRUE(force_png) && !isTRUE(moved_new) && isTRUE(file.info(final_png)$mtime >= file.info(final_svg)$mtime)
+        if (!isTRUE(png_fresh)) {
+            invisible(convertSVGtoPNG(final_svg, dpi = dpi, out_path = final_png, return_b64 = FALSE))
+        }
+    }
+
+    has_png <- file.exists(final_png) && isTRUE(file.info(final_png)$size > 0)
+    pandora_make_plot_asset_ref(h, has_png = has_png, has_svg = TRUE)
 }
 
 ## This function is used to generated SVG string from path

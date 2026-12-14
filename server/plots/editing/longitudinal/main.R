@@ -1,10 +1,3 @@
-p_load(digest)
-p_load(jsonlite)
-p_load(stringr)
-p_load(ggplot2)
-p_load(data.table)
-p_load(plyr)
-
 ## POST declarations for longitudinal paired-delta preview & CSV export (Point 1B)
 if (!exists("pandora", inherits = TRUE) || is.null(pandora)) {
     pandora <- list()

@@ -423,7 +423,9 @@ class AssistantToolRegistry
             $sArgs['search'] = $search;
         }
 
-        $sql = 'SELECT id, display_filename, extension, size, details, created
+        $hasWideMeta = $this->tableHasColumns('users_files', ['rows_total', 'columns_total', 'catalog_path']);
+        $wideSelectSql = $hasWideMeta ? ', rows_total, columns_total, catalog_path, file_path' : ', file_path';
+        $sql = 'SELECT id, display_filename, extension, size, details, created' . $wideSelectSql . '
                 FROM users_files
                 WHERE uid = :uid AND item_type = 1';
         $params = [':uid' => [$uid, PDO::PARAM_INT]];
@@ -439,15 +441,21 @@ class AssistantToolRegistry
         $rows = $this->fetchAll($sql, $params);
         $items = [];
         foreach ($rows as $row) {
-            $cols = $this->extractColumnsFromFileDetails($row['details'] ?? null);
+            $decodedDet = $this->decodeJson($row['details'] ?? null);
+            $colsPreview = $this->extractColumnsFromFileDetails($row['details'] ?? null, $row, 25);
+            $colCount = (isset($row['columns_total']) && $row['columns_total'] !== null)
+                ? (int) $row['columns_total']
+                : ((is_array($decodedDet) && isset($decodedDet['columns_total']) && is_numeric($decodedDet['columns_total']))
+                    ? (int) $decodedDet['columns_total']
+                    : count($this->extractColumnsFromFileDetails($row['details'] ?? null, $row)));
             $ext = isset($row['extension']) ? (string) $row['extension'] : '';
             $items[] = [
                 'id' => (int) $row['id'],
                 'display_filename' => $this->formatDisplayFilename((string) ($row['display_filename'] ?? ''), $ext),
                 'extension' => strtolower(ltrim($ext, '.')),
                 'size_bytes' => isset($row['size']) ? (int) $row['size'] : 0,
-                'column_count' => count($cols),
-                'columns_preview' => array_slice($cols, 0, 25),
+                'column_count' => $colCount,
+                'columns_preview' => array_slice($colsPreview, 0, 25),
                 'created' => isset($row['created']) ? (string) $row['created'] : null,
             ];
         }
@@ -483,16 +491,13 @@ class AssistantToolRegistry
         $options = [];
         $headerOverride = null;
         $details = $this->decodeJson($record['details'] ?? null);
-        if (isset($details['header']['formatted']) && is_array($details['header']['formatted']) && count($details['header']['formatted']) > 0) {
-            $formattedCols = array_values($details['header']['formatted']);
-            usort($formattedCols, function ($a, $b) {
-                $posA = isset($a['position']) ? (int) $a['position'] : 0;
-                $posB = isset($b['position']) ? (int) $b['position'] : 0;
-                return $posA <=> $posB;
-            });
+        $catalogCols = (is_object($this->usersFiles) && method_exists($this->usersFiles, 'getFileHeaderCatalog'))
+            ? $this->usersFiles->getFileHeaderCatalog($record)
+            : \PANDORA\Users\UsersFiles::readHeaderCatalogFromRow($record, $this->config);
+        if (is_array($catalogCols) && count($catalogCols) > 0) {
             $headerOverride = [];
-            foreach ($formattedCols as $colMeta) {
-                $headerOverride[] = isset($colMeta['original']) ? (string) $colMeta['original'] : '';
+            foreach ($catalogCols as $colMeta) {
+                $headerOverride[] = (is_array($colMeta) && isset($colMeta['original'])) ? (string) $colMeta['original'] : '';
             }
             $options['header_override'] = $headerOverride;
         }
@@ -3180,17 +3185,8 @@ class AssistantToolRegistry
         ];
 
         $remapToOriginal = [];
-        if (is_array($details) && isset($details['header']['formatted']) && is_array($details['header']['formatted'])) {
-            foreach ($details['header']['formatted'] as $entry) {
-                if (!is_array($entry)) {
-                    continue;
-                }
-                $rem = isset($entry['remapped']) && is_string($entry['remapped']) ? trim($entry['remapped']) : '';
-                $orig = isset($entry['original']) && is_string($entry['original']) ? trim($entry['original']) : '';
-                if ($rem !== '' && $orig !== '') {
-                    $remapToOriginal[$rem] = $orig;
-                }
-            }
+        if (is_array($details)) {
+            $remapToOriginal = \PANDORA\Users\UsersFiles::readHeaderCatalogFromRow(['details' => $details], $this->config, ['asMapByRemapped' => true]);
         }
 
         $delim = isset($diag['detected_delimiter']) && is_string($diag['detected_delimiter']) && strlen($diag['detected_delimiter']) === 1
@@ -3841,8 +3837,10 @@ class AssistantToolRegistry
      */
     private function fetchOwnedFileRecord(int $fileId, int $userId): ?array
     {
+        $hasCatalogCol = $this->tableHasColumns('users_files', ['catalog_path', 'rows_total', 'columns_total']);
+        $extraCols = $hasCatalogCol ? ', rows_total, columns_total, catalog_path' : '';
         return $this->fetchOne(
-            'SELECT id, uid, item_type, file_path, display_filename, extension, size, details
+            'SELECT id, uid, item_type, file_path, display_filename, extension, size, details' . $extraCols . '
              FROM users_files
              WHERE id = :id AND uid = :uid AND item_type = 1
              LIMIT 1',
@@ -3862,11 +3860,13 @@ class AssistantToolRegistry
      */
     private function fetchOwnedQueue(int $queueId, int $userId): ?array
     {
+        $hasCatalogCol = $this->tableHasColumns('users_files', ['catalog_path']);
+        $catSelect = $hasCatalogCol ? ', f.catalog_path AS file_catalog_path, f.file_path AS file_storage_path' : ', f.file_path AS file_storage_path';
         return $this->fetchOne(
             'SELECT q.id, q.uid, q.ufid, q.name, q.selectedOptions, q.impute, q.extraction,
                     q.backwardSelection, q.sparsity, q.packages, q.status, q.processing_time,
                     q.servers_total, q.created, q.updated,
-                    f.display_filename, f.extension, f.details AS file_details
+                    f.display_filename, f.extension, f.details AS file_details' . $catSelect . '
              FROM dataset_queue q
              LEFT JOIN users_files f ON f.id = q.ufid AND f.uid = q.uid
              WHERE q.id = :qid AND q.uid = :uid
@@ -3916,42 +3916,49 @@ class AssistantToolRegistry
     {
         $map = [];
 
-        if (is_array($fileRow) && array_key_exists('details', $fileRow)) {
-            $details = $this->decodeJson($fileRow['details']);
-            if (is_array($details) && isset($details['header']) && is_array($details['header'])) {
-                $orig = $details['header']['original'] ?? null;
-                if (is_string($orig) && trim($orig) !== '') {
-                    $delim = (strpos($orig, "\t") !== false && strpos($orig, ',') === false) ? "\t" : ',';
-                    $parsed = str_getcsv($orig, $delim);
-                    foreach ($parsed as $idx => $name) {
-                        $clean = trim((string) $name);
-                        if ($clean !== '') {
-                            $map['column' . $idx] = $clean;
-                        }
-                    }
-                } elseif (is_array($orig)) {
-                    foreach (array_values($orig) as $idx => $name) {
-                        $clean = trim((string) $name);
-                        if ($clean !== '') {
-                            $map['column' . $idx] = $clean;
-                        }
+        if (is_array($fileRow)) {
+            $catalogRow = $fileRow;
+            if (!isset($catalogRow['catalog_path']) && is_array($queueRow) && !empty($queueRow['file_catalog_path'])) {
+                $catalogRow['catalog_path'] = $queueRow['file_catalog_path'];
+            }
+            if (!isset($catalogRow['file_path']) && is_array($queueRow) && !empty($queueRow['file_storage_path'])) {
+                $catalogRow['file_path'] = $queueRow['file_storage_path'];
+            }
+
+            // Read cleanly from slim details, inline formatted, or sidecar .catalog.tsv.gz
+            $catalogMap = (is_object($this->usersFiles) && method_exists($this->usersFiles, 'getFileHeaderCatalog'))
+                ? $this->usersFiles->getFileHeaderCatalog($catalogRow, ['asMapByRemapped' => true])
+                : \PANDORA\Users\UsersFiles::readHeaderCatalogFromRow($catalogRow, $this->config, ['asMapByRemapped' => true]);
+            if (is_array($catalogMap)) {
+                foreach ($catalogMap as $rem => $orig) {
+                    $cleanOrig = trim((string) $orig);
+                    if ($rem !== '' && $cleanOrig !== '') {
+                        $map[(string) $rem] = $cleanOrig;
                     }
                 }
+            }
 
-                if (isset($details['header']['formatted']) && is_array($details['header']['formatted'])) {
-                    foreach ($details['header']['formatted'] as $entry) {
-                        if (!is_array($entry)) {
+            if (array_key_exists('details', $fileRow)) {
+                $details = $this->decodeJson($fileRow['details']);
+                if (is_array($details) && isset($details['header']) && is_array($details['header'])) {
+                    foreach (['preview', 'non_numeric', 'formatted'] as $sec) {
+                        if (!isset($details['header'][$sec]) || !is_array($details['header'][$sec])) {
                             continue;
                         }
-                        $origName = isset($entry['original']) && is_string($entry['original']) ? trim($entry['original']) : '';
-                        if ($origName === '') {
-                            continue;
-                        }
-                        if (isset($entry['remapped']) && is_string($entry['remapped']) && trim($entry['remapped']) !== '') {
-                            $map[trim($entry['remapped'])] = $origName;
-                        }
-                        if (isset($entry['position']) && is_numeric($entry['position'])) {
-                            $map['column' . (int) $entry['position']] = $origName;
+                        foreach ($details['header'][$sec] as $entry) {
+                            if (!is_array($entry)) {
+                                continue;
+                            }
+                            $origName = isset($entry['original']) && is_string($entry['original']) ? trim($entry['original']) : '';
+                            if ($origName === '') {
+                                continue;
+                            }
+                            if (isset($entry['remapped']) && is_string($entry['remapped']) && trim($entry['remapped']) !== '') {
+                                $map[trim($entry['remapped'])] = $origName;
+                            }
+                            if (isset($entry['position']) && is_numeric($entry['position'])) {
+                                $map['column' . (int) $entry['position']] = $origName;
+                            }
                         }
                     }
                 }
@@ -3961,7 +3968,7 @@ class AssistantToolRegistry
         if (is_array($queueRow) && array_key_exists('selectedOptions', $queueRow)) {
             $sel = $this->decodeJson($queueRow['selectedOptions']);
             if (is_array($sel)) {
-                foreach (['features', 'outcome', 'excludeFeatures', 'classes', 'formula', 'time_series'] as $section) {
+                foreach (['features', 'outcome', 'excludeFeatures', 'classes', 'formula', 'time_series', 'residualizeCovariates'] as $section) {
                     if (!isset($sel[$section]) || !is_array($sel[$section])) {
                         continue;
                     }
@@ -3971,6 +3978,15 @@ class AssistantToolRegistry
                         }
                         $remapped = isset($entry['remapped']) && is_string($entry['remapped']) ? trim($entry['remapped']) : '';
                         $origName = isset($entry['original']) && is_string($entry['original']) ? trim($entry['original']) : '';
+                        if ($remapped !== '' && $origName !== '') {
+                            $map[$remapped] = $origName;
+                        }
+                    }
+                }
+                foreach (['groupColumn', 'batchColumn', 'survivalTimeColumn', 'timeColumn'] as $singleKey) {
+                    if (isset($sel[$singleKey]) && is_array($sel[$singleKey])) {
+                        $remapped = isset($sel[$singleKey]['remapped']) && is_string($sel[$singleKey]['remapped']) ? trim($sel[$singleKey]['remapped']) : '';
+                        $origName = isset($sel[$singleKey]['original']) && is_string($sel[$singleKey]['original']) ? trim($sel[$singleKey]['original']) : '';
                         if ($remapped !== '' && $origName !== '') {
                             $map[$remapped] = $origName;
                         }
@@ -4001,51 +4017,35 @@ class AssistantToolRegistry
     }
 
     /**
-     * Extract ordered original column names from `users_files.details`.
+     * Extract ordered original column names from `users_files.details` and/or sidecar column catalog.
      *
-     * @param mixed $rawDetails
+     * @param mixed      $rawDetails
+     * @param array|null $fileRow
+     * @param int        $limit
      * @return array<int, string>
      */
-    private function extractColumnsFromFileDetails($rawDetails): array
+    private function extractColumnsFromFileDetails($rawDetails, ?array $fileRow = null, int $limit = 0): array
     {
-        $details = $this->decodeJson($rawDetails);
-        if (!is_array($details) || !isset($details['header']) || !is_array($details['header'])) {
-            return [];
+        $rowInput = is_array($fileRow) ? $fileRow : [];
+        $rowInput['details'] = $rawDetails;
+
+        $opts = [];
+        if ($limit > 0) {
+            $opts['limit'] = $limit;
         }
-        if (isset($details['header']['formatted']) && is_array($details['header']['formatted']) && !empty($details['header']['formatted'])) {
-            $items = array_values($details['header']['formatted']);
-            usort($items, function ($a, $b) {
-                $pa = isset($a['position']) ? (int) $a['position'] : 0;
-                $pb = isset($b['position']) ? (int) $b['position'] : 0;
-                return $pa <=> $pb;
-            });
-            $cols = [];
-            foreach ($items as $it) {
+        $entries = (is_object($this->usersFiles) && method_exists($this->usersFiles, 'getFileHeaderCatalog'))
+            ? $this->usersFiles->getFileHeaderCatalog($rowInput, $opts)
+            : \PANDORA\Users\UsersFiles::readHeaderCatalogFromRow($rowInput, $this->config, $opts);
+
+        $cols = [];
+        if (is_array($entries)) {
+            foreach ($entries as $it) {
                 if (is_array($it) && isset($it['original']) && is_string($it['original']) && trim($it['original']) !== '') {
                     $cols[] = trim($it['original']);
                 }
             }
-            if (!empty($cols)) {
-                return $cols;
-            }
         }
-        $orig = $details['header']['original'] ?? null;
-        if (is_string($orig) && trim($orig) !== '') {
-            $delim = (strpos($orig, "\t") !== false && strpos($orig, ',') === false) ? "\t" : ',';
-            return array_values(array_filter(array_map('trim', str_getcsv($orig, $delim)), function ($s) {
-                return $s !== '';
-            }));
-        }
-        if (is_array($orig)) {
-            $cols = [];
-            foreach ($orig as $c) {
-                if (is_scalar($c) && trim((string) $c) !== '') {
-                    $cols[] = trim((string) $c);
-                }
-            }
-            return $cols;
-        }
-        return [];
+        return $cols;
     }
 
     /**

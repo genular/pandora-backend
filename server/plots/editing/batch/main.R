@@ -1,10 +1,3 @@
-p_load(digest)
-p_load(jsonlite)
-p_load(stringr)
-p_load(car)
-p_load(vegan)
-p_load(plyr)
-
 ## POST declarations for exploratory batch variance audit (PVCA-lite, PERMANOVA & confounding) (Point 2B)
 if (!exists("pandora", inherits = TRUE) || is.null(pandora)) {
     pandora <- list()

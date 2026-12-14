@@ -89,6 +89,7 @@ $app->post('/backend/system/filesystem/upload', function (Request $request, Resp
 	$message = array();
 	$uploadDiagnostics = null;
 
+	$Config = $this->get('Noodlehaus\Config');
 	$FileSystem = $this->get('PANDORA\System\FileSystem');
 	$UsersFiles = $this->get('PANDORA\Users\UsersFiles');
 	$ResumableUpload = $this->get('PANDORA\System\ResumableUpload');
@@ -102,6 +103,22 @@ $app->post('/backend/system/filesystem/upload', function (Request $request, Resp
 
 	$post = $request->getParsedBody();
 	$uploadedFiles = $request->getUploadedFiles();
+
+	$estBytes = 0;
+	if (is_array($post) && isset($post['dztotalfilesize']) && is_numeric($post['dztotalfilesize'])) {
+		$estBytes = max(0, (int) $post['dztotalfilesize']) * 3;
+	} elseif (!empty($_FILES)) {
+		foreach ($_FILES as $fCheck) {
+			$fSz = isset($fCheck['size']) && is_numeric($fCheck['size']) ? max(0, (int) $fCheck['size']) : 0;
+			$fName = strtolower((string) ($fCheck['name'] ?? ''));
+			$mult = (substr($fName, -3) === '.gz') ? 5 : 3;
+			$estBytes += $fSz * $mult;
+		}
+	}
+	$cap = \PANDORA\System\StorageHealthService::checkWritableCapacity($Config, $estBytes, 'upload');
+	if (!$cap['allowed']) {
+		return $response->withJson(\PANDORA\System\StorageHealthService::buildErrorPayload($cap), 507);
+	}
 
 	$uploadPath = "uploads";
 
@@ -136,6 +153,9 @@ $app->post('/backend/system/filesystem/upload', function (Request $request, Resp
 			// Check if chunk upload
 			if (isset($post['dzuuid'])) {
 				$chunks_res = $ResumableUpload->resumableUpload($uploaded_path, $filename, $post, (int) $user_id);
+				if (!empty($chunks_res['storageError']) && is_array($chunks_res['storageError'])) {
+					return $response->withJson(\PANDORA\System\StorageHealthService::buildErrorPayload($chunks_res['storageError']), 507);
+				}
 				if (!empty($chunks_res['errors'])) {
 					return $response->withJson(['success' => false, 'message' => $chunks_res['errors']], 400);
 				}
@@ -152,6 +172,10 @@ $app->post('/backend/system/filesystem/upload', function (Request $request, Resp
 					$success = true;
 					$message[] = 'upload_success_whole';
 				} else {
+					$storageErr = $ResumableUpload->getLastStorageCheck();
+					if (is_array($storageErr) && empty($storageErr['allowed'])) {
+						return $response->withJson(\PANDORA\System\StorageHealthService::buildErrorPayload($storageErr), 507);
+					}
 					return $response->withJson(['success' => false, 'message' => $ResumableUpload->getErrors()], 400);
 				}
 			}
@@ -206,9 +230,9 @@ $app->post('/backend/system/filesystem/upload', function (Request $request, Resp
                         $gzipped_path = $renamed_path;
                     }
 
-                    // Step 4: Upload compressed file to the storage
+                    // Step 4: Upload compressed file (and sibling column catalogs if present) to the storage
                     try {
-                        $remote_path = $FileSystem->uploadFile($user_id, $gzipped_path, $uploadPath);
+                        $remote_path = $FileSystem->uploadFile($user_id, $gzipped_path, $uploadPath, false, $details);
                     } catch (\Exception $e) {
                         $this->get('Monolog\Logger')->error("PANDORA '/backend/system/filesystem/upload' Error during file upload: " . $e->getMessage());
                         $UserActivityLogger->log(
@@ -299,7 +323,12 @@ $app->post('/backend/system/filesystem/upload', function (Request $request, Resp
                 );
             }
         } finally {
-            foreach ([$uploaded_path, $renamed_path, $gzipped_path] as $tmpP) {
+            $tmpCleanup = [$uploaded_path, $renamed_path, $gzipped_path];
+            if (isset($details) && is_array($details)) {
+                $tmpCleanup[] = $details['catalog_rds_local'] ?? null;
+                $tmpCleanup[] = $details['catalog_tsv_local'] ?? null;
+            }
+            foreach ($tmpCleanup as $tmpP) {
                 if (is_string($tmpP) && $tmpP !== '' && (is_file($tmpP) || is_link($tmpP))) {
                     @unlink($tmpP);
                 }
@@ -444,7 +473,7 @@ $app->get('/backend/system/filesystem/preview-file/{submitData:.*}', function (R
     }
 
     // Retrieve file details using the provided file ID
-    $details = $UsersFiles->getFileDetails($fileId, ["file_path", "details"], true);
+    $details = $UsersFiles->getFileDetails($fileId, ["id", "file_path", "details", "catalog_path"], true);
     if (!$details || !isset($details["file_path"])) {
         // Respond with an error if file details could not be retrieved
         return $response->withJson(['success' => false, 'message' => 'File details not found.'], 404);
@@ -462,8 +491,8 @@ $app->get('/backend/system/filesystem/preview-file/{submitData:.*}', function (R
     $linesPerPage = max(1, min(200, (int) ($submitData['rows'] ?? 100)));
     $offset = ($currentPage - 1) * $linesPerPage;
 
-    // Obtain header mapping for original column names
-    $headerMapping = $Helpers->remapHeadersToOriginal($details["details"]["header"]["formatted"]);
+    // Obtain header mapping for first 50 original column names (O(1) via preview fast path)
+    $headerMapping = $UsersFiles->getFileHeaderCatalog($details, ['limit' => 50, 'asMapByRemapped' => true]);
 
     // Initialize data collection
     $data = [];
@@ -692,6 +721,12 @@ $app->post('/backend/system/filesystem/local-upload', function (Request $request
 		return $response->withJson(['success' => false, 'message' => ['invalid_file_name']], 400);
 	}
 
+	$srcSize = max(0, (int) @filesize($resolved_local));
+	$cap = \PANDORA\System\StorageHealthService::checkWritableCapacity($Config, $srcSize * 3, 'upload');
+	if (!$cap['allowed']) {
+		return $response->withJson(\PANDORA\System\StorageHealthService::buildErrorPayload($cap), 507);
+	}
+
 	$stageDir = \PANDORA\Helpers\Helpers::resolveRuntimePath($Config, 'uploads/u_' . $user_id . '/stage_' . bin2hex(random_bytes(8)));
 	$new_full_path = $stageDir . DIRECTORY_SEPARATOR . 'local_up_' . bin2hex(random_bytes(8)) . $parsedName['ext'];
 	$uploadedStageDir = null;
@@ -715,6 +750,10 @@ $app->post('/backend/system/filesystem/local-upload', function (Request $request
 
 		$uploaded_path = $ResumableUpload->moveUploadedFile($new_full_path, $parsedName['base'] . $parsedName['ext'], $user_id);
 		if ($uploaded_path === false) {
+			$storageErr = $ResumableUpload->getLastStorageCheck();
+			if (is_array($storageErr) && empty($storageErr['allowed'])) {
+				return $response->withJson(\PANDORA\System\StorageHealthService::buildErrorPayload($storageErr), 507);
+			}
 			return $response->withJson(['success' => false, 'message' => ['local_file_copy_failed']], 400);
 		}
 		if (is_string($uploaded_path) && strpos(basename(dirname($uploaded_path)), 'stage_') === 0) {
@@ -725,9 +764,9 @@ $app->post('/backend/system/filesystem/local-upload', function (Request $request
 		if (is_array($details) && count($details["message"]) === 0) {
 			$renamed_path = $Helpers->renamePathToHash($details);
 			$gzipped_path = $Helpers->compressPath($renamed_path);
-			$remote_path = $FileSystem->uploadFile($user_id, $gzipped_path, "uploads", false);
+			$remote_path = $FileSystem->uploadFile($user_id, $gzipped_path, "uploads", false, $details);
 			$file_id = $UsersFiles->insertFileToDatabase($user_id, $details, $remote_path);
-			$file_details = $UsersFiles->getFileDetails($file_id, ["id", "size", "display_filename", "extension", "mime_type", "item_type"], true);
+			$file_details = $UsersFiles->getFileDetails($file_id, ["id", "size", "display_filename", "extension", "mime_type", "item_type", "rows_total", "columns_total", "catalog_path"], true);
 			if ($file_details !== false) {
 				$success = true;
 				$message = array(
@@ -737,6 +776,9 @@ $app->post('/backend/system/filesystem/local-upload', function (Request $request
 					"extension" => $file_details["extension"],
 					"mime_type" => $file_details["mime_type"],
 					"item_type" => $file_details["item_type"],
+					"rows_total" => isset($file_details["rows_total"]) ? $file_details["rows_total"] : ($details["rows_total"] ?? null),
+					"columns_total" => isset($file_details["columns_total"]) ? $file_details["columns_total"] : ($details["columns_total"] ?? null),
+					"catalog_path" => $file_details["catalog_path"] ?? ($details["catalog_path"] ?? null),
 				);
 				$dispName = $file_details["display_filename"] . $file_details["extension"];
 				$dimTxt = (!empty($details['rows_total']) && !empty($details['columns_total']))
@@ -756,7 +798,12 @@ $app->post('/backend/system/filesystem/local-upload', function (Request $request
 			$message = is_array($details) ? $details["message"] : ["file_processing_error"];
 		}
 	} finally {
-		foreach ([$new_full_path, $uploaded_path, $renamed_path, $gzipped_path] as $tmpP) {
+		$tmpCleanup = [$new_full_path, $uploaded_path, $renamed_path, $gzipped_path];
+		if (isset($details) && is_array($details)) {
+			$tmpCleanup[] = $details['catalog_rds_local'] ?? null;
+			$tmpCleanup[] = $details['catalog_tsv_local'] ?? null;
+		}
+		foreach ($tmpCleanup as $tmpP) {
 			if (is_string($tmpP) && $tmpP !== '' && (is_file($tmpP) || is_link($tmpP))) {
 				@unlink($tmpP);
 			}
@@ -1145,7 +1192,7 @@ $app->get('/backend/system/filesystem/download/{submitData:.*}', function (Reque
         } else {
             // For 'userFile', populate recordDetailsCopy with file details
             foreach ($downloadIDs as $fileID) {
-                $fileDetails = $UsersFiles->getFileDetails($fileID, ["file_path", "display_filename", "extension", "details"], false);
+                $fileDetails = $UsersFiles->getFileDetails($fileID, ["id", "file_path", "display_filename", "extension", "details", "catalog_path"], false);
                 if ($fileDetails) {
                     $recordDetailsCopy[$fileID] = $fileDetails;
                 }
@@ -1155,7 +1202,7 @@ $app->get('/backend/system/filesystem/download/{submitData:.*}', function (Reque
         // Generate download links
         $downloadLinks = [];
         foreach ($downloadIDs as $fileID) {
-            $fileDetails = $UsersFiles->getFileDetails($fileID, ["file_path", "display_filename", "extension", "details"], false);
+            $fileDetails = $UsersFiles->getFileDetails($fileID, ["id", "file_path", "display_filename", "extension", "details", "catalog_path"], false);
 
             if (isset($fileDetails['file_path'])) {
                 $display_filename = $UsersFiles->getDisplayFilename($fileDetails['display_filename'], $fileDetails['extension']);
@@ -1179,7 +1226,7 @@ $app->get('/backend/system/filesystem/download/{submitData:.*}', function (Reque
                         break;
 
                     case 'userFile':
-                        $queueDetails = $fileDetails["details"] ?? [];
+                        $queueDetails = $fileDetails;
                         break;
 
                     case 'models':
@@ -1198,9 +1245,13 @@ $app->get('/backend/system/filesystem/download/{submitData:.*}', function (Reque
                     // Remap columns if the file is a CSV and not an RData file
                     if (is_string($fileInput) && is_file($fileInput) && pathinfo($download_filename, PATHINFO_EXTENSION) === "csv") {
                         if (in_array($downloadType, ["queue", "resample", "models"])) {
-                            $fileInput = $UsersFiles->remapColumsToOriginal($fileInput, $queueDetails["selectedOptions"] ?? [], $columnMappings);
+                            $catalogSource = $fileDetails;
+                            if (empty($catalogSource['catalog_path']) && empty($catalogSource['details']['catalog_path']) && !empty($queueDetails['ufid'])) {
+                                $catalogSource = (int) $queueDetails['ufid'];
+                            }
+                            $fileInput = $UsersFiles->remapColumsToOriginal($fileInput, $queueDetails["selectedOptions"] ?? [], $columnMappings, $catalogSource);
                         } elseif ($downloadType === "userFile") {
-                            $fileInput = $UsersFiles->remapColumsToOriginal($fileInput, $queueDetails ?? [], false);
+                            $fileInput = $UsersFiles->remapColumsToOriginal($fileInput, $fileDetails, false, $fileDetails);
                         }
                     }
 
@@ -1317,11 +1368,28 @@ $app->get('/backend/system/filesystem/file-details/{selectedFiles:.*}', function
 		}
 		$this->get('Monolog\Logger')->info("PANDORA '/backend/system/filesystem/file-details' getting details " . $fid);
 
-		$details = $UsersFiles->getFileDetails($fid, ["details"], true);
-		if (is_array($details) && isset($details["details"]["header"]["formatted"]) && is_array($details["details"]["header"]["formatted"])) {
-			usort($details["details"]["header"]["formatted"], function($a, $b) {
-				return $a['remapped'] <=> $b['remapped'];
-			});
+		$details = $UsersFiles->getFileDetails($fid, ["id", "details", "catalog_path", "file_path", "rows_total", "columns_total"], true);
+		if (is_array($details) && isset($details["details"]) && is_array($details["details"])) {
+			if (!isset($details["details"]["header"]) || !is_array($details["details"]["header"])) {
+				$details["details"]["header"] = [];
+			}
+			if (isset($details["details"]["header"]["formatted"]) && is_array($details["details"]["header"]["formatted"]) && count($details["details"]["header"]["formatted"]) > 0) {
+				usort($details["details"]["header"]["formatted"], function($a, $b) {
+					return $a['remapped'] <=> $b['remapped'];
+				});
+			}
+			if (empty($details["details"]["header"]["preview"])) {
+				$details["details"]["header"]["preview"] = $UsersFiles->getFileHeaderCatalog($details, ['limit' => 50]);
+			}
+			if (!isset($details["details"]["rows_total"]) && isset($details["rows_total"])) {
+				$details["details"]["rows_total"] = (int) $details["rows_total"];
+			}
+			if (!isset($details["details"]["columns_total"]) && isset($details["columns_total"])) {
+				$details["details"]["columns_total"] = (int) $details["columns_total"];
+			}
+			if (!isset($details["details"]["catalog_path"]) && !empty($details["catalog_path"])) {
+				$details["details"]["catalog_path"] = $details["catalog_path"];
+			}
 		}
 
 		$message = $details;
@@ -1362,7 +1430,7 @@ $app->post('/backend/system/filesystem/inspect-file', function (Request $request
         return $response->withJson(['success' => false, 'message' => 'Access denied for requested file.'], 403);
     }
 
-    $fileRecord = $UsersFiles->getFileDetails($fileId, ['uid', 'file_path', 'display_filename', 'extension', 'size', 'details'], false);
+    $fileRecord = $UsersFiles->getFileDetails($fileId, ['id', 'uid', 'file_path', 'display_filename', 'extension', 'size', 'details', 'catalog_path', 'rows_total', 'columns_total'], false);
     if (!is_array($fileRecord) || !isset($fileRecord['file_path'])) {
         return $response->withJson(['success' => false, 'message' => 'File details not found.'], 404);
     }
@@ -1381,19 +1449,10 @@ $app->post('/backend/system/filesystem/inspect-file', function (Request $request
     $options = (isset($body['options']) && is_array($body['options'])) ? $body['options'] : [];
     unset($options['header_override']);
 
-    if (
-        isset($fileRecord['details']['header']['formatted'])
-        && is_array($fileRecord['details']['header']['formatted'])
-        && count($fileRecord['details']['header']['formatted']) > 0
-    ) {
-        $formattedCols = array_values($fileRecord['details']['header']['formatted']);
-        usort($formattedCols, function ($a, $b) {
-            $posA = isset($a['position']) ? (int) $a['position'] : 0;
-            $posB = isset($b['position']) ? (int) $b['position'] : 0;
-            return $posA <=> $posB;
-        });
+    $catalogCols = $UsersFiles->getFileHeaderCatalog($fileRecord);
+    if (!empty($catalogCols)) {
         $headerOverride = [];
-        foreach ($formattedCols as $colMeta) {
+        foreach ($catalogCols as $colMeta) {
             $headerOverride[] = isset($colMeta['original']) ? (string) $colMeta['original'] : '';
         }
         $options['header_override'] = $headerOverride;
@@ -1475,7 +1534,7 @@ $app->post('/backend/system/filesystem/clean-file', function (Request $request, 
         return $response->withJson(['success' => false, 'message' => 'Access denied for requested file.'], 403);
     }
 
-    $fileRecord = $UsersFiles->getFileDetails($fileId, ['uid', 'file_path', 'display_filename', 'extension', 'size', 'details'], false);
+    $fileRecord = $UsersFiles->getFileDetails($fileId, ['id', 'uid', 'file_path', 'display_filename', 'extension', 'size', 'details', 'catalog_path', 'rows_total', 'columns_total'], false);
     if (!is_array($fileRecord) || !isset($fileRecord['file_path'])) {
         return $response->withJson(['success' => false, 'message' => 'File details not found.'], 404);
     }
@@ -1486,6 +1545,13 @@ $app->post('/backend/system/filesystem/clean-file', function (Request $request, 
         return $response->withJson(['success' => false, 'message' => 'Only CSV, TSV, and TXT files can be cleaned.'], 400);
     }
 
+    $Config = $this->get('Noodlehaus\Config');
+    $srcSize = max(0, (int) ($fileRecord['size'] ?? 0));
+    $cap = \PANDORA\System\StorageHealthService::checkWritableCapacity($Config, $srcSize * 3, 'clean');
+    if (!$cap['allowed']) {
+        return $response->withJson(\PANDORA\System\StorageHealthService::buildErrorPayload($cap), 507);
+    }
+
     $filePath = $FileSystem->downloadFile($fileRecord['file_path']);
     if (!$filePath || !is_string($filePath) || !is_file($filePath)) {
         return $response->withJson(['success' => false, 'message' => 'Failed to download file.'], 500);
@@ -1494,19 +1560,10 @@ $app->post('/backend/system/filesystem/clean-file', function (Request $request, 
     $options = (isset($body['options']) && is_array($body['options'])) ? $body['options'] : [];
     unset($options['header_override']);
 
-    if (
-        isset($fileRecord['details']['header']['formatted'])
-        && is_array($fileRecord['details']['header']['formatted'])
-        && count($fileRecord['details']['header']['formatted']) > 0
-    ) {
-        $formattedCols = array_values($fileRecord['details']['header']['formatted']);
-        usort($formattedCols, function ($a, $b) {
-            $posA = isset($a['position']) ? (int) $a['position'] : 0;
-            $posB = isset($b['position']) ? (int) $b['position'] : 0;
-            return $posA <=> $posB;
-        });
+    $catalogCols = $UsersFiles->getFileHeaderCatalog($fileRecord);
+    if (!empty($catalogCols)) {
         $headerOverride = [];
-        foreach ($formattedCols as $colMeta) {
+        foreach ($catalogCols as $colMeta) {
             $headerOverride[] = isset($colMeta['original']) ? (string) $colMeta['original'] : '';
         }
         $options['header_override'] = $headerOverride;
@@ -1615,7 +1672,7 @@ $app->post('/backend/system/filesystem/clean-file', function (Request $request, 
             return $response->withJson(['success' => false, 'message' => 'Failed to compress cleaned CSV file.'], 500);
         }
 
-        $remotePath = $FileSystem->uploadFile($targetUid, $gzippedPath, $targetDir);
+        $remotePath = $FileSystem->uploadFile($targetUid, $gzippedPath, $targetDir, false, $valDetails);
         $newFileId = $UsersFiles->insertFileToDatabase($targetUid, $valDetails, $remotePath);
         if (!$newFileId) {
             return $response->withJson(['success' => false, 'message' => 'Failed to register cleaned file in database.'], 500);

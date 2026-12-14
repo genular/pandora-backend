@@ -429,9 +429,21 @@ pandora$handle$plots$exploration$predictCohort <- expression(
 
         as_df_safe <- function(obj) {
             if (is.null(obj)) return(NULL)
-            if (is.data.frame(obj)) return(obj)
+            if (is.data.frame(obj)) return(as.data.frame(obj, stringsAsFactors = FALSE))
             if (is.list(obj) && length(obj) > 0L) {
-                return(tryCatch(plyr::ldply(obj, data.frame), error = function(e) NULL))
+                dt_res <- tryCatch(
+                    as.data.frame(data.table::rbindlist(obj, fill = TRUE), stringsAsFactors = FALSE),
+                    error = function(e) NULL
+                )
+                if (is.data.frame(dt_res) && nrow(dt_res) > 0L) return(dt_res)
+                rows <- lapply(obj, function(el) {
+                    if (is.null(el) || length(el) == 0L) return(NULL)
+                    if (is.list(el)) el else as.list(el)
+                })
+                rows <- Filter(Negate(is.null), rows)
+                if (length(rows) > 0L) {
+                    return(tryCatch(as.data.frame(data.table::rbindlist(rows, fill = TRUE), stringsAsFactors = FALSE), error = function(e) NULL))
+                }
             }
             NULL
         }
@@ -937,18 +949,11 @@ pandora$handle$plots$exploration$predictCohort <- expression(
         }
 
         targetHeader <- NULL
-        if ("details" %in% names(targetFileDetails) &&
-            !is.na(targetFileDetails[1, ]$details) &&
-            nzchar(as.character(targetFileDetails[1, ]$details))) {
-            th_raw <- tryCatch(jsonlite::fromJSON(as.character(targetFileDetails[1, ]$details)), error = function(e) NULL)
-            if (!is.null(th_raw) && !is.null(th_raw$header) && !is.null(th_raw$header$formatted)) {
-                th_df <- as_df_safe(th_raw$header$formatted)
-                if (is.data.frame(th_df) && all(c("remapped", "original") %in% names(th_df))) {
-                    targetHeader <- th_df
-                    targetHeader$remapped <- as.character(targetHeader$remapped)
-                    targetHeader$original <- as.character(targetHeader$original)
-                }
-            }
+        th_df <- tryCatch(pandora_load_file_header(targetFileDetails), error = function(e) NULL)
+        if (is.data.frame(th_df) && nrow(th_df) > 0L && all(c("remapped", "original") %in% names(th_df))) {
+            targetHeader <- th_df
+            targetHeader$remapped <- as.character(targetHeader$remapped)
+            targetHeader$original <- as.character(targetHeader$original)
         }
 
         target_remapped_names <- names(target_df)
@@ -1283,6 +1288,9 @@ pandora$handle$plots$exploration$predictCohort <- expression(
             colnames(aligned_df) <- in_cols
 
             # Ensure required runtime packages declared by caret modelInfo$library or survival backend are attached
+            if (!identical(entry$problemType, "survival")) {
+                suppressWarnings(suppressPackageStartupMessages(requireNamespace("caret", quietly = TRUE)))
+            }
             req_libs <- if (identical(entry$problemType, "survival")) {
                 if (identical(fit_obj$backend, "glmnet")) c("glmnet", "survival") else "survival"
             } else {
