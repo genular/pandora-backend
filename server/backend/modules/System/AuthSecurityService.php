@@ -55,6 +55,24 @@ class AuthSecurityService
     }
 
     /**
+     * Check whether a DDL exception represents a benign concurrent race
+     * (MySQL/MariaDB 1060 Duplicate column name or 1061 Duplicate key name).
+     *
+     * @param \Throwable $e
+     * @return bool
+     */
+    private static function isBenignConcurrentDdlRace(\Throwable $e): bool
+    {
+        if ($e instanceof \PDOException && isset($e->errorInfo[1])) {
+            $driverCode = (int) $e->errorInfo[1];
+            if ($driverCode === 1060 || $driverCode === 1061) {
+                return true;
+            }
+        }
+        return preg_match('/\b106[01]\b|Duplicate (column|key) name/i', $e->getMessage()) === 1;
+    }
+
+    /**
      * Idempotently apply auth-related schema upgrades using portable
      * INFORMATION_SCHEMA queries compatible with MariaDB and MySQL 5.7/8.0.
      * DDL errors (e.g., restricted DB users on already-migrated databases) are
@@ -85,7 +103,9 @@ class AuthSecurityService
                 }
             }
         } catch (\Throwable $e) {
-            error_log('AuthSecurityService::ensureSchema (users.password): ' . $e->getMessage());
+            if (!self::isBenignConcurrentDdlRace($e)) {
+                error_log('AuthSecurityService::ensureSchema (users.password): ' . $e->getMessage());
+            }
         }
 
         try {
@@ -104,7 +124,9 @@ class AuthSecurityService
                 }
             }
         } catch (\Throwable $e) {
-            error_log('AuthSecurityService::ensureSchema (users_details.llm_api_key): ' . $e->getMessage());
+            if (!self::isBenignConcurrentDdlRace($e)) {
+                error_log('AuthSecurityService::ensureSchema (users_details.llm_api_key): ' . $e->getMessage());
+            }
         }
 
         try {
@@ -119,7 +141,9 @@ class AuthSecurityService
                 $pdo->exec('ALTER TABLE users_sessions ADD COLUMN last_seen DATETIME NULL DEFAULT NULL');
             }
         } catch (\Throwable $e) {
-            error_log('AuthSecurityService::ensureSchema (users_sessions.last_seen): ' . $e->getMessage());
+            if (!self::isBenignConcurrentDdlRace($e)) {
+                error_log('AuthSecurityService::ensureSchema (users_sessions.last_seen): ' . $e->getMessage());
+            }
         }
 
         try {
@@ -134,7 +158,9 @@ class AuthSecurityService
                 $pdo->exec('ALTER TABLE users_sessions ADD COLUMN expires_at DATETIME NULL DEFAULT NULL');
             }
         } catch (\Throwable $e) {
-            error_log('AuthSecurityService::ensureSchema (users_sessions.expires_at): ' . $e->getMessage());
+            if (!self::isBenignConcurrentDdlRace($e)) {
+                error_log('AuthSecurityService::ensureSchema (users_sessions.expires_at): ' . $e->getMessage());
+            }
         }
 
         try {
@@ -149,7 +175,9 @@ class AuthSecurityService
                 $pdo->exec('ALTER TABLE users_sessions ADD INDEX idx_users_sessions_uid_expires (uid, expires_at)');
             }
         } catch (\Throwable $e) {
-            error_log('AuthSecurityService::ensureSchema (idx_users_sessions_uid_expires): ' . $e->getMessage());
+            if (!self::isBenignConcurrentDdlRace($e)) {
+                error_log('AuthSecurityService::ensureSchema (idx_users_sessions_uid_expires): ' . $e->getMessage());
+            }
         }
 
         try {
@@ -168,7 +196,9 @@ class AuthSecurityService
                 }
             }
         } catch (\Throwable $e) {
-            error_log('AuthSecurityService::ensureSchema (users_sessions.session): ' . $e->getMessage());
+            if (!self::isBenignConcurrentDdlRace($e)) {
+                error_log('AuthSecurityService::ensureSchema (users_sessions.session): ' . $e->getMessage());
+            }
         }
 
         try {
@@ -187,7 +217,9 @@ class AuthSecurityService
                 }
             }
         } catch (\Throwable $e) {
-            error_log('AuthSecurityService::ensureSchema (users_details.registration_key): ' . $e->getMessage());
+            if (!self::isBenignConcurrentDdlRace($e)) {
+                error_log('AuthSecurityService::ensureSchema (users_details.registration_key): ' . $e->getMessage());
+            }
         }
 
         try {
@@ -206,7 +238,9 @@ class AuthSecurityService
                 }
             }
         } catch (\Throwable $e) {
-            error_log('AuthSecurityService::ensureSchema (users.validation_hash): ' . $e->getMessage());
+            if (!self::isBenignConcurrentDdlRace($e)) {
+                error_log('AuthSecurityService::ensureSchema (users.validation_hash): ' . $e->getMessage());
+            }
         }
 
         try {
@@ -221,7 +255,9 @@ class AuthSecurityService
                 $pdo->exec('ALTER TABLE users ADD COLUMN validation_hash_expires_at DATETIME NULL DEFAULT NULL');
             }
         } catch (\Throwable $e) {
-            error_log('AuthSecurityService::ensureSchema (users.validation_hash_expires_at): ' . $e->getMessage());
+            if (!self::isBenignConcurrentDdlRace($e)) {
+                error_log('AuthSecurityService::ensureSchema (users.validation_hash_expires_at): ' . $e->getMessage());
+            }
         }
 
         try {
@@ -242,7 +278,9 @@ class AuthSecurityService
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             ");
         } catch (\Throwable $e) {
-            error_log('AuthSecurityService::ensureSchema (download_tokens): ' . $e->getMessage());
+            if (!self::isBenignConcurrentDdlRace($e)) {
+                error_log('AuthSecurityService::ensureSchema (download_tokens): ' . $e->getMessage());
+            }
         }
 
         try {
@@ -261,7 +299,9 @@ class AuthSecurityService
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
             ");
         } catch (\Throwable $e) {
-            error_log('AuthSecurityService::ensureSchema (temp_artifacts): ' . $e->getMessage());
+            if (!self::isBenignConcurrentDdlRace($e)) {
+                error_log('AuthSecurityService::ensureSchema (temp_artifacts): ' . $e->getMessage());
+            }
         }
 
         try {
@@ -279,7 +319,9 @@ class AuthSecurityService
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
             ");
         } catch (\Throwable $e) {
-            error_log('AuthSecurityService::ensureSchema (auth_rate_limits): ' . $e->getMessage());
+            if (!self::isBenignConcurrentDdlRace($e)) {
+                error_log('AuthSecurityService::ensureSchema (auth_rate_limits): ' . $e->getMessage());
+            }
         }
 
         try {
@@ -297,7 +339,9 @@ class AuthSecurityService
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
             ");
         } catch (\Throwable $e) {
-            error_log('AuthSecurityService::ensureSchema (auth_captcha_challenges): ' . $e->getMessage());
+            if (!self::isBenignConcurrentDdlRace($e)) {
+                error_log('AuthSecurityService::ensureSchema (auth_captcha_challenges): ' . $e->getMessage());
+            }
         }
 
         self::$schemaEnsured = true;

@@ -152,11 +152,21 @@ umap_resolve_cpu_cores <- function() {
     }
 }
 
+umap_preload_uwot_backends <- function() {
+    # Work around uwot:::is_installed() passing warn.conflicts = FALSE to requireNamespace(),
+    # which R 4.4.1 loadNamespace() rejects unless the namespace is already loaded.
+    for (pkg in c("rnndescent", "RcppAnnoy", "RcppHNSW", "RSpectra", "bigstatsr")) {
+        suppressPackageStartupMessages(try(requireNamespace(pkg, quietly = TRUE), silent = TRUE))
+    }
+    invisible(TRUE)
+}
+
 calculate_umap <- function(dataset, groupingVariable = NULL, settings, fileHeader){
 
     seed_val <- suppressWarnings(as.integer(settings$seed))
     if (length(seed_val) != 1L || is.na(seed_val)) seed_val <- 1337L
     set.seed(seed_val)
+    umap_preload_uwot_backends()
 
     # Detect CPU cores for parallel processing while respecting PANDORA_MAX_CORES cap
     cpu_cores <- umap_resolve_cpu_cores()
@@ -360,6 +370,7 @@ calculate_umap <- function(dataset, groupingVariable = NULL, settings, fileHeade
 
 
 transform_umap_test <- function(umap_data, pca_result = NULL, umap_dataset, groupingVariable = NULL, fileHeader, feature_cols = NULL, settings = NULL) {
+    umap_preload_uwot_backends()
     ds <- umap_dataset
     raw_names <- names(ds)
     orig_by_remapped <- umap_build_orig_by_remapped(fileHeader, raw_names)
